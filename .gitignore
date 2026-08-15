@@ -1,0 +1,44 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+/secrets/
+**/*keypair*.json
+**/*wallet*.json
+**/*private-key*
+**/*mnemonic*
+**/*seed-phrase*
+*.pem
+*.key
+/id.json
+
+# Local Solana/runtime state
+/ledger/
+/test-ledger/
+/local-ledger/
+/.accounts/
+/.anchor/
+
+# Generated operational output
+/logs/
+/reports/
+/tmp/
+*.log
+
+# Coverage and benchmarks
+/coverage/
+/criterion/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+

@@ -1,0 +1,806 @@
+{
+  "address": "RoroSC7cukdtr1WFantguWKcZ9KTwqjnMRJYo9EcL51",
+  "metadata": {
+    "name": "sol_arb_executor",
+    "version": "0.1.0",
+    "spec": "0.1.0",
+    "description": "Atomic PumpSwap/Meteora DLMM arbitrage route executor"
+  },
+  "instructions": [
+    {
+      "name": "execute_best_direction",
+      "discriminator": [
+        102,
+        145,
+        172,
+        21,
+        92,
+        79,
+        142,
+        114
+      ],
+      "accounts": [
+        {
+          "name": "trader",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "wsol_mint",
+          "address": "So11111111111111111111111111111111111111112"
+        },
+        {
+          "name": "target_mint"
+        },
+        {
+          "name": "user_wsol",
+          "writable": true
+        },
+        {
+          "name": "user_target",
+          "writable": true
+        },
+        {
+          "name": "wsol_token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "target_token_program"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "pump_program",
+          "address": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        },
+        {
+          "name": "pump_pool",
+          "writable": true
+        },
+        {
+          "name": "pump_global_config"
+        },
+        {
+          "name": "pump_pool_base_token_account",
+          "writable": true
+        },
+        {
+          "name": "pump_pool_quote_token_account",
+          "writable": true
+        },
+        {
+          "name": "pump_protocol_fee_recipient"
+        },
+        {
+          "name": "pump_protocol_fee_recipient_token_account",
+          "writable": true
+        },
+        {
+          "name": "pump_event_authority"
+        },
+        {
+          "name": "pump_coin_creator_vault_ata",
+          "writable": true
+        },
+        {
+          "name": "pump_coin_creator_vault_authority"
+        },
+        {
+          "name": "pump_global_volume_accumulator"
+        },
+        {
+          "name": "pump_user_volume_accumulator",
+          "writable": true
+        },
+        {
+          "name": "pump_user_volume_accumulator_wsol_ata",
+          "writable": true
+        },
+        {
+          "name": "pump_fee_config"
+        },
+        {
+          "name": "pump_fee_program",
+          "address": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+        },
+        {
+          "name": "pump_pool_v2"
+        },
+        {
+          "name": "pump_buyback_fee_recipient"
+        },
+        {
+          "name": "pump_buyback_fee_recipient_token_account",
+          "writable": true
+        },
+        {
+          "name": "meteora_program",
+          "address": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+        },
+        {
+          "name": "meteora_lb_pair",
+          "writable": true
+        },
+        {
+          "name": "meteora_bin_array_bitmap_extension",
+          "writable": true
+        },
+        {
+          "name": "meteora_reserve_x",
+          "writable": true
+        },
+        {
+          "name": "meteora_reserve_y",
+          "writable": true
+        },
+        {
+          "name": "meteora_oracle",
+          "writable": true
+        },
+        {
+          "name": "meteora_host_fee_in",
+          "writable": true
+        },
+        {
+          "name": "memo_program",
+          "address": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+        },
+        {
+          "name": "meteora_event_authority"
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "BestDirectionArgs"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "execute_meteora_to_pump",
+      "discriminator": [
+        31,
+        179,
+        104,
+        254,
+        220,
+        251,
+        164,
+        169
+      ],
+      "accounts": [
+        {
+          "name": "trader",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "wsol_mint",
+          "address": "So11111111111111111111111111111111111111112"
+        },
+        {
+          "name": "target_mint"
+        },
+        {
+          "name": "user_wsol",
+          "writable": true
+        },
+        {
+          "name": "user_target",
+          "writable": true
+        },
+        {
+          "name": "wsol_token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "target_token_program"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "pump_program",
+          "address": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        },
+        {
+          "name": "pump_pool",
+          "writable": true
+        },
+        {
+          "name": "pump_global_config"
+        },
+        {
+          "name": "pump_pool_base_token_account",
+          "writable": true
+        },
+        {
+          "name": "pump_pool_quote_token_account",
+          "writable": true
+        },
+        {
+          "name": "pump_protocol_fee_recipient"
+        },
+        {
+          "name": "pump_protocol_fee_recipient_token_account",
+          "writable": true
+        },
+        {
+          "name": "pump_event_authority"
+        },
+        {
+          "name": "pump_coin_creator_vault_ata",
+          "writable": true
+        },
+        {
+          "name": "pump_coin_creator_vault_authority"
+        },
+        {
+          "name": "pump_global_volume_accumulator"
+        },
+        {
+          "name": "pump_user_volume_accumulator",
+          "writable": true
+        },
+        {
+          "name": "pump_user_volume_accumulator_wsol_ata",
+          "writable": true
+        },
+        {
+          "name": "pump_fee_config"
+        },
+        {
+          "name": "pump_fee_program",
+          "address": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+        },
+        {
+          "name": "pump_pool_v2"
+        },
+        {
+          "name": "pump_buyback_fee_recipient"
+        },
+        {
+          "name": "pump_buyback_fee_recipient_token_account",
+          "writable": true
+        },
+        {
+          "name": "meteora_program",
+          "address": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+        },
+        {
+          "name": "meteora_lb_pair",
+          "writable": true
+        },
+        {
+          "name": "meteora_bin_array_bitmap_extension",
+          "writable": true
+        },
+        {
+          "name": "meteora_reserve_x",
+          "writable": true
+        },
+        {
+          "name": "meteora_reserve_y",
+          "writable": true
+        },
+        {
+          "name": "meteora_oracle",
+          "writable": true
+        },
+        {
+          "name": "meteora_host_fee_in",
+          "writable": true
+        },
+        {
+          "name": "memo_program",
+          "address": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+        },
+        {
+          "name": "meteora_event_authority"
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "MeteoraToPumpArgs"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "execute_pump_to_meteora",
+      "discriminator": [
+        135,
+        92,
+        142,
+        245,
+        71,
+        215,
+        35,
+        169
+      ],
+      "accounts": [
+        {
+          "name": "trader",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "wsol_mint",
+          "address": "So11111111111111111111111111111111111111112"
+        },
+        {
+          "name": "target_mint"
+        },
+        {
+          "name": "user_wsol",
+          "writable": true
+        },
+        {
+          "name": "user_target",
+          "writable": true
+        },
+        {
+          "name": "wsol_token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "target_token_program"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "pump_program",
+          "address": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        },
+        {
+          "name": "pump_pool",
+          "writable": true
+        },
+        {
+          "name": "pump_global_config"
+        },
+        {
+          "name": "pump_pool_base_token_account",
+          "writable": true
+        },
+        {
+          "name": "pump_pool_quote_token_account",
+          "writable": true
+        },
+        {
+          "name": "pump_protocol_fee_recipient"
+        },
+        {
+          "name": "pump_protocol_fee_recipient_token_account",
+          "writable": true
+        },
+        {
+          "name": "pump_event_authority"
+        },
+        {
+          "name": "pump_coin_creator_vault_ata",
+          "writable": true
+        },
+        {
+          "name": "pump_coin_creator_vault_authority"
+        },
+        {
+          "name": "pump_global_volume_accumulator"
+        },
+        {
+          "name": "pump_user_volume_accumulator",
+          "writable": true
+        },
+        {
+          "name": "pump_user_volume_accumulator_wsol_ata",
+          "writable": true
+        },
+        {
+          "name": "pump_fee_config"
+        },
+        {
+          "name": "pump_fee_program",
+          "address": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+        },
+        {
+          "name": "pump_pool_v2"
+        },
+        {
+          "name": "pump_buyback_fee_recipient"
+        },
+        {
+          "name": "pump_buyback_fee_recipient_token_account",
+          "writable": true
+        },
+        {
+          "name": "meteora_program",
+          "address": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+        },
+        {
+          "name": "meteora_lb_pair",
+          "writable": true
+        },
+        {
+          "name": "meteora_bin_array_bitmap_extension",
+          "writable": true
+        },
+        {
+          "name": "meteora_reserve_x",
+          "writable": true
+        },
+        {
+          "name": "meteora_reserve_y",
+          "writable": true
+        },
+        {
+          "name": "meteora_oracle",
+          "writable": true
+        },
+        {
+          "name": "meteora_host_fee_in",
+          "writable": true
+        },
+        {
+          "name": "memo_program",
+          "address": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+        },
+        {
+          "name": "meteora_event_authority"
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "PumpToMeteoraArgs"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "FirstLegCompleted",
+      "discriminator": [
+        56,
+        248,
+        98,
+        59,
+        23,
+        198,
+        179,
+        227
+      ]
+    },
+    {
+      "name": "RouteCompleted",
+      "discriminator": [
+        20,
+        190,
+        28,
+        103,
+        215,
+        60,
+        182,
+        140
+      ]
+    },
+    {
+      "name": "RouteStarted",
+      "discriminator": [
+        29,
+        83,
+        7,
+        208,
+        157,
+        41,
+        189,
+        156
+      ]
+    },
+    {
+      "name": "SecondLegCompleted",
+      "discriminator": [
+        23,
+        25,
+        228,
+        48,
+        165,
+        94,
+        198,
+        242
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "InvalidProgramId",
+      "msg": "A supplied CPI program does not match the pinned protocol program ID"
+    },
+    {
+      "code": 6001,
+      "name": "InvalidTokenMint",
+      "msg": "A token mint does not match the route or pool"
+    },
+    {
+      "code": 6002,
+      "name": "InvalidTokenAccountOwner",
+      "msg": "A user token account is not owned by the signing trader"
+    },
+    {
+      "code": 6003,
+      "name": "InvalidPool",
+      "msg": "A DEX pool account or one of its vault relationships is invalid"
+    },
+    {
+      "code": 6004,
+      "name": "InvalidCashbackAccount",
+      "msg": "A Pump cashback accumulator account or WSOL ATA is invalid"
+    },
+    {
+      "code": 6005,
+      "name": "InvalidRemainingAccounts",
+      "msg": "Meteora remaining accounts are empty, too numerous, or malformed"
+    },
+    {
+      "code": 6006,
+      "name": "InvalidBinArray",
+      "msg": "A Meteora bin array has the wrong owner, discriminator, or lb_pair"
+    },
+    {
+      "code": 6007,
+      "name": "BalanceDidNotIncreaseAsExpected",
+      "msg": "The expected output balance did not increase during a swap leg"
+    },
+    {
+      "code": 6008,
+      "name": "ArithmeticOverflow",
+      "msg": "Checked integer arithmetic failed"
+    },
+    {
+      "code": 6009,
+      "name": "InvalidAmount",
+      "msg": "The input amount and minimum profit must both be greater than zero"
+    },
+    {
+      "code": 6010,
+      "name": "ProfitTooLow",
+      "msg": "The route did not produce the required minimum WSOL profit"
+    },
+    {
+      "code": 6011,
+      "name": "TargetBalanceNotRestored",
+      "msg": "The route did not restore the target-token balance"
+    },
+    {
+      "code": 6012,
+      "name": "UnsupportedTokenProgram",
+      "msg": "The token program is unsupported or does not own the supplied mint/account"
+    },
+    {
+      "code": 6013,
+      "name": "UnsupportedTokenExtension",
+      "msg": "The Token-2022 mint contains an unsupported extension"
+    },
+    {
+      "code": 6014,
+      "name": "InvalidRouteAccounts",
+      "msg": "The fixed route accounts are inconsistent with the selected direction"
+    },
+    {
+      "code": 6015,
+      "name": "InvalidAccountData",
+      "msg": "A foreign protocol account is shorter than its verified IDL layout"
+    },
+    {
+      "code": 6016,
+      "name": "BestDirectionQuoteIncomplete",
+      "msg": "Both route directions could not be quoted completely"
+    },
+    {
+      "code": 6017,
+      "name": "NoProfitableDirection",
+      "msg": "Neither route direction satisfies the required minimum profit"
+    }
+  ],
+  "types": [
+    {
+      "name": "BestDirectionArgs",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wsol_amount_in",
+            "type": "u64"
+          },
+          {
+            "name": "min_profit_lamports",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "FirstLegCompleted",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "direction",
+            "type": {
+              "defined": {
+                "name": "RouteDirection"
+              }
+            }
+          },
+          {
+            "name": "actual_target_delta",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MeteoraToPumpArgs",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wsol_amount_in",
+            "type": "u64"
+          },
+          {
+            "name": "min_profit_lamports",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PumpToMeteoraArgs",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wsol_amount_in",
+            "type": "u64"
+          },
+          {
+            "name": "min_profit_lamports",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "RouteCompleted",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "direction",
+            "type": {
+              "defined": {
+                "name": "RouteDirection"
+              }
+            }
+          },
+          {
+            "name": "trader",
+            "type": "pubkey"
+          },
+          {
+            "name": "target_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "initial_wsol_balance",
+            "type": "u64"
+          },
+          {
+            "name": "final_wsol_balance",
+            "type": "u64"
+          },
+          {
+            "name": "first_leg_target_delta",
+            "type": "u64"
+          },
+          {
+            "name": "second_leg_wsol_delta",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "RouteDirection",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "PumpToMeteora"
+          },
+          {
+            "name": "MeteoraToPump"
+          }
+        ]
+      }
+    },
+    {
+      "name": "RouteStarted",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "direction",
+            "type": {
+              "defined": {
+                "name": "RouteDirection"
+              }
+            }
+          },
+          {
+            "name": "trader",
+            "type": "pubkey"
+          },
+          {
+            "name": "target_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "initial_wsol_balance",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SecondLegCompleted",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "direction",
+            "type": {
+              "defined": {
+                "name": "RouteDirection"
+              }
+            }
+          },
+          {
+            "name": "actual_wsol_delta",
+            "type": "u64"
+          }
+        ]
+      }
+    }
+  ]
+}
