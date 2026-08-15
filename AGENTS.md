@@ -13,14 +13,17 @@ ranking weights, thresholds, or other proprietary strategy details.
 
 ## Sources of truth
 
-Use these sources in order:
+Use the authority for the domain being changed; do not apply one global order
+to unrelated concerns:
 
-1. The code and tests in this repository.
-2. `idl/sol_arb_executor.json` for the executor ABI.
-3. `executor-version.lock` for the pinned executor source and artifact version.
-4. `docs/executor-contract.md` for the client-facing interpretation of the ABI.
-5. `docs/context-handoff.md` and `docs/architecture-decisions.md` for accepted
-   scope and design decisions.
+- Searcher implementation behavior: this repository's code and tests.
+- Executor ABI: `executor-version.lock` together with the hash-matched
+  `idl/sol_arb_executor.json`. Searcher code cannot override this ABI.
+- PumpSwap and Meteora account/instruction schemas: `protocol-versions.lock`
+  together with the hash-matched protocol IDLs under `idl/`.
+- Client-facing executor semantics: `docs/executor-contract.md`.
+- Accepted system scope and architecture: `docs/context-handoff.md` and
+  `docs/architecture-decisions.md`.
 
 Treat the sibling `sol-arb-executor` repository as read-only unless the user
 explicitly requests an executor change. Never silently infer a new ABI from an
@@ -54,6 +57,9 @@ unpinned checkout.
   revealing secret configuration.
 - Do not convert a simulation request into a real send. A real-send switch must
   be explicit and fail closed.
+- Use only the RPC endpoint explicitly selected by the user or runtime
+  configuration. Never silently fall back to a public/free RPC. Never print the
+  configured URL or credentials while reporting which transport was selected.
 
 ## Architecture boundaries
 
@@ -66,6 +72,9 @@ unpinned checkout.
   global state.
 - Keep executor-specific account derivation and instruction construction in a
   dedicated client crate generated from or verified against the pinned IDL.
+- Keep PumpSwap and Meteora decoding in protocol-specific adapters verified
+  against the pinned official schemas. Do not scatter byte offsets or account
+  discriminators across business logic.
 - Preserve both executor modes: fixed-direction execution and on-chain
   best-direction execution.
 - Use Solana v0 transactions and a pre-created, activated Address Lookup Table
@@ -83,6 +92,9 @@ unpinned checkout.
   gates; use integer units and explicit rounding rules.
 - Add tests for decoding, account ordering, instruction construction, stale
   data handling, retry/idempotency behavior, and error classification.
+- Write production Rust module tests in Rust. Auxiliary shell or TypeScript
+  tooling may prepare external fixtures, but must not become a second source of
+  truth for decoding or transaction construction.
 - Do not add production dependencies or change wire formats without explaining
   the tradeoff and compatibility impact.
 - After Rust changes, run the applicable subset of:
@@ -93,16 +105,22 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Before a mainnet-capable release, the applicable regression matrix must cover
+both fixed directions, on-chain best-direction selection, legacy SPL Token,
+the supported Token-2022 subset, Pump cashback pools, one-direction incomplete
+quotes, both-directions incomplete quotes, insufficient-profit rollback, v0 +
+ALT construction, and sender/monitor terminal-state handling.
+
 If the workspace has not been scaffolded yet, propose the crate layout before
 creating it.
 
 ## Documentation discipline
 
 - Update `executor-version.lock` and the vendored IDL together.
+- Update `protocol-versions.lock` and the vendored protocol IDLs together.
 - Record durable architectural decisions in `docs/architecture-decisions.md`,
   not only in a Codex conversation.
 - Keep `docs/executor-contract.md` synchronized with the pinned IDL.
 - Label assumptions and deferred work explicitly. Do not present a smoke test,
   simulation, or historical profitable transaction as a security audit or a
   guarantee of future profitability.
-

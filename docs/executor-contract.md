@@ -62,7 +62,7 @@ the current executor interface. Each must be writable, non-signer, owned by the
 pinned Meteora DLMM Program, and belong to the supplied LB pair.
 
 - Fixed-direction instructions accept the route arrays required by the Meteora
-  CPI, within the executor's validated limit.
+  CPI: at least one and at most eight validated Bin Arrays.
 - `execute_best_direction` accepts at most four candidate Bin Arrays and orders
   the arrays used by the selected direction before executing the CPI.
 
@@ -91,6 +91,31 @@ The executor validates cashback account relationships before the affected CPI.
 
 Do not infer readiness from the existence of one account alone. Use the pinned
 executor behavior and deterministic derivation tests.
+
+For a cashback pool, the Meteora-to-Pump direction requires the trader's
+UserVolumeAccumulator and its WSOL ATA to already exist with the expected owner,
+discriminator, trader, mint, and token-account authority relationships. If
+those accounts are not ready, `execute_best_direction` treats that reverse
+direction as unavailable rather than selecting a sell path that cannot execute.
+
+## Best-direction quote outcomes
+
+The best-direction instruction evaluates each direction independently:
+
+- If one direction cannot be quoted completely but the other is complete and
+  meets `wsol_amount_in + min_profit_lamports`, the complete direction remains
+  eligible and may execute.
+- `BestDirectionQuoteIncomplete` means neither direction produced a complete
+  quote under the supplied accounts and bounded quote traversal.
+- `NoProfitableDirection` means at least one direction was quoted completely,
+  but no complete direction met the required gross output.
+- When both complete directions meet the requirement, the Program selects the
+  one with the greater quoted WSOL output; equal output resolves to
+  Pump-to-Meteora.
+
+The searcher should classify these outcomes separately. Missing or stale Bin
+Arrays may cause quote incompleteness; increasing retry frequency does not fix
+an incorrectly constructed account set.
 
 ## Atomic invariants
 
@@ -144,9 +169,13 @@ internal diagnostics, after redacting secret-bearing endpoint data.
 The executor ABI does not set Compute Budget instructions, recent blockhash,
 durable nonce, priority fee, Jito tip, or ALT. These are client responsibilities.
 
+The executor IDL is not sufficient to decode PumpSwap Pool/FeeConfig or
+Meteora LB Pair/Bitmap/Bin Array state. Those client-side schemas are pinned
+separately by `protocol-versions.lock` and described in
+`docs/protocol-contracts.md`.
+
 The current account-heavy transaction is expected to use a versioned v0 message
 with a reusable, activated Address Lookup Table. A 300,000 CU limit has been
 used as a validated integration baseline for representative fixed-direction and
 best-direction success paths, but the client must simulate after ABI, protocol,
 account-layout, or runtime changes and retain an explicit safety margin.
-

@@ -97,9 +97,65 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 - Rationale: these mechanisms change fee, freshness, concurrency, and failure
   semantics and should not complicate the initial implementation.
 
+## ADR-010: Select pool candidates off-chain and route direction per transaction
+
+- Status: accepted
+- Decision: the searcher may maintain many token and pool candidates, but each
+  executor transaction supplies exactly one target token, one PumpSwap pool,
+  and one Meteora pool. The client either selects a fixed direction or delegates
+  only that pair's direction to `execute_best_direction`.
+- Rationale: the existing Program is a bounded atomic executor, not a global
+  pool scanner. Keeping candidate discovery off-chain avoids unbounded account
+  inputs and compute cost.
+- Consequence: pool selection and direction selection are separate interfaces;
+  private pool-ranking logic is not documented in public architecture files.
+
+## ADR-011: Pin public protocol schemas independently of the executor ABI
+
+- Status: accepted
+- Decision: vendor hash-verified PumpSwap and Meteora IDLs from fixed official
+  commits and record them in `protocol-versions.lock`.
+- Rationale: the executor IDL describes the wrapper ABI but cannot decode the
+  external pools that the searcher must observe.
+- Consequence: protocol adapter changes require schema-parity tests and a
+  reviewed lock update. Unpinned upstream `main` content is not a production
+  dependency.
+
+## ADR-012: Treat observability records as a stable internal contract
+
+- Status: accepted
+- Decision: every signature is tracked independently with scheduling, signing,
+  RPC acknowledgement, snapshot freshness, blockhash context, observed and
+  landed slots, transaction index, terminal state, error, CU, and fee fields.
+- Rationale: these fields are required to distinguish stale construction, slow
+  broadcast, leader/queue delay, expiry, and on-chain rejection.
+- Consequence: transport implementations must emit the same normalized record
+  and redact endpoint credentials.
+
+## ADR-013: Require layered regression gates
+
+- Status: accepted
+- Decision: use Rust unit tests, deterministic fixtures, controlled
+  mainnet-state protocol integration, then explicitly authorized small mainnet
+  smoke tests.
+- Rationale: instruction construction alone cannot prove real CPI account
+  compatibility, while mainnet should not be the first test environment.
+- Consequence: fixed directions, best direction, both supported token-program
+  families, cashback, partial quote availability, rollback, v0 + ALT, and
+  terminal sender states must be represented in the regression matrix.
+
+## ADR-014: Keep small-RPC and larger-Jito modes as a future hypothesis
+
+- Status: proposed, deferred
+- Decision: evaluate a small fixed-amount on-chain-direction path over normal
+  RPC/TPU separately from a potential larger client-directed Jito path.
+- Rationale: they have different failure-fee, tip, latency, sizing, and quote
+  requirements.
+- Consequence: do not bake this split into the first transport API or describe
+  it as production policy before measurement.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR
 as superseded, add the replacement decision, update the executor pin if needed,
 and add regression evidence. Do not record private strategy parameters in ADRs.
-

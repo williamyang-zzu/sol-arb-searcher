@@ -1,0 +1,26 @@
+# Pinned public protocol schemas used by sol-arb-searcher.
+# Update each vendored IDL and its hash atomically.
+
+format_version = 1
+captured_date = "2026-08-16"
+
+[pump_amm]
+program_id = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+repository = "https://github.com/pump-fun/pump-public-docs"
+git_commit = "9c82f61cb711b044a17f770ab8ce9f9bdf78f333"
+source_path = "idl/pump_amm.json"
+idl_path = "idl/pump_amm.json"
+idl_sha256 = "6b5c7ec4e5ef9742fa99dc57b0d75b1031b379bba02a7e1b3c5a4cad68d77e56"
+idl_name = "pump_amm"
+idl_version = "0.1.0"
+
+[meteora_dlmm]
+program_id = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+repository = "https://github.com/MeteoraAg/dlmm-sdk"
+git_commit = "fb02e51ae677bbd18e76543f702dae40632426db"
+source_path = "idls/dlmm.json"
+idl_path = "idl/meteora_dlmm.json"
+idl_sha256 = "045c0f4af044be046b6a14b350077e4242e8ac026b64a855803dab30fcdd8b35"
+idl_name = "lb_clmm"
+idl_version = "0.12.0"
+verified_sdk_version = "@meteora-ag/dlmm 1.9.14"

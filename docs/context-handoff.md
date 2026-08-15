@@ -23,6 +23,26 @@ The searcher must not duplicate or weaken executor safety checks. The executor
 IDL and on-chain account validation are the final authority for whether a route
 can execute.
 
+## Target architecture and routing responsibility
+
+The intended system evolves toward multiple off-chain candidate pools feeding
+one atomic executor call at a time:
+
+```text
+public chain updates
+    -> pool registry with multiple token/pool candidates
+    -> candidate pair selection in the searcher
+    -> one PumpSwap pool + one Meteora pool + one fixed input amount
+    -> fixed-direction or on-chain best-direction executor instruction
+    -> final on-chain profit and balance invariants
+```
+
+The searcher selects the target token and a single PumpSwap/Meteora pool pair
+for each transaction. `execute_best_direction` chooses only between the two
+directions for that supplied pair; it does not search across tokens or pools.
+Candidate ranking remains private and is deliberately absent from this
+document.
+
 ## Accepted product scope
 
 The first production-oriented searcher should contain the following logical
@@ -39,9 +59,8 @@ modules, with typed boundaries between them:
    remaining accounts, and compile v0 transactions against the pinned IDL.
 5. Submission pipeline: construct/sign on schedule, broadcast without waiting
    for prior confirmations, and apply bounded retry/idempotency rules.
-6. Outcome monitor: track each signature independently and record broadcast
-   timing, relevant slots, transaction index, success/revert/expiry, error
-   class, compute units, and fees.
+6. Outcome monitor: track each signature independently and persist the
+   operational record defined below.
 
 These modules belong in one Rust repository so they can share types and avoid
 serialization overhead in the hot path. They may run as separate binaries or
@@ -56,10 +75,10 @@ The pinned executor exposes:
 - an on-chain best-direction path that evaluates the two supported directions
   for one supplied amount and executes an eligible direction atomically.
 
-All three modes accept an exact maximum route input amount in WSOL base units
-and a minimum gross WSOL profit in lamports. The Program does not search for an
-optimal input size. Dynamic amount optimization remains outside the current
-contract.
+All three modes accept one exact, fixed first-leg WSOL input amount in base
+units and a minimum gross WSOL profit in lamports. The amount is not a maximum
+range for the Program to search. Dynamic amount optimization remains outside
+the current contract.
 
 The executor supports legacy SPL target tokens and a deliberately restricted
 Token-2022 subset. It also accepts the Pump accounts required by the current
@@ -78,9 +97,51 @@ cashback-capable interface. Exact accounts and limitations are documented in
 - A repeated broadcast of the exact same serialized signed transaction is the
   same transaction, not a new attempt. Never regenerate a signature merely
   because an RPC acknowledgement is uncertain.
+- Use the explicitly configured RPC/transport only. An implementation must not
+  silently fall back to an unrelated public RPC when the configured endpoint is
+  slow or rate-limited.
 - Compute-unit limit and compute-unit price are client transaction settings,
   not executor instruction arguments. Simulate representative paths before
   changing their production defaults.
+
+## Outcome record requirements
+
+For every unique signed transaction, retain a redacted record containing:
+
+- job/sequence identifier and signature;
+- planned and actual broadcast timestamps;
+- schedule delay, construction/signing duration, and RPC acknowledgement time;
+- blockhash context slot and blockhash age at send time;
+- route snapshot version and snapshot age;
+- slot observed at broadcast, landed slot, and transaction index in the block;
+- blockhash-context-to-landed and broadcast-observed-to-landed slot deltas;
+- terminal state: `success`, `reverted`, or `expired`;
+- normalized error class plus the original redacted RPC/transaction error;
+- compute units consumed, total network fee, and priority-fee metadata when
+  available.
+
+An RPC acknowledgement error is not a terminal transaction result. Continue
+monitoring the already-created signature until it lands or its blockhash
+expires.
+
+## Verification gates
+
+Development should advance through these gates:
+
+1. Rust unit tests for decoders, account derivations, wire formats, and state
+   machines.
+2. Deterministic fixture tests for all executor instruction modes and token
+   compatibility branches.
+3. Surfpool or an equivalent controlled mainnet-state clone for real PumpSwap
+   and Meteora CPI regression, including both directions and best-direction
+   behavior.
+4. A small, explicitly authorized mainnet smoke test only after the earlier
+   gates pass.
+
+The regression matrix must include legacy SPL, supported Token-2022, Pump
+cashback, one incomplete direction with the other still executable, both
+directions incomplete, no profitable direction, profit rollback, v0 + ALT,
+and sender outcomes for success/revert/expiry.
 
 ## Current non-goals and deferred work
 
@@ -88,6 +149,10 @@ cashback-capable interface. Exact accounts and limitations are documented in
   milestone.
 - Jito bundle submission, durable nonce flows, and multi-machine rebroadcast
   are optional later transports, not prerequisites for the initial pipeline.
+- A possible later split is a small fixed-amount on-chain-direction path over
+  normal RPC/TPU and a separately measured larger-amount client-directed path
+  that may use Jito. This is a design hypothesis, not an accepted production
+  policy.
 - Supporting arbitrary DEX programs, arbitrary Token-2022 extensions, or
   unvalidated transfer-hook accounts is out of scope.
 - No document in this repository should disclose the private candidate scoring
@@ -100,4 +165,3 @@ types/interfaces for ingestion, pool snapshots, executor account bundles,
 transaction jobs, broadcast receipts, and terminal outcomes. It should then
 implement deterministic IDL-based instruction construction and offline tests
 before connecting a live RPC source or enabling any real transaction send.
-
