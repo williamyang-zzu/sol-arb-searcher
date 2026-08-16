@@ -1,24 +1,19 @@
 //! Latency-sensitive transaction-submission process entry point.
 
-mod broadcaster;
-mod config;
-mod intake;
-mod readiness;
-mod scheduler;
-mod signer;
-mod transaction_builder;
-
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use arb_executor_program_client::instruction::ExecutionArgs;
-use broadcaster::RpcTransport;
-use config::ExecutorConfig;
-use intake::CandidateIntake;
-use scheduler::AbsoluteScheduler;
-use signer::SigningKey;
+use sol_arb_executor_client::{
+    broadcaster::RpcTransport,
+    config::ExecutorConfig,
+    intake::CandidateIntake,
+    readiness,
+    scheduler::AbsoluteScheduler,
+    signer::SigningKey,
+    transaction_builder::{build_and_sign, EnvelopeConfig},
+};
 use tokio::sync::{watch, Semaphore};
-use transaction_builder::{build_and_sign, EnvelopeConfig};
 
 #[tokio::main]
 async fn main() -> Result<()> {

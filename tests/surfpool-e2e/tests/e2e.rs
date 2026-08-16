@@ -1,0 +1,321 @@
+use std::{env, path::Path, str::FromStr, time::Duration};
+
+use anyhow::{anyhow, bail, Context, Result};
+use arb_candidate_feed::{
+    pb::candidate_feed_server::CandidateFeedServer, server::CandidateFeedService,
+};
+use arb_contracts::{Address, CandidateUpdate, ExecutionMode, ExecutionProfileId};
+use arb_executor_program_client::{
+    accounts::{ExecutorAccounts, ProgramIds},
+    instruction::ExecutionArgs,
+};
+use arb_protocol_adapters::{meteora, pump, token, AccountSnapshot};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sol_arb_executor_client::{
+    broadcaster::RpcTransport,
+    intake::CandidateIntake,
+    signer::SigningKey,
+    transaction_builder::{build_and_sign, EnvelopeConfig},
+};
+use sol_arb_searcher::{
+    candidate::{RankedCandidateSet, ScoreWeights},
+    pool_registry::{PoolRegistry, RegistryHealth},
+    publisher::CandidatePublisher,
+};
+use solana_pubkey::Pubkey;
+use tokio::{net::TcpListener, sync::watch};
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::Server;
+
+const CU_LIMIT: u32 = 300_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeFixture {
+    rpc_url: String,
+    wallet_path: String,
+    lookup_table: String,
+    target_mint: String,
+    target_token_program: String,
+    pump_pool: AccountFixture,
+    pump_global: AccountFixture,
+    meteora_pair: AccountFixture,
+    meteora_bin_arrays: Vec<AccountFixture>,
+    meteora_bitmap_extension: Option<AccountFixture>,
+    execution_mode: String,
+    expected_first_program: String,
+    wsol_amount_in: u64,
+    min_profit_lamports: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountFixture {
+    address: String,
+    owner: String,
+    slot: u64,
+    data_base64: String,
+}
+
+impl AccountFixture {
+    fn snapshot(&self, sequence: u64) -> Result<AccountSnapshot> {
+        Ok(AccountSnapshot {
+            address: self.address.parse()?,
+            owner: self.owner.parse()?,
+            slot: self.slot,
+            local_sequence: sequence,
+            data: STANDARD
+                .decode(&self.data_base64)
+                .context("fixture account data is not valid base64")?,
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "started only by tests/surfpool/run.ts"]
+async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
+    if env::var("SURFPOOL_E2E_CHILD_GATE").as_deref() != Ok("isolated-local-surfnet") {
+        bail!("Surfpool E2E child gate is not enabled");
+    }
+    let fixture_path = env::var("SURFPOOL_E2E_RUNTIME_FIXTURE")
+        .context("missing ephemeral Surfpool runtime fixture")?;
+    let fixture: RuntimeFixture = serde_json::from_slice(
+        &std::fs::read(fixture_path).context("failed to read ephemeral runtime fixture")?,
+    )?;
+    ensure_loopback_rpc(&fixture.rpc_url)?;
+
+    let candidate = candidate_feed_round_trip(candidate_from_fixture(&fixture)?).await?;
+
+    let signer = SigningKey::from_file(Path::new(&fixture.wallet_path))?;
+    let transport = RpcTransport::new(fixture.rpc_url.clone(), Duration::from_secs(5))?;
+    let lookup_table = transport
+        .load_lookup_table(Pubkey::from_str(&fixture.lookup_table)?)
+        .await?;
+    let blockhash = transport.latest_blockhash().await?;
+    let mode = execution_mode(&fixture.execution_mode)?;
+    let accounts = ExecutorAccounts::derive(signer.pubkey(), &candidate, &ProgramIds::default());
+    let initial_wsol = token_balance(&fixture.rpc_url, accounts.user_wsol).await?;
+    let initial_target = token_balance(&fixture.rpc_url, accounts.user_target).await?;
+    let prepared = build_and_sign(
+        candidate,
+        mode,
+        ExecutionArgs {
+            wsol_amount_in: fixture.wsol_amount_in,
+            min_profit_lamports: fixture.min_profit_lamports,
+        },
+        EnvelopeConfig {
+            compute_unit_limit: CU_LIMIT,
+            compute_unit_price_micro_lamports: 300,
+        },
+        &lookup_table,
+        &blockhash,
+        &signer,
+    )?;
+    let signature = transport.broadcast(&prepared).await?;
+    let transaction = wait_for_transaction(&fixture.rpc_url, &signature).await?;
+    let meta = &transaction["meta"];
+    if !meta["err"].is_null() {
+        bail!("Surfpool transaction reverted");
+    }
+    let logs = meta["logMessages"]
+        .as_array()
+        .context("Surfpool transaction logs are missing")?;
+    let first_program = Pubkey::from_str(&fixture.expected_first_program)?;
+    assert_cpi_order(logs, first_program)?;
+    let consumed = meta["computeUnitsConsumed"]
+        .as_u64()
+        .context("Surfpool transaction CU value is missing")?;
+    if consumed == 0 || consumed > u64::from(CU_LIMIT) {
+        bail!("Surfpool transaction exceeded the CU acceptance range");
+    }
+    let final_wsol = token_balance(&fixture.rpc_url, accounts.user_wsol).await?;
+    let final_target = token_balance(&fixture.rpc_url, accounts.user_target).await?;
+    let required_wsol = initial_wsol
+        .checked_add(fixture.min_profit_lamports)
+        .context("minimum-profit assertion overflowed")?;
+    if final_wsol < required_wsol {
+        bail!("Surfpool success path did not preserve the minimum gross profit");
+    }
+    if final_target != initial_target {
+        bail!("Surfpool success path left a target-token residue");
+    }
+    Ok(())
+}
+
+async fn candidate_feed_round_trip(candidate: CandidateUpdate) -> Result<CandidateUpdate> {
+    let (mut publisher, feed_receiver) = CandidatePublisher::new(1);
+    publisher.set(candidate);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let service = CandidateFeedService::new(feed_receiver, ExecutionProfileId(1));
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(CandidateFeedServer::new(service))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+    });
+    let (sender, mut receiver) = watch::channel(None);
+    let intake = CandidateIntake::new(format!("http://{address}"), ExecutionProfileId(1));
+    let consumer = tokio::spawn(intake.run(sender));
+    let accepted_candidate = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            receiver.changed().await?;
+            if let Some(candidate) = receiver.borrow().clone() {
+                return Ok::<CandidateUpdate, watch::error::RecvError>(candidate);
+            }
+        }
+    })
+    .await
+    .context("candidate feed round-trip timed out")??;
+    consumer.abort();
+    server.abort();
+    Ok(accepted_candidate)
+}
+
+fn candidate_from_fixture(fixture: &RuntimeFixture) -> Result<CandidateUpdate> {
+    let target_mint: Address = fixture.target_mint.parse()?;
+    let target_token_program: Address = fixture.target_token_program.parse()?;
+    token::classify_owner(target_token_program)?;
+    let pump_pool = pump::parse_pool(&fixture.pump_pool.snapshot(1)?)?;
+    let pump_global = pump::parse_global_config(&fixture.pump_global.snapshot(2)?)?;
+    let meteora_pair = meteora::parse_pair(&fixture.meteora_pair.snapshot(3)?)?;
+    let wsol: Address = "So11111111111111111111111111111111111111112".parse()?;
+    if pump_pool.base_mint != target_mint || pump_pool.quote_mint != wsol {
+        bail!("Pump fixture mint relationship is invalid");
+    }
+    if !((meteora_pair.token_x_mint == target_mint && meteora_pair.token_y_mint == wsol)
+        || (meteora_pair.token_y_mint == target_mint && meteora_pair.token_x_mint == wsol))
+    {
+        bail!("Meteora fixture mint relationship is invalid");
+    }
+
+    let mut registry = PoolRegistry::default();
+    registry.set_health(RegistryHealth::Synced);
+    registry.set_token_program(target_mint, target_token_program);
+    registry.set_pump_global(pump_global);
+    registry.upsert_pump(pump_pool, 1);
+    registry.upsert_meteora(meteora_pair, 1);
+    for (index, account) in fixture.meteora_bin_arrays.iter().enumerate() {
+        let sequence = u64::try_from(index)?.saturating_add(4);
+        registry.upsert_bin_array(meteora::parse_bin_array(&account.snapshot(sequence)?)?);
+    }
+    if let Some(account) = &fixture.meteora_bitmap_extension {
+        registry.upsert_bitmap_extension(meteora::parse_bitmap_extension(
+            &account.snapshot(u64::MAX)?,
+        )?);
+    }
+    let observed_slot = registry.latest_slot();
+    let mut ranked = RankedCandidateSet::new(
+        ExecutionProfileId(1),
+        10_000,
+        20_000,
+        ScoreWeights {
+            activity: 1,
+            movement: 1,
+            fees: 1,
+        },
+    );
+    ranked.replace(registry.candidates(1, Duration::from_secs(60)));
+    let candidate = ranked
+        .best(1, observed_slot)
+        .context("Searcher did not produce a candidate from the Surfpool fixture")?;
+    if candidate.key.pump_pool != fixture.pump_pool.address.parse()?
+        || candidate.key.meteora_pool != fixture.meteora_pair.address.parse()?
+    {
+        bail!("Searcher selected a market other than the isolated fixture");
+    }
+    Ok(candidate)
+}
+
+fn execution_mode(value: &str) -> Result<ExecutionMode> {
+    match value {
+        "best-direction" => Ok(ExecutionMode::BestDirection),
+        "pump-to-meteora" => Ok(ExecutionMode::PumpToMeteora),
+        "meteora-to-pump" => Ok(ExecutionMode::MeteoraToPump),
+        _ => bail!("unsupported Surfpool execution mode"),
+    }
+}
+
+fn ensure_loopback_rpc(endpoint: &str) -> Result<()> {
+    let url = reqwest::Url::parse(endpoint)?;
+    if !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1")) {
+        bail!("Rust Surfpool E2E child accepts loopback RPC only");
+    }
+    Ok(())
+}
+
+async fn rpc_call(endpoint: &str, method: &'static str, params: Value) -> Result<Value> {
+    let response = reqwest::Client::new()
+        .post(endpoint)
+        .json(&json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}))
+        .send()
+        .await
+        .with_context(|| format!("{method} transport failed [endpoint redacted]"))?;
+    let body: Value = response.json().await?;
+    if body.get("error").is_some() {
+        bail!("{method} returned a local Surfpool RPC error");
+    }
+    body.get("result")
+        .cloned()
+        .ok_or_else(|| anyhow!("{method} response is missing result"))
+}
+
+async fn token_balance(endpoint: &str, account: Pubkey) -> Result<u64> {
+    let result = rpc_call(
+        endpoint,
+        "getTokenAccountBalance",
+        json!([account.to_string(), {"commitment":"processed"}]),
+    )
+    .await?;
+    result["value"]["amount"]
+        .as_str()
+        .context("token balance amount is missing")?
+        .parse()
+        .context("token balance amount is invalid")
+}
+
+async fn wait_for_transaction(endpoint: &str, signature: &str) -> Result<Value> {
+    for _ in 0..100 {
+        let result = rpc_call(
+            endpoint,
+            "getTransaction",
+            json!([signature, {
+                "commitment":"confirmed",
+                "encoding":"json",
+                "maxSupportedTransactionVersion":0
+            }]),
+        )
+        .await?;
+        if !result.is_null() {
+            return Ok(result);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bail!("Surfpool transaction did not reach confirmed state")
+}
+
+fn assert_cpi_order(logs: &[Value], expected_first: Pubkey) -> Result<()> {
+    let ids = ProgramIds::default();
+    let pump = format!("Program {} invoke [2]", ids.pump_program);
+    let meteora = format!("Program {} invoke [2]", ids.meteora_program);
+    let pump_index = logs
+        .iter()
+        .position(|line| line.as_str().is_some_and(|line| line.contains(&pump)))
+        .context("Pump CPI was not invoked")?;
+    let meteora_index = logs
+        .iter()
+        .position(|line| line.as_str().is_some_and(|line| line.contains(&meteora)))
+        .context("Meteora CPI was not invoked")?;
+    if expected_first == ids.pump_program && pump_index >= meteora_index {
+        bail!("Pump CPI was not first");
+    }
+    if expected_first == ids.meteora_program && meteora_index >= pump_index {
+        bail!("Meteora CPI was not first");
+    }
+    if expected_first != ids.pump_program && expected_first != ids.meteora_program {
+        bail!("expected first CPI program is unsupported");
+    }
+    Ok(())
+}

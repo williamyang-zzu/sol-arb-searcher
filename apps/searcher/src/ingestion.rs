@@ -44,6 +44,12 @@ impl HeliusWssSource {
         }
     }
 
+    /// Runs the reconnecting WSS ingestion loop until the receiver closes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the local normalized-event pipeline cannot
+    /// continue; endpoint-bearing transport errors are redacted internally.
     pub async fn run(&self, sender: mpsc::Sender<ChainEvent>) -> Result<()> {
         let mut reconnect_delay = Duration::from_millis(250);
         loop {

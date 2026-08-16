@@ -12,6 +12,11 @@ pub struct CandidatePublisher {
 
 impl CandidatePublisher {
     #[must_use]
+    /// Creates a latest-state publisher for a non-zero process epoch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `epoch` is zero.
     pub fn new(epoch: u64) -> (Self, watch::Receiver<CandidateEnvelope>) {
         assert!(epoch > 0, "stream epoch must be non-zero");
         let initial = CandidateEnvelope {

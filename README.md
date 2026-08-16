@@ -84,6 +84,19 @@ as an auxiliary parity reference for compute-budget ordering, v0/ALT handling,
 blockhash refresh, fixed cadence, and broadcast/confirmation separation. The
 vendored IDL and lock files remain the ABI authority.
 
+## Surfpool integration
+
+The repository now owns an explicitly gated Surfpool E2E harness under
+`tests/surfpool/`. It validates real PumpSwap/Meteora account decoding through
+Searcher candidate construction and the Rust Executor Client's atomic v0
+submission. It accepts only a hash-matched Executor `.so`, generates an
+ephemeral local trader, passes only loopback RPC to Rust, executes one
+controlled transaction, and tears all local state down afterward.
+
+See [the Surfpool harness guide](tests/surfpool/README.md). The ignored Rust E2E
+is never executed by ordinary `cargo test --workspace`; the outer gated harness
+must start the isolated Surfnet first.
+
 ## Repository boundary
 
 - `sol-arb-searcher` owns public-chain ingestion, protocol state adapters,

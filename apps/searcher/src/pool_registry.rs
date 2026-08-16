@@ -184,6 +184,11 @@ impl PoolRegistry {
         }
     }
 
+    /// Builds executable candidates from synchronized supported pool state.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the compile-time pinned WSOL address is malformed.
     pub fn candidates(&mut self, now_ms: u64, activity_window: Duration) -> Vec<CandidateContext> {
         if self.health != RegistryHealth::Synced {
             return Vec::new();

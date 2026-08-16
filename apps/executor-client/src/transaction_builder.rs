@@ -37,6 +37,12 @@ pub struct PreparedTransaction {
     pub last_valid_block_height: u64,
 }
 
+/// Builds, signs, serializes, and packet-size-checks a v0 transaction.
+///
+/// # Errors
+///
+/// Returns an error for an invalid route, v0 compilation failure,
+/// serialization failure, or an encoded transaction larger than 1,232 bytes.
 pub fn build_and_sign(
     candidate: CandidateUpdate,
     mode: ExecutionMode,

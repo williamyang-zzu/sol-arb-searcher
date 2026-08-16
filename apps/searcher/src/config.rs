@@ -20,6 +20,12 @@ pub struct SearcherConfig {
 }
 
 impl SearcherConfig {
+    /// Loads and validates Searcher runtime configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a required value is missing, malformed, unsafe,
+    /// or violates a feed/timing/ranking invariant.
     pub fn from_env() -> Result<Self> {
         let rpc_url = required("SEARCHER_RPC_URL")?;
         let wss_url = required("SEARCHER_WSS_URL")?;

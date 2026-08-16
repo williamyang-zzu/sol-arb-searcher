@@ -30,6 +30,11 @@ pub struct RpcReconciler {
 }
 
 impl RpcReconciler {
+    /// Creates a redacting RPC reconciler with a bounded timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying HTTP client cannot be configured.
     pub fn new(endpoint: String, timeout: Duration) -> Result<Self> {
         let client = Client::builder()
             .timeout(timeout)
@@ -42,6 +47,11 @@ impl RpcReconciler {
         })
     }
 
+    /// Fetches a consistent-enough full supported-market reconciliation set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, RPC, decoding, or relationship failures.
     pub async fn bootstrap(&self) -> Result<ReconciliationSnapshot> {
         let mut sequence = 0_u64;
         let mut context_slot = 0_u64;
@@ -107,6 +117,11 @@ impl RpcReconciler {
         })
     }
 
+    /// Fetches and classifies the owner of one account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, RPC, or malformed-response failures.
     pub async fn account_owner(&self, address: Address) -> Result<Option<Address>> {
         Ok(self
             .account_owners(vec![address])

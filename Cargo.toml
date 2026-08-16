@@ -7,6 +7,7 @@ members = [
     "crates/candidate-feed",
     "crates/protocol-adapters",
     "crates/executor-program-client",
+    "tests/surfpool-e2e",
 ]
 resolver = "2"
 

@@ -1,12 +1,5 @@
 //! Market-data process entry point.
 
-mod candidate;
-mod config;
-mod ingestion;
-mod pool_registry;
-mod publisher;
-mod rpc;
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -14,12 +7,14 @@ use arb_candidate_feed::{
     pb::candidate_feed_server::CandidateFeedServer, server::CandidateFeedService,
 };
 use arb_protocol_adapters::{meteora, pump};
-use candidate::{RankedCandidateSet, ScoreWeights};
-use config::SearcherConfig;
-use ingestion::{ChainEvent, HeliusWssSource};
-use pool_registry::{PoolRegistry, RegistryHealth};
-use publisher::CandidatePublisher;
-use rpc::{ReconciliationSnapshot, RpcReconciler};
+use sol_arb_searcher::{
+    candidate::{RankedCandidateSet, ScoreWeights},
+    config::SearcherConfig,
+    ingestion::{ChainEvent, HeliusWssSource},
+    pool_registry::{PoolRegistry, RegistryHealth},
+    publisher::CandidatePublisher,
+    rpc::{ReconciliationSnapshot, RpcReconciler},
+};
 use tokio::sync::mpsc;
 use tonic::transport::Server;
 

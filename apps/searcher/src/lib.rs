@@ -1,0 +1,8 @@
+//! Reusable Searcher process components.
+
+pub mod candidate;
+pub mod config;
+pub mod ingestion;
+pub mod pool_registry;
+pub mod publisher;
+pub mod rpc;

@@ -1,5 +1,6 @@
 # Rust build output
 /target/
+node_modules/
 **/*.rs.bk
 *.profraw
 *.profdata
@@ -29,6 +30,7 @@
 /logs/
 /reports/
 /tmp/
+/tests/surfpool/runtime/
 *.log
 
 # Coverage and benchmarks
@@ -41,4 +43,3 @@
 .vscode/
 *.swp
 *.swo
-

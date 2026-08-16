@@ -1,0 +1,27 @@
+[package]
+name = "sol-arb-surfpool-e2e"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+arb-candidate-feed = { path = "../../crates/candidate-feed" }
+arb-contracts = { path = "../../crates/contracts" }
+arb-executor-program-client = { path = "../../crates/executor-program-client" }
+arb-protocol-adapters = { path = "../../crates/protocol-adapters" }
+base64.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sol-arb-executor-client = { path = "../../apps/executor-client" }
+sol-arb-searcher = { path = "../../apps/searcher" }
+solana-pubkey.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+
+[lints]
+workspace = true

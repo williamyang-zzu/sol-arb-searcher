@@ -25,6 +25,12 @@ pub struct ExecutorConfig {
 }
 
 impl ExecutorConfig {
+    /// Loads and validates the Executor Client runtime configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a required value is missing, malformed, unsafe,
+    /// or inconsistent with another timing/sending setting.
     pub fn from_env() -> Result<Self> {
         let send_enabled = parse("EXECUTOR_SEND_ENABLED", "false")?;
         if send_enabled {

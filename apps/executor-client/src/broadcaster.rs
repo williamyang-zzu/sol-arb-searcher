@@ -25,6 +25,11 @@ pub struct RpcTransport {
 }
 
 impl RpcTransport {
+    /// Creates a redacting JSON-RPC transport with a bounded request timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying HTTP client cannot be configured.
     pub fn new(endpoint: String, timeout: Duration) -> Result<Self> {
         Ok(Self {
             endpoint,
@@ -36,6 +41,11 @@ impl RpcTransport {
         })
     }
 
+    /// Fetches a processed recent blockhash and its validity metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, RPC, or malformed-response failures.
     pub async fn latest_blockhash(&self) -> Result<BlockhashSnapshot> {
         let result = self
             .call("getLatestBlockhash", json!([{"commitment":"processed"}]))
@@ -55,6 +65,12 @@ impl RpcTransport {
         })
     }
 
+    /// Loads and validates a pre-created, activated lookup table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table is missing, invalid, deactivating,
+    /// not yet active, or cannot be fetched safely.
     pub async fn load_lookup_table(&self, key: Pubkey) -> Result<AddressLookupTableAccount> {
         let result = self
             .call(
@@ -93,6 +109,11 @@ impl RpcTransport {
         })
     }
 
+    /// Returns the current processed slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, RPC, or malformed-response failures.
     pub async fn current_slot(&self) -> Result<u64> {
         self.call("getSlot", json!([{"commitment":"processed"}]))
             .await?
@@ -100,6 +121,11 @@ impl RpcTransport {
             .ok_or_else(|| anyhow!("getSlot result is malformed"))
     }
 
+    /// Checks that every requested account currently exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, RPC, or malformed-response failures.
     pub async fn accounts_exist(&self, addresses: &[Pubkey]) -> Result<bool> {
         let keys: Vec<_> = addresses.iter().map(ToString::to_string).collect();
         let result = self
@@ -114,6 +140,11 @@ impl RpcTransport {
         Ok(values.len() == addresses.len() && values.iter().all(|value| !value.is_null()))
     }
 
+    /// Sends an already signed transaction without transport-side retries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport/RPC failures or a signature mismatch.
     pub async fn broadcast(&self, transaction: &PreparedTransaction) -> Result<String> {
         let encoded = STANDARD.encode(&transaction.wire_bytes);
         let result = self

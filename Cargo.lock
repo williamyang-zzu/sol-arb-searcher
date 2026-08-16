@@ -1937,6 +1937,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "sol-arb-surfpool-e2e"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arb-candidate-feed",
+ "arb-contracts",
+ "arb-executor-program-client",
+ "arb-protocol-adapters",
+ "base64",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sol-arb-executor-client",
+ "sol-arb-searcher",
+ "solana-pubkey",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
+
+[[package]]
 name = "solana-address-lookup-table-interface"
 version = "2.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

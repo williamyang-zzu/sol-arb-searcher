@@ -13,6 +13,11 @@ pub struct SigningKey {
 }
 
 impl SigningKey {
+    /// Loads the local signing key while redacting the path from errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the keypair file cannot be read or decoded.
     pub fn from_file(path: &Path) -> Result<Self> {
         let keypair = read_keypair_file(path)
             .map_err(|_| anyhow::anyhow!("failed to load configured signer"))
@@ -31,6 +36,7 @@ impl SigningKey {
     }
 
     #[cfg(test)]
+    #[must_use]
     pub fn from_test_seed(seed: [u8; 32]) -> Self {
         Self {
             keypair: Keypair::new_from_array(seed),
