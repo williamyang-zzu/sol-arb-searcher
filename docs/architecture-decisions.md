@@ -154,6 +154,40 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 - Consequence: do not bake this split into the first transport API or describe
   it as production policy before measurement.
 
+## ADR-015: Run searcher and executor as independent processes
+
+- Status: accepted
+- Decision: provide separate `searcher` and off-chain `executor-client`
+  binaries. The searcher owns observation, pool maintenance, and candidate
+  preparation; the executor client owns Program-call construction, signing,
+  scheduling, and broadcast.
+- Rationale: the two workloads have different latency, fault, scaling, and
+  secret-handling boundaries and may later run on separate hosts.
+- Consequence: communication uses a small versioned contract that works both
+  in-process and across machines. The initial skeleton does not prematurely
+  select a queue, RPC framework, or serialization format.
+
+## ADR-016: Keep monitoring outside the submission critical path
+
+- Status: accepted
+- Decision: provide an independently runnable monitor that consumes public
+  attempt identifiers/signatures and tracks terminal outcomes.
+- Rationale: confirmation polling must not delay construction or broadcast of
+  the next transaction, and monitoring can scale independently.
+- Consequence: the monitor cannot sign, select candidates, or initiate retries;
+  storage and metrics backends remain replaceable.
+
+## ADR-017: Share contracts and narrow client libraries, not business logic
+
+- Status: accepted
+- Decision: share only transport-neutral contracts, pinned protocol adapters,
+  and the pinned executor Program client library. Keep search policy and
+  submission policy in their owning processes.
+- Rationale: this avoids duplication without coupling independent deployments
+  through mutable state or an oversized common library.
+- Consequence: future features such as new transports or candidate policies
+  extend owner-local interfaces unless a true cross-process contract is needed.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

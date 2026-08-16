@@ -4,8 +4,33 @@ An off-chain Rust system for maintaining supported Solana market state,
 constructing calls to the separately deployed `sol-arb-executor` Program,
 broadcasting signed transactions, and monitoring their outcomes.
 
-The repository is intentionally at the architecture/bootstrap stage. Production
-crate layout and live data-source choices should be reviewed before scaffolding.
+The repository is intentionally at the architecture/bootstrap stage. Its Rust
+workspace now defines process and library boundaries, but contains no live data
+source, private candidate policy, signing implementation, or enabled transport.
+
+## Workspace layout
+
+```text
+apps/
+  searcher/          chain ingestion, pool state, candidate preparation
+  executor-client/   transaction construction, signing, scheduling, broadcast
+  monitor/           independent signature outcome tracking and statistics
+crates/
+  contracts/         versioned transport-neutral process contracts
+  protocol-adapters/ pinned PumpSwap, Meteora, and token decoding boundary
+  executor-program-client/
+                     pinned on-chain Program instruction/account construction
+```
+
+`searcher` supplies selected token/pool-pair execution requests to
+`executor-client`. The two are separate processes even when deployed on one
+host. Their shared contract is transport-neutral so a later deployment may
+place them on separate hosts without merging their responsibilities. `monitor`
+is independently runnable and is not on the transaction-submission critical
+path.
+
+Each crate has a local `AGENTS.md` describing its scope, forbidden coupling,
+deferred choices, and minimum verification requirements.
 
 ## Repository boundary
 
@@ -16,6 +41,12 @@ crate layout and live data-source choices should be reviewed before scaffolding.
   Meteora CPI execution, atomic rollback, and minimum gross WSOL profit checks.
 - Each executor transaction contains one target token and one PumpSwap/Meteora
   pool pair. Candidate selection across multiple pools remains off-chain.
+
+## Language boundary
+
+- Rust: production logic, integration tests, and performance tests.
+- TypeScript: official-SDK parity and auxiliary analysis only.
+- Shell: controlled environment startup and CI orchestration only.
 
 ## Documentation
 

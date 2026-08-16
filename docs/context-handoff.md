@@ -62,9 +62,11 @@ modules, with typed boundaries between them:
 6. Outcome monitor: track each signature independently and persist the
    operational record defined below.
 
-These modules belong in one Rust repository so they can share types and avoid
-serialization overhead in the hot path. They may run as separate binaries or
-processes where fault isolation and latency require it.
+These modules belong in one Rust repository. The searcher and off-chain
+executor client are separate binaries/processes even when deployed on one host,
+and may later run on different hosts. They share versioned typed contracts
+rather than mutable global state. Outcome monitoring is a third independently
+runnable process and remains outside the submission critical path.
 
 ## Executor capabilities the client may use
 
