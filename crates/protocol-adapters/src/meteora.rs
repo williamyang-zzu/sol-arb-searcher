@@ -1,1 +1,305 @@
 //! Meteora DLMM account decoding and public protocol interpretation.
+
+use std::str::FromStr;
+
+use arb_contracts::Address;
+use thiserror::Error;
+
+use crate::AccountSnapshot;
+
+pub const LB_PAIR_DISCRIMINATOR: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
+pub const BIN_ARRAY_DISCRIMINATOR: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
+pub const BITMAP_EXTENSION_DISCRIMINATOR: [u8; 8] = [80, 111, 124, 113, 55, 237, 18, 5];
+const TOKEN_X_OFFSET: usize = 88;
+const TOKEN_Y_OFFSET: usize = 120;
+const RESERVE_X_OFFSET: usize = 152;
+const RESERVE_Y_OFFSET: usize = 184;
+const ORACLE_OFFSET: usize = 552;
+const ACTIVE_ID_OFFSET: usize = 76;
+const BIN_STEP_OFFSET: usize = 80;
+const BIN_ARRAY_PAIR_OFFSET: usize = 24;
+const FEE_PRECISION: u128 = 1_000_000_000;
+const MAX_FEE_RATE: u128 = 100_000_000;
+
+#[must_use]
+/// Returns the pinned Meteora DLMM Program address.
+///
+/// # Panics
+///
+/// Panics only if the compile-time pinned address is malformed.
+pub fn program_id() -> Address {
+    Address::from_str("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo")
+        .expect("hard-coded Meteora program id must be valid")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FeeParameters {
+    pub bin_step: u16,
+    pub base_factor: u16,
+    pub base_fee_power_factor: u8,
+    pub variable_fee_control: u32,
+    pub volatility_accumulator: u32,
+}
+
+impl FeeParameters {
+    /// Reproduces the pinned DLMM integer fee calculation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeteoraDecodeError::ArithmeticOverflow`] for invalid arithmetic.
+    pub fn total_rate(self) -> Result<u128, MeteoraDecodeError> {
+        let power = 10_u128
+            .checked_pow(u32::from(self.base_fee_power_factor))
+            .ok_or(MeteoraDecodeError::ArithmeticOverflow)?;
+        let base = u128::from(self.base_factor)
+            .checked_mul(u128::from(self.bin_step))
+            .and_then(|value| value.checked_mul(10))
+            .and_then(|value| value.checked_mul(power))
+            .ok_or(MeteoraDecodeError::ArithmeticOverflow)?;
+        let variable = if self.variable_fee_control == 0 {
+            0
+        } else {
+            let volatility_bin = u128::from(self.volatility_accumulator)
+                .checked_mul(u128::from(self.bin_step))
+                .ok_or(MeteoraDecodeError::ArithmeticOverflow)?;
+            u128::from(self.variable_fee_control)
+                .checked_mul(
+                    volatility_bin
+                        .checked_mul(volatility_bin)
+                        .ok_or(MeteoraDecodeError::ArithmeticOverflow)?,
+                )
+                .and_then(|value| value.checked_add(99_999_999_999))
+                .ok_or(MeteoraDecodeError::ArithmeticOverflow)?
+                / 100_000_000_000
+        };
+        Ok(base
+            .checked_add(variable)
+            .ok_or(MeteoraDecodeError::ArithmeticOverflow)?
+            .min(MAX_FEE_RATE))
+    }
+
+    /// Converts the fee rate to basis points, rounding upward.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeteoraDecodeError::ArithmeticOverflow`] for invalid arithmetic.
+    pub fn total_bps_ceil(self) -> Result<u32, MeteoraDecodeError> {
+        let rate = self.total_rate()?;
+        let bps = rate
+            .checked_mul(10_000)
+            .and_then(|value| value.checked_add(FEE_PRECISION - 1))
+            .ok_or(MeteoraDecodeError::ArithmeticOverflow)?
+            / FEE_PRECISION;
+        bps.try_into()
+            .map_err(|_| MeteoraDecodeError::ArithmeticOverflow)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MeteoraPairSnapshot {
+    pub address: Address,
+    pub slot: u64,
+    pub local_sequence: u64,
+    pub token_x_mint: Address,
+    pub token_y_mint: Address,
+    pub reserve_x: Address,
+    pub reserve_y: Address,
+    pub oracle: Address,
+    pub active_id: i32,
+    pub fee_parameters: FeeParameters,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BinArraySnapshot {
+    pub address: Address,
+    pub slot: u64,
+    pub local_sequence: u64,
+    pub index: i64,
+    pub lb_pair: Address,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BitmapExtensionSnapshot {
+    pub address: Address,
+    pub slot: u64,
+    pub local_sequence: u64,
+    pub lb_pair: Address,
+}
+
+/// Decodes the pinned DLMM pair layout.
+///
+/// # Errors
+///
+/// Returns [`MeteoraDecodeError`] for an owner/layout mismatch or invalid field.
+pub fn parse_pair(account: &AccountSnapshot) -> Result<MeteoraPairSnapshot, MeteoraDecodeError> {
+    validate(account, LB_PAIR_DISCRIMINATOR)?;
+    let base = 8;
+    Ok(MeteoraPairSnapshot {
+        address: account.address,
+        slot: account.slot,
+        local_sequence: account.local_sequence,
+        token_x_mint: read_address(&account.data, TOKEN_X_OFFSET)?,
+        token_y_mint: read_address(&account.data, TOKEN_Y_OFFSET)?,
+        reserve_x: read_address(&account.data, RESERVE_X_OFFSET)?,
+        reserve_y: read_address(&account.data, RESERVE_Y_OFFSET)?,
+        oracle: read_address(&account.data, ORACLE_OFFSET)?,
+        active_id: read_i32(&account.data, ACTIVE_ID_OFFSET)?,
+        fee_parameters: FeeParameters {
+            bin_step: read_u16(&account.data, BIN_STEP_OFFSET)?,
+            base_factor: read_u16(&account.data, base)?,
+            base_fee_power_factor: *account
+                .data
+                .get(base + 26)
+                .ok_or(MeteoraDecodeError::DataTooShort)?,
+            variable_fee_control: read_u32(&account.data, base + 8)?,
+            volatility_accumulator: read_u32(&account.data, base + 32)?,
+        },
+    })
+}
+
+/// Decodes the pinned DLMM Bin Array prefix.
+///
+/// # Errors
+///
+/// Returns [`MeteoraDecodeError`] for an owner/layout mismatch or invalid field.
+pub fn parse_bin_array(account: &AccountSnapshot) -> Result<BinArraySnapshot, MeteoraDecodeError> {
+    validate(account, BIN_ARRAY_DISCRIMINATOR)?;
+    Ok(BinArraySnapshot {
+        address: account.address,
+        slot: account.slot,
+        local_sequence: account.local_sequence,
+        index: read_i64(&account.data, 8)?,
+        lb_pair: read_address(&account.data, BIN_ARRAY_PAIR_OFFSET)?,
+    })
+}
+
+/// Decodes the pinned DLMM bitmap-extension prefix.
+///
+/// # Errors
+///
+/// Returns [`MeteoraDecodeError`] for an owner/layout mismatch or invalid field.
+pub fn parse_bitmap_extension(
+    account: &AccountSnapshot,
+) -> Result<BitmapExtensionSnapshot, MeteoraDecodeError> {
+    validate(account, BITMAP_EXTENSION_DISCRIMINATOR)?;
+    Ok(BitmapExtensionSnapshot {
+        address: account.address,
+        slot: account.slot,
+        local_sequence: account.local_sequence,
+        lb_pair: read_address(&account.data, 8)?,
+    })
+}
+
+fn validate(account: &AccountSnapshot, discriminator: [u8; 8]) -> Result<(), MeteoraDecodeError> {
+    if account.owner != program_id() {
+        return Err(MeteoraDecodeError::InvalidOwner);
+    }
+    if account.data.get(..8) != Some(discriminator.as_slice()) {
+        return Err(MeteoraDecodeError::InvalidDiscriminator);
+    }
+    Ok(())
+}
+
+fn read_address(data: &[u8], offset: usize) -> Result<Address, MeteoraDecodeError> {
+    let value: [u8; 32] = data
+        .get(offset..offset + 32)
+        .ok_or(MeteoraDecodeError::DataTooShort)?
+        .try_into()
+        .map_err(|_| MeteoraDecodeError::DataTooShort)?;
+    Ok(Address::new(value))
+}
+
+fn read_u16(data: &[u8], offset: usize) -> Result<u16, MeteoraDecodeError> {
+    let value = data
+        .get(offset..offset + 2)
+        .ok_or(MeteoraDecodeError::DataTooShort)?
+        .try_into()
+        .map_err(|_| MeteoraDecodeError::DataTooShort)?;
+    Ok(u16::from_le_bytes(value))
+}
+
+fn read_u32(data: &[u8], offset: usize) -> Result<u32, MeteoraDecodeError> {
+    let value = data
+        .get(offset..offset + 4)
+        .ok_or(MeteoraDecodeError::DataTooShort)?
+        .try_into()
+        .map_err(|_| MeteoraDecodeError::DataTooShort)?;
+    Ok(u32::from_le_bytes(value))
+}
+
+fn read_i32(data: &[u8], offset: usize) -> Result<i32, MeteoraDecodeError> {
+    let value = data
+        .get(offset..offset + 4)
+        .ok_or(MeteoraDecodeError::DataTooShort)?
+        .try_into()
+        .map_err(|_| MeteoraDecodeError::DataTooShort)?;
+    Ok(i32::from_le_bytes(value))
+}
+
+fn read_i64(data: &[u8], offset: usize) -> Result<i64, MeteoraDecodeError> {
+    let value = data
+        .get(offset..offset + 8)
+        .ok_or(MeteoraDecodeError::DataTooShort)?
+        .try_into()
+        .map_err(|_| MeteoraDecodeError::DataTooShort)?;
+    Ok(i64::from_le_bytes(value))
+}
+
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum MeteoraDecodeError {
+    #[error("Meteora account is not owned by the pinned DLMM program")]
+    InvalidOwner,
+    #[error("Meteora account discriminator does not match the expected type")]
+    InvalidDiscriminator,
+    #[error("Meteora account data is shorter than the pinned layout")]
+    DataTooShort,
+    #[error("Meteora fee arithmetic overflowed")]
+    ArithmeticOverflow,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(data: Vec<u8>) -> AccountSnapshot {
+        AccountSnapshot {
+            address: Address::new([9; 32]),
+            owner: program_id(),
+            slot: 42,
+            local_sequence: 3,
+            data,
+        }
+    }
+
+    #[test]
+    fn fee_vector_matches_pinned_executor_math() {
+        let parameters = FeeParameters {
+            bin_step: 100,
+            base_factor: 20_000,
+            base_fee_power_factor: 0,
+            variable_fee_control: 0,
+            volatility_accumulator: 0,
+        };
+        assert_eq!(parameters.total_bps_ceil(), Ok(200));
+    }
+
+    #[test]
+    fn parses_bin_array_membership() {
+        let mut data = vec![0; BIN_ARRAY_PAIR_OFFSET + 32];
+        data[..8].copy_from_slice(&BIN_ARRAY_DISCRIMINATOR);
+        data[8..16].copy_from_slice(&(-7_i64).to_le_bytes());
+        data[BIN_ARRAY_PAIR_OFFSET..BIN_ARRAY_PAIR_OFFSET + 32].copy_from_slice(&[4; 32]);
+        let parsed = parse_bin_array(&account(data)).expect("fixture must parse");
+        assert_eq!(parsed.index, -7);
+        assert_eq!(parsed.lb_pair, Address::new([4; 32]));
+    }
+
+    #[test]
+    fn parses_bitmap_extension_membership() {
+        let mut data = vec![0; 40];
+        data[..8].copy_from_slice(&BITMAP_EXTENSION_DISCRIMINATOR);
+        data[8..40].copy_from_slice(&[6; 32]);
+        let parsed = parse_bitmap_extension(&account(data)).expect("fixture must parse");
+        assert_eq!(parsed.lb_pair, Address::new([6; 32]));
+    }
+}

@@ -164,8 +164,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 - Rationale: the two workloads have different latency, fault, scaling, and
   secret-handling boundaries and may later run on separate hosts.
 - Consequence: communication uses a small versioned contract that works both
-  in-process and across machines. The initial skeleton does not prematurely
-  select a queue, RPC framework, or serialization format.
+  in-process and across machines. Transport selection was initially deferred;
+  ADR-018 records the later acceptance of the first gRPC implementation.
 
 ## ADR-016: Keep monitoring outside the submission critical path
 
@@ -187,6 +187,28 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   through mutable state or an oversized common library.
 - Consequence: future features such as new transports or candidate policies
   extend owner-local interfaces unless a true cross-process contract is needed.
+
+## ADR-018: Use a replaceable latest-state gRPC candidate feed
+
+- Status: accepted
+- Decision: Searcher serves a versioned latest-candidate state over internal
+  gRPC; Executor Client subscribes and controls its own send cadence.
+- Rationale: a candidate is current state rather than a FIFO execution job, so
+  reconnecting consumers should receive the newest full state immediately.
+- Consequence: epoch/sequence/profile validation is mandatory, stale or replayed
+  updates are ignored, and the transport remains replaceable if the processes
+  later move to separate hosts.
+
+## ADR-019: Keep account preparation outside the send path
+
+- Status: accepted for the first runtime
+- Decision: Executor Client asynchronously checks the trader's required token
+  accounts and suppresses unprepared candidates; it does not automatically
+  spend rent or create accounts.
+- Rationale: ATA creation is an infrequent state mutation and must not add
+  latency, hidden cost, or a new failure mode to each arbitrage attempt.
+- Consequence: automatic/pre-warmed preparation may be added as a separately
+  authorized control-plane feature. It cannot run implicitly in the hot path.
 
 ## Decision update rule
 

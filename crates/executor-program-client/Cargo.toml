@@ -7,6 +7,12 @@ rust-version.workspace = true
 
 [dependencies]
 arb-contracts = { path = "../contracts" }
+solana-instruction.workspace = true
+solana-pubkey.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

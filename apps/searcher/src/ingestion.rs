@@ -1,1 +1,225 @@
 //! Receives public-chain updates and normalizes their provenance.
+
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use anyhow::{anyhow, Context, Result};
+use arb_contracts::Address;
+use arb_protocol_adapters::{meteora, pump, AccountSnapshot};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::{sync::mpsc, time::sleep};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ChainEvent {
+    Account(AccountSnapshot),
+    TokenProgram {
+        mint: Address,
+        program: Address,
+    },
+    Activity {
+        slot: u64,
+        signature: String,
+        program: Address,
+    },
+    Slot(u64),
+    GapDetected,
+}
+
+pub struct HeliusWssSource {
+    endpoint: String,
+    sequence: AtomicU64,
+}
+
+impl HeliusWssSource {
+    #[must_use]
+    pub fn new(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            sequence: AtomicU64::new(0),
+        }
+    }
+
+    pub async fn run(&self, sender: mpsc::Sender<ChainEvent>) -> Result<()> {
+        let mut reconnect_delay = Duration::from_millis(250);
+        loop {
+            match self.run_connection(&sender).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(error = %sanitize_error(&error), "WSS stream disconnected");
+                    if sender.send(ChainEvent::GapDetected).await.is_err() {
+                        return Ok(());
+                    }
+                    sleep(reconnect_delay).await;
+                    reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(8));
+                }
+            }
+        }
+    }
+
+    async fn run_connection(&self, sender: &mpsc::Sender<ChainEvent>) -> Result<()> {
+        let (stream, _) = connect_async(&self.endpoint)
+            .await
+            .context("failed to connect to configured WSS endpoint")?;
+        let (mut sink, mut source) = stream.split();
+        for request in subscription_requests() {
+            sink.send(Message::Text(request.to_string().into())).await?;
+        }
+        while let Some(message) = source.next().await {
+            match message? {
+                Message::Text(text) => {
+                    if let Some(event) = self.parse_message(&text)? {
+                        sender
+                            .send(event)
+                            .await
+                            .map_err(|_| anyhow!("ingestion receiver closed"))?;
+                    }
+                }
+                Message::Ping(payload) => sink.send(Message::Pong(payload)).await?,
+                Message::Close(_) => return Err(anyhow!("WSS peer closed the stream")),
+                _ => {}
+            }
+        }
+        Err(anyhow!("WSS stream ended"))
+    }
+
+    fn parse_message(&self, text: &str) -> Result<Option<ChainEvent>> {
+        let message: Value = serde_json::from_str(text)?;
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let result = &message["params"]["result"];
+        match method {
+            "programNotification" | "accountNotification" => {
+                let slot = result["context"]["slot"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("account notification is missing slot"))?;
+                let value = &result["value"];
+                let pubkey = value
+                    .get("pubkey")
+                    .and_then(Value::as_str)
+                    .or_else(|| message["params"].get("pubkey").and_then(Value::as_str))
+                    .ok_or_else(|| anyhow!("account notification is missing pubkey"))?;
+                let account = value.get("account").unwrap_or(value);
+                let owner = account["owner"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("account notification is missing owner"))?;
+                let encoded = account["data"]
+                    .as_array()
+                    .and_then(|parts| parts.first())
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("account notification is missing base64 data"))?;
+                let data = STANDARD.decode(encoded)?;
+                Ok(Some(ChainEvent::Account(AccountSnapshot {
+                    address: pubkey.parse()?,
+                    owner: owner.parse()?,
+                    slot,
+                    local_sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1,
+                    data,
+                })))
+            }
+            "logsNotification" => {
+                let slot = result["context"]["slot"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("logs notification is missing slot"))?;
+                let signature = result["value"]["signature"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("logs notification is missing signature"))?;
+                let logs = result["value"]["logs"]
+                    .as_array()
+                    .ok_or_else(|| anyhow!("logs notification is missing logs"))?;
+                let program = if logs.iter().any(|line| {
+                    line.as_str()
+                        .is_some_and(|line| line.contains(&pump::program_id().to_string()))
+                }) {
+                    pump::program_id()
+                } else {
+                    meteora::program_id()
+                };
+                Ok(Some(ChainEvent::Activity {
+                    slot,
+                    signature: signature.to_owned(),
+                    program,
+                }))
+            }
+            "slotNotification" => Ok(result["slot"].as_u64().map(ChainEvent::Slot)),
+            _ => Ok(None),
+        }
+    }
+}
+
+fn subscription_requests() -> Vec<Value> {
+    let pump_discriminator = bs58::encode(pump::POOL_DISCRIMINATOR).into_string();
+    let pump_global_discriminator = bs58::encode(pump::GLOBAL_CONFIG_DISCRIMINATOR).into_string();
+    let meteora_pair_discriminator = bs58::encode(meteora::LB_PAIR_DISCRIMINATOR).into_string();
+    let meteora_bin_discriminator = bs58::encode(meteora::BIN_ARRAY_DISCRIMINATOR).into_string();
+    let meteora_bitmap_discriminator =
+        bs58::encode(meteora::BITMAP_EXTENSION_DISCRIMINATOR).into_string();
+    vec![
+        program_subscription(1, pump::program_id(), &pump_discriminator),
+        program_subscription(2, pump::program_id(), &pump_global_discriminator),
+        program_subscription(3, meteora::program_id(), &meteora_pair_discriminator),
+        program_subscription(4, meteora::program_id(), &meteora_bin_discriminator),
+        program_subscription(5, meteora::program_id(), &meteora_bitmap_discriminator),
+        logs_subscription(6, pump::program_id()),
+        logs_subscription(7, meteora::program_id()),
+        json!({"jsonrpc":"2.0","id":8,"method":"slotSubscribe"}),
+    ]
+}
+
+fn program_subscription(id: u64, program: Address, discriminator: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "programSubscribe",
+        "params": [program.to_string(), {
+            "commitment": "processed",
+            "encoding": "base64",
+            "filters": [{"memcmp": {"offset": 0, "bytes": discriminator}}]
+        }]
+    })
+}
+
+fn logs_subscription(id: u64, program: Address) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "logsSubscribe",
+        "params": [{"mentions": [program.to_string()]}, {"commitment": "processed"}]
+    })
+}
+
+fn sanitize_error(error: &anyhow::Error) -> String {
+    let message = error.to_string();
+    if message.contains("http://") || message.contains("https://") || message.contains("wss://") {
+        "stream transport error [endpoint redacted]".to_owned()
+    } else {
+        message
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscription_filters_are_pinned() {
+        let requests = subscription_requests();
+        assert_eq!(requests.len(), 8);
+        assert_eq!(requests[0]["params"][0], pump::program_id().to_string());
+        assert_eq!(requests[1]["params"][0], pump::program_id().to_string());
+        assert_eq!(requests[2]["params"][0], meteora::program_id().to_string());
+    }
+
+    #[test]
+    fn transport_error_redacts_endpoints() {
+        let error = anyhow!("failed wss://example.invalid/?api-key=secret");
+        let sanitized = sanitize_error(&error);
+        assert!(!sanitized.contains("secret"));
+        assert!(!sanitized.contains("example.invalid"));
+    }
+}

@@ -3,3 +3,14 @@
 pub mod meteora;
 pub mod pump;
 pub mod token;
+
+use arb_contracts::Address;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountSnapshot {
+    pub address: Address,
+    pub owner: Address,
+    pub slot: u64,
+    pub local_sequence: u64,
+    pub data: Vec<u8>,
+}

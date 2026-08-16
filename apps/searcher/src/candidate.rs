@@ -1,1 +1,212 @@
 //! Produces eligible execution requests without exposing private ranking policy.
+
+use std::collections::HashMap;
+
+use arb_contracts::{CandidateId, CandidateUpdate, ExecutionProfileId, SnapshotRef};
+
+use crate::pool_registry::CandidateContext;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Priority(i128);
+
+pub struct RankedCandidateSet {
+    entries: HashMap<CandidateId, RankedEntry>,
+    next_version: u64,
+    profile_id: ExecutionProfileId,
+    ttl_slots: u64,
+    max_total_fee_bps: u32,
+    weights: ScoreWeights,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScoreWeights {
+    pub activity: i128,
+    pub movement: i128,
+    pub fees: i128,
+}
+
+struct RankedEntry {
+    context: CandidateContext,
+    priority: Priority,
+    version: u64,
+}
+
+impl RankedCandidateSet {
+    #[must_use]
+    pub fn new(
+        profile_id: ExecutionProfileId,
+        ttl_slots: u64,
+        max_total_fee_bps: u32,
+        weights: ScoreWeights,
+    ) -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_version: 1,
+            profile_id,
+            ttl_slots,
+            max_total_fee_bps,
+            weights,
+        }
+    }
+
+    pub fn replace(&mut self, candidates: Vec<CandidateContext>) {
+        let mut next = HashMap::with_capacity(candidates.len());
+        for context in candidates {
+            let total_fee = context.pump_fee_bps.saturating_add(context.meteora_fee_bps);
+            if total_fee > self.max_total_fee_bps {
+                continue;
+            }
+            let id = context.key.id();
+            let priority = score(&context, self.weights);
+            let version = self
+                .entries
+                .get(&id)
+                .filter(|entry| {
+                    entry.priority == priority && entry.context.source_slot == context.source_slot
+                })
+                .map_or_else(
+                    || {
+                        let version = self.next_version;
+                        self.next_version = self.next_version.saturating_add(1);
+                        version
+                    },
+                    |entry| entry.version,
+                );
+            next.insert(
+                id,
+                RankedEntry {
+                    context,
+                    priority,
+                    version,
+                },
+            );
+        }
+        self.entries = next;
+    }
+
+    #[must_use]
+    pub fn best(&self, now_unix_ms: u64, observed_slot: u64) -> Option<CandidateUpdate> {
+        let (candidate_id, entry) = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.context.source_slot.saturating_add(self.ttl_slots) >= observed_slot
+            })
+            .max_by(|(left_id, left), (right_id, right)| {
+                left.priority
+                    .cmp(&right.priority)
+                    .then_with(|| right_id.0.cmp(&left_id.0))
+            })?;
+        Some(CandidateUpdate {
+            candidate_id: *candidate_id,
+            candidate_version: entry.version,
+            execution_profile_id: self.profile_id,
+            key: entry.context.key,
+            snapshot: SnapshotRef {
+                source_slot: entry.context.source_slot,
+                version: entry.version,
+                observed_at_unix_ms: now_unix_ms,
+            },
+            valid_until_slot: entry.context.source_slot.saturating_add(self.ttl_slots),
+            market: entry.context.market.clone(),
+        })
+    }
+}
+
+fn score(context: &CandidateContext, weights: ScoreWeights) -> Priority {
+    let activity = i128::from(context.activity_count).saturating_mul(weights.activity);
+    let movement = i128::from(context.active_bin_delta).saturating_mul(weights.movement);
+    let fees = i128::from(context.pump_fee_bps.saturating_add(context.meteora_fee_bps))
+        .saturating_mul(weights.fees);
+    Priority(activity.saturating_add(movement).saturating_sub(fees))
+}
+
+#[cfg(test)]
+mod tests {
+    use arb_contracts::{Address, CandidateKey, MarketExecutionContext};
+
+    use super::*;
+
+    fn candidate(byte: u8, activity: u64, fee: u32) -> CandidateContext {
+        CandidateContext {
+            key: CandidateKey {
+                target_mint: Address::new([byte; 32]),
+                pump_pool: Address::new([byte + 1; 32]),
+                meteora_pool: Address::new([byte + 2; 32]),
+            },
+            source_slot: 100,
+            pump_fee_bps: fee,
+            meteora_fee_bps: 0,
+            activity_count: activity,
+            active_bin_delta: 0,
+            market: MarketExecutionContext {
+                target_token_program: Address::new([10; 32]),
+                pump_is_cashback_coin: false,
+                pump_global_config: Address::new([11; 32]),
+                pump_base_vault: Address::new([12; 32]),
+                pump_quote_vault: Address::new([13; 32]),
+                pump_protocol_fee_recipient: Address::new([14; 32]),
+                pump_buyback_fee_recipient: Address::new([15; 32]),
+                pump_coin_creator: Address::new([16; 32]),
+                meteora_bitmap_extension: None,
+                meteora_reserve_x: Address::new([17; 32]),
+                meteora_reserve_y: Address::new([18; 32]),
+                meteora_oracle: Address::new([19; 32]),
+                meteora_bin_arrays: vec![Address::new([20; 32])],
+            },
+        }
+    }
+
+    #[test]
+    fn chooses_active_low_fee_candidate_and_filters_excessive_fee() {
+        let mut set = RankedCandidateSet::new(
+            ExecutionProfileId(1),
+            32,
+            500,
+            ScoreWeights {
+                activity: 10,
+                movement: 2,
+                fees: 1,
+            },
+        );
+        set.replace(vec![candidate(1, 5, 20), candidate(30, 8, 600)]);
+        assert_eq!(
+            set.best(10, 100).unwrap().key.target_mint,
+            Address::new([1; 32])
+        );
+    }
+
+    #[test]
+    fn stable_input_keeps_candidate_version() {
+        let mut set = RankedCandidateSet::new(
+            ExecutionProfileId(1),
+            32,
+            500,
+            ScoreWeights {
+                activity: 10,
+                movement: 2,
+                fees: 1,
+            },
+        );
+        set.replace(vec![candidate(1, 5, 20)]);
+        let first = set.best(10, 100).unwrap().candidate_version;
+        set.replace(vec![candidate(1, 5, 20)]);
+        assert_eq!(set.best(11, 100).unwrap().candidate_version, first);
+    }
+
+    #[test]
+    fn stale_candidate_is_not_published() {
+        let mut set = RankedCandidateSet::new(
+            ExecutionProfileId(1),
+            32,
+            500,
+            ScoreWeights {
+                activity: 10,
+                movement: 2,
+                fees: 1,
+            },
+        );
+        set.replace(vec![candidate(1, 5, 20)]);
+        assert!(set.best(10, 133).is_none());
+    }
+}

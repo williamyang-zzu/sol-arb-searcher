@@ -3,3 +3,10 @@
 pub mod execution;
 pub mod market;
 pub mod outcome;
+
+pub use execution::{
+    CandidateEnvelope, CandidateUpdate, ContractError, ExecutionMode, ExecutionProfileId,
+    FeedPayload, MarketExecutionContext, CURRENT_SCHEMA_VERSION,
+};
+pub use market::{Address, CandidateId, CandidateKey, SnapshotRef};
+pub use outcome::{AttemptId, AttemptOutcome, TerminalState};

@@ -4,9 +4,11 @@ An off-chain Rust system for maintaining supported Solana market state,
 constructing calls to the separately deployed `sol-arb-executor` Program,
 broadcasting signed transactions, and monitoring their outcomes.
 
-The repository is intentionally at the architecture/bootstrap stage. Its Rust
-workspace now defines process and library boundaries, but contains no live data
-source, private candidate policy, signing implementation, or enabled transport.
+The first runnable Rust implementation covers public-chain ingestion,
+cold-start/gap reconciliation, supported-pool state, a versioned latest-state
+candidate feed, pinned executor instruction construction, reusable-ALT v0
+transactions, signing, fixed-cadence scheduling, and RPC broadcasting. Real
+sends remain disabled by default and fail closed.
 
 ## Workspace layout
 
@@ -17,6 +19,7 @@ apps/
   monitor/           independent signature outcome tracking and statistics
 crates/
   contracts/         versioned transport-neutral process contracts
+  candidate-feed/    internal gRPC latest-state transport
   protocol-adapters/ pinned PumpSwap, Meteora, and token decoding boundary
   executor-program-client/
                      pinned on-chain Program instruction/account construction
@@ -26,11 +29,60 @@ crates/
 `executor-client`. The two are separate processes even when deployed on one
 host. Their shared contract is transport-neutral so a later deployment may
 place them on separate hosts without merging their responsibilities. `monitor`
-is independently runnable and is not on the transaction-submission critical
-path.
+currently defines the independent process boundary only; its RPC collector and
+persistence backend are intentionally deferred and are never placed on the
+transaction-submission critical path.
 
 Each crate has a local `AGENTS.md` describing its scope, forbidden coupling,
 deferred choices, and minimum verification requirements.
+
+## Runtime flow
+
+1. `sol-arb-searcher` opens WSS subscriptions first, reconciles supported
+   PumpSwap/Meteora state through RPC, and publishes nothing until the registry
+   is synchronized.
+2. It joins WSOL markets by target mint, keeps only supported token Programs,
+   derives relevant DLMM Bin Arrays, maintains a non-destructive ranked set,
+   and exposes the current best candidate over internal gRPC.
+3. `sol-arb-executor-client` subscribes to that latest state and independently
+   ticks at the configured absolute cadence. A missed tick is skipped instead
+   of replayed as a burst.
+4. Each attempt uses a fresh cached blockhash, the pre-created reusable ALT,
+   compute-budget instructions, and the pinned executor ABI. Broadcast runs in
+   a bounded background task and never waits for the preceding confirmation.
+
+The execution mode may be `best-direction`, `pump-to-meteora`, or
+`meteora-to-pump`. Searcher selection and executor direction remain separate;
+the first mode leaves direction selection to the on-chain Program.
+
+## Configuration and safe startup
+
+Copy `.env.example` to an untracked `.env` and replace placeholders locally.
+Searcher and Executor Client use separate RPC variables so they can later run
+on different hosts. Exact ranking weights remain local configuration, not
+shared contracts or logs.
+
+Start Searcher before Executor Client:
+
+```bash
+cargo run -p sol-arb-searcher
+cargo run -p sol-arb-executor-client
+```
+
+`EXECUTOR_SEND_ENABLED=false` is the safe default. Mainnet sending additionally
+requires the explicit acknowledgement value. The client never creates an ALT
+inside the send path and rejects missing, deactivating, or not-yet-activated
+tables.
+
+The hot path also requires the trader's WSOL ATA, target-token ATA, and (for a
+cashback coin) cashback WSOL ATA to exist. Readiness checks run outside the send
+loop and suppress an unprepared candidate; this first version deliberately does
+not spend rent automatically.
+
+The sibling executor repository's TypeScript mainnet smoke sender was used only
+as an auxiliary parity reference for compute-budget ordering, v0/ALT handling,
+blockhash refresh, fixed cadence, and broadcast/confirmation separation. The
+vendored IDL and lock files remain the ABI authority.
 
 ## Repository boundary
 

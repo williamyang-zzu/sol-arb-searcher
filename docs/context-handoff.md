@@ -160,10 +160,15 @@ and sender outcomes for success/revert/expiry.
 - No document in this repository should disclose the private candidate scoring
   or opportunity-selection strategy.
 
-## First implementation milestone
+## Current implementation status
 
-The next conversation should first scaffold a Rust workspace and define stable
-types/interfaces for ingestion, pool snapshots, executor account bundles,
-transaction jobs, broadcast receipts, and terminal outcomes. It should then
-implement deterministic IDL-based instruction construction and offline tests
-before connecting a live RPC source or enabling any real transaction send.
+The workspace now contains the first Searcher and Executor Client runtime:
+WSS ingestion, fail-closed RPC reconciliation, protocol decoders, a ranked
+latest-candidate state, loopback-first gRPC transport, pinned instruction and
+account construction, reusable-ALT v0 compilation, signing, absolute-cadence
+scheduling, bounded non-confirming broadcast, and account-readiness checks.
+Live sending remains disabled by default.
+
+The independent outcome monitor, automatic account preparation, controlled
+Surfpool end-to-end fixtures, and any authorized mainnet smoke test remain
+subsequent verification/implementation gates.
