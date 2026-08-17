@@ -201,7 +201,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-019: Keep account preparation outside the send path
 
-- Status: accepted for the first runtime
+- Status: superseded by ADR-020
 - Decision: Executor Client asynchronously checks the trader's required token
   accounts and suppresses unprepared candidates; it does not automatically
   spend rent or create accounts.
@@ -209,6 +209,24 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   latency, hidden cost, or a new failure mode to each arbitrage attempt.
 - Consequence: automatic/pre-warmed preparation may be added as a separately
   authorized control-plane feature. It cannot run implicitly in the hot path.
+
+## ADR-020: Add a separately authorized bounded ATA preparation control plane
+
+- Status: accepted
+- Decision: Executor Client may asynchronously create missing idempotent ATAs
+  only when a dedicated mutation switch and network acknowledgement are set.
+  The send loop consumes only ready candidates. WSOL and shared cashback ATAs
+  remain persistent; target ATAs use a hard 50-entry cache and safe LRU
+  admission eviction.
+- Rationale: candidate changes must not block transaction construction, while
+  unbounded token accounts lock unnecessary rent. Searcher remains wallet- and
+  signer-independent.
+- Consequence: an LRU target ATA can be closed only after its idle window, with
+  zero token balance, matching mint/program/authority metadata, and confirmed
+  closure. If no entry is safely evictable, the new candidate is suppressed
+  instead of exceeding the cap or forcing closure. Process-owned target ATAs
+  and their last-use timestamps are stored in a git-ignored local catalog so
+  the 50-entry limit survives restarts; deployments must preserve this file.
 
 ## Decision update rule
 

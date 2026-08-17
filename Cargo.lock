@@ -1893,6 +1893,7 @@ dependencies = [
  "solana-address-lookup-table-interface",
  "solana-compute-budget-interface",
  "solana-hash",
+ "solana-instruction",
  "solana-keypair",
  "solana-message",
  "solana-pubkey",

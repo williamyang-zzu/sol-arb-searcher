@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use solana_address_lookup_table_interface::state::AddressLookupTable;
 use solana_message::AddressLookupTableAccount;
 use solana_pubkey::Pubkey;
+use solana_signature::Signature;
 use tokio::time::Instant;
 
 use crate::transaction_builder::{BlockhashSnapshot, PreparedTransaction};
@@ -21,6 +22,22 @@ use crate::transaction_builder::{BlockhashSnapshot, PreparedTransaction};
 pub struct SimulationOutcome {
     pub units_consumed: Option<u64>,
     pub program_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TokenAccountSnapshot {
+    pub program_owner: Pubkey,
+    pub mint: Pubkey,
+    pub authority: Pubkey,
+    pub amount: u64,
+    pub state: u8,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SignatureOutcome {
+    Pending,
+    Confirmed,
+    Failed(String),
 }
 
 #[derive(Clone)]
@@ -146,6 +163,37 @@ impl RpcTransport {
         Ok(values.len() == addresses.len() && values.iter().all(|value| !value.is_null()))
     }
 
+    /// Loads the common SPL Token account prefix used by legacy Token and the
+    /// supported Token-2022 subset.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport/RPC failures or malformed account data.
+    pub async fn token_account(&self, address: Pubkey) -> Result<Option<TokenAccountSnapshot>> {
+        let result = self
+            .call(
+                "getAccountInfo",
+                json!([address.to_string(), {"commitment":"processed", "encoding":"base64"}]),
+            )
+            .await?;
+        parse_token_account(&result)
+    }
+
+    /// Returns the current confirmed/finalized state of one signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport/RPC failures or malformed status data.
+    pub async fn signature_outcome(&self, signature: &Signature) -> Result<SignatureOutcome> {
+        let result = self
+            .call(
+                "getSignatureStatuses",
+                json!([[signature.to_string()], {"searchTransactionHistory":true}]),
+            )
+            .await?;
+        parse_signature_outcome(&result)
+    }
+
     /// Simulates an already signed transaction against current RPC state without
     /// broadcasting or committing any account changes.
     ///
@@ -241,6 +289,49 @@ fn parse_simulation_outcome(result: &Value) -> Result<SimulationOutcome> {
     })
 }
 
+fn parse_token_account(result: &Value) -> Result<Option<TokenAccountSnapshot>> {
+    let Some(account) = result.get("value").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let program_owner: Pubkey = account["owner"]
+        .as_str()
+        .ok_or_else(|| anyhow!("token account owner is missing"))?
+        .parse()?;
+    let encoded = account["data"]
+        .as_array()
+        .and_then(|parts| parts.first())
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("token account data is malformed"))?;
+    let data = STANDARD.decode(encoded)?;
+    if data.len() < 109 {
+        return Err(anyhow!("token account data is too short"));
+    }
+    Ok(Some(TokenAccountSnapshot {
+        program_owner,
+        mint: Pubkey::new_from_array(data[0..32].try_into()?),
+        authority: Pubkey::new_from_array(data[32..64].try_into()?),
+        amount: u64::from_le_bytes(data[64..72].try_into()?),
+        state: data[108],
+    }))
+}
+
+fn parse_signature_outcome(result: &Value) -> Result<SignatureOutcome> {
+    let values = result["value"]
+        .as_array()
+        .ok_or_else(|| anyhow!("signature status result is malformed"))?;
+    let Some(status) = values.first().filter(|value| !value.is_null()) else {
+        return Ok(SignatureOutcome::Pending);
+    };
+    if let Some(error) = status.get("err").filter(|error| !error.is_null()) {
+        return Ok(SignatureOutcome::Failed(error.to_string()));
+    }
+    match status.get("confirmationStatus").and_then(Value::as_str) {
+        Some("confirmed" | "finalized") => Ok(SignatureOutcome::Confirmed),
+        Some("processed") | None => Ok(SignatureOutcome::Pending),
+        Some(_) => Err(anyhow!("signature confirmation status is malformed")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +370,44 @@ mod tests {
     #[test]
     fn rejects_malformed_simulation_response() {
         assert!(parse_simulation_outcome(&json!({"value": null})).is_err());
+    }
+
+    #[test]
+    fn parses_common_token_account_prefix() {
+        let mint = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let mut data = vec![0_u8; 165];
+        data[0..32].copy_from_slice(mint.as_ref());
+        data[32..64].copy_from_slice(authority.as_ref());
+        data[64..72].copy_from_slice(&42_u64.to_le_bytes());
+        data[108] = 1;
+        let result = json!({"value": {
+            "owner": program.to_string(),
+            "data": [STANDARD.encode(data), "base64"]
+        }});
+        let snapshot = parse_token_account(&result).unwrap().unwrap();
+        assert_eq!(snapshot.program_owner, program);
+        assert_eq!(snapshot.mint, mint);
+        assert_eq!(snapshot.authority, authority);
+        assert_eq!(snapshot.amount, 42);
+        assert_eq!(snapshot.state, 1);
+    }
+
+    #[test]
+    fn parses_signature_terminal_states() {
+        let confirmed = json!({"value": [{"err": null, "confirmationStatus":"confirmed"}]});
+        assert_eq!(
+            parse_signature_outcome(&confirmed).unwrap(),
+            SignatureOutcome::Confirmed
+        );
+        let failed = json!({"value": [{
+            "err": {"InstructionError":[0,"InvalidAccountData"]},
+            "confirmationStatus":"confirmed"
+        }]});
+        assert!(matches!(
+            parse_signature_outcome(&failed).unwrap(),
+            SignatureOutcome::Failed(_)
+        ));
     }
 }

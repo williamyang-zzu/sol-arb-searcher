@@ -20,6 +20,7 @@ serde_json.workspace = true
 solana-address-lookup-table-interface.workspace = true
 solana-compute-budget-interface.workspace = true
 solana-hash.workspace = true
+solana-instruction.workspace = true
 solana-keypair.workspace = true
 solana-message.workspace = true
 solana-pubkey.workspace = true

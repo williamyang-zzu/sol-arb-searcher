@@ -169,8 +169,10 @@ account construction, reusable-ALT v0 compilation, signing, absolute-cadence
 scheduling, bounded non-confirming broadcast, and account-readiness checks.
 Live sending remains disabled by default.
 
-The independent outcome monitor and automatic account preparation remain
-subsequent implementation gates. The repository-owned, fail-closed Surfpool
+The independent outcome monitor remains a subsequent implementation gate.
+Automatic ATA preparation is available as a separately authorized Executor
+Client control plane with a persistent, bounded target-account cache; it
+remains disabled by default. The repository-owned, fail-closed Surfpool
 E2E harness is implemented, but its four real-protocol scenarios still require
 an explicitly selected public market, hash-matched Executor artifact, and
 caller-provided remote account datasource before they can be accepted as

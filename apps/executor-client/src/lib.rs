@@ -1,5 +1,6 @@
 //! Reusable Executor Client process components.
 
+pub mod account_preparer;
 pub mod broadcaster;
 pub mod config;
 pub mod intake;

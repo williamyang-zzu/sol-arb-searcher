@@ -5,8 +5,9 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use arb_executor_program_client::instruction::ExecutionArgs;
 use sol_arb_executor_client::{
+    account_preparer::{self, AccountPreparer, RpcAtaBackend, MAX_MANAGED_TARGET_ATAS},
     broadcaster::RpcTransport,
-    config::ExecutorConfig,
+    config::{ExecutorConfig, SubmissionMode},
     intake::CandidateIntake,
     readiness,
     scheduler::AbsoluteScheduler,
@@ -44,13 +45,14 @@ async fn main() -> Result<()> {
     let intake = CandidateIntake::new(config.candidate_feed_url.clone(), config.profile_id);
     tokio::spawn(intake.run(candidate_sender));
     let (ready_sender, ready_receiver) = watch::channel(None);
-    tokio::spawn(readiness::run(
+    spawn_candidate_readiness(
+        &config,
+        transport.clone(),
+        signer.clone(),
         candidate_receiver,
         ready_sender,
-        transport.clone(),
-        signer.pubkey(),
-        config.dry_run_skip_account_readiness,
-    ));
+    )
+    .await?;
 
     let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
     let mut scheduler = AbsoluteScheduler::new(config.interval);
@@ -91,13 +93,16 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
-        if config.simulate_only {
-            spawn_simulation(transport.clone(), prepared, semaphore.clone());
-            continue;
-        }
-        if !config.send_enabled {
-            log_dry_run(&prepared);
-            continue;
+        match config.submission_mode {
+            SubmissionMode::Simulate => {
+                spawn_simulation(transport.clone(), prepared, semaphore.clone());
+                continue;
+            }
+            SubmissionMode::LocalBuild { .. } => {
+                log_dry_run(&prepared);
+                continue;
+            }
+            SubmissionMode::Send => {}
         }
         let Ok(permit) = semaphore.clone().try_acquire_owned() else {
             tracing::warn!("broadcast skipped because the in-flight limit is full");
@@ -119,6 +124,52 @@ async fn main() -> Result<()> {
             }
         });
     }
+}
+
+async fn spawn_candidate_readiness(
+    config: &ExecutorConfig,
+    transport: RpcTransport,
+    signer: Arc<SigningKey>,
+    candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
+    ready_sender: watch::Sender<Option<arb_contracts::CandidateUpdate>>,
+) -> Result<()> {
+    if let Some(ata_config) = &config.ata_preparer {
+        let backend = RpcAtaBackend::new(
+            transport,
+            signer.clone(),
+            ata_config.confirmation_timeout,
+            config.startup_rpc_max_attempts,
+            config.startup_rpc_initial_backoff,
+        );
+        let preparer = AccountPreparer::load(
+            backend,
+            signer.pubkey(),
+            MAX_MANAGED_TARGET_ATAS,
+            ata_config.min_idle,
+            ata_config.state_file.clone(),
+        )
+        .await?;
+        tokio::spawn(account_preparer::run(
+            candidate_receiver,
+            ready_sender,
+            preparer,
+        ));
+    } else {
+        let skip_account_readiness = matches!(
+            config.submission_mode,
+            SubmissionMode::LocalBuild {
+                skip_account_readiness: true
+            }
+        );
+        tokio::spawn(readiness::run(
+            candidate_receiver,
+            ready_sender,
+            transport,
+            signer.pubkey(),
+            skip_account_readiness,
+        ));
+    }
+    Ok(())
 }
 
 fn spawn_simulation(

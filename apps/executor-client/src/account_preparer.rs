@@ -1,0 +1,834 @@
+//! Separately authorized ATA preparation and bounded target-account caching.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{anyhow, bail, Result};
+use arb_contracts::CandidateUpdate;
+use arb_executor_program_client::accounts::{ExecutorAccounts, ProgramIds};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use solana_instruction::{AccountMeta, Instruction};
+use solana_pubkey::Pubkey;
+use tokio::{sync::watch, time::Instant};
+
+use crate::{
+    broadcaster::{RpcTransport, SignatureOutcome, TokenAccountSnapshot},
+    signer::SigningKey,
+    startup_retry,
+    transaction_builder::build_and_sign_instructions,
+};
+
+pub const MAX_MANAGED_TARGET_ATAS: usize = 50;
+const CACHE_STATE_VERSION: u8 = 1;
+const CACHE_STATE_FLUSH_INTERVAL_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AtaSpec {
+    pub address: Pubkey,
+    pub authority: Pubkey,
+    pub mint: Pubkey,
+    pub token_program: Pubkey,
+}
+
+#[async_trait]
+pub trait AtaBackend: Send + Sync {
+    async fn account_exists(&self, address: Pubkey) -> Result<bool>;
+    async fn token_account(&self, address: Pubkey) -> Result<Option<TokenAccountSnapshot>>;
+    async fn create_idempotent(&self, spec: AtaSpec) -> Result<()>;
+    async fn close(&self, spec: AtaSpec, destination: Pubkey) -> Result<()>;
+}
+
+#[derive(Clone)]
+pub struct RpcAtaBackend {
+    transport: RpcTransport,
+    signer: Arc<SigningKey>,
+    confirmation_timeout: Duration,
+    startup_max_attempts: u32,
+    startup_initial_backoff: Duration,
+}
+
+impl RpcAtaBackend {
+    #[must_use]
+    pub fn new(
+        transport: RpcTransport,
+        signer: Arc<SigningKey>,
+        confirmation_timeout: Duration,
+        startup_max_attempts: u32,
+        startup_initial_backoff: Duration,
+    ) -> Self {
+        Self {
+            transport,
+            signer,
+            confirmation_timeout,
+            startup_max_attempts,
+            startup_initial_backoff,
+        }
+    }
+
+    async fn submit(&self, instruction: Instruction) -> Result<()> {
+        let blockhash = startup_retry::retry(
+            "ATA control-plane blockhash acquisition",
+            self.startup_max_attempts,
+            self.startup_initial_backoff,
+            || self.transport.latest_blockhash(),
+        )
+        .await?;
+        let prepared = build_and_sign_instructions(&[instruction], &[], &blockhash, &self.signer)?;
+        self.transport.broadcast(&prepared).await?;
+        let deadline = Instant::now() + self.confirmation_timeout;
+        loop {
+            match self
+                .transport
+                .signature_outcome(&prepared.signature)
+                .await?
+            {
+                SignatureOutcome::Confirmed => return Ok(()),
+                SignatureOutcome::Failed(error) => {
+                    return Err(anyhow!("ATA control-plane transaction failed: {error}"));
+                }
+                SignatureOutcome::Pending if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                SignatureOutcome::Pending => {
+                    bail!("ATA control-plane transaction confirmation timed out");
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl AtaBackend for RpcAtaBackend {
+    async fn account_exists(&self, address: Pubkey) -> Result<bool> {
+        self.transport.accounts_exist(&[address]).await
+    }
+
+    async fn token_account(&self, address: Pubkey) -> Result<Option<TokenAccountSnapshot>> {
+        self.transport.token_account(address).await
+    }
+
+    async fn create_idempotent(&self, spec: AtaSpec) -> Result<()> {
+        self.submit(create_idempotent_instruction(self.signer.pubkey(), spec))
+            .await
+    }
+
+    async fn close(&self, spec: AtaSpec, destination: Pubkey) -> Result<()> {
+        if spec.authority != self.signer.pubkey() {
+            bail!("refusing to close an ATA not controlled by the configured signer");
+        }
+        self.submit(close_account_instruction(spec, destination))
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    spec: AtaSpec,
+    last_used_ms: u64,
+    managed: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PersistedCache {
+    version: u8,
+    trader: String,
+    entries: Vec<PersistedEntry>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PersistedEntry {
+    address: String,
+    mint: String,
+    token_program: String,
+    last_used_ms: u64,
+}
+
+pub struct AccountPreparer<B> {
+    backend: B,
+    trader: Pubkey,
+    ids: ProgramIds,
+    max_target_atas: usize,
+    min_idle_ms: u64,
+    targets: HashMap<Pubkey, CacheEntry>,
+    shared_ready: HashSet<Pubkey>,
+    state_path: Option<PathBuf>,
+    last_state_flush_ms: u64,
+}
+
+impl<B: AtaBackend> AccountPreparer<B> {
+    /// Creates an in-memory cache with a hard maximum of 50 target ATAs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a zero limit or a limit above the accepted maximum.
+    pub fn new(
+        backend: B,
+        trader: Pubkey,
+        max_target_atas: usize,
+        min_idle: Duration,
+    ) -> Result<Self> {
+        if max_target_atas == 0 || max_target_atas > MAX_MANAGED_TARGET_ATAS {
+            bail!("target ATA cache limit must be between 1 and 50");
+        }
+        Ok(Self {
+            backend,
+            trader,
+            ids: ProgramIds::default(),
+            max_target_atas,
+            min_idle_ms: min_idle.as_millis().try_into().unwrap_or(u64::MAX),
+            targets: HashMap::new(),
+            shared_ready: HashSet::new(),
+            state_path: None,
+            last_state_flush_ms: 0,
+        })
+    }
+
+    /// Restores the process-owned target ATA catalog from a local state file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the catalog is malformed, belongs to another
+    /// trader, exceeds the configured cap, or contains a non-canonical ATA.
+    pub async fn load(
+        backend: B,
+        trader: Pubkey,
+        max_target_atas: usize,
+        min_idle: Duration,
+        state_path: PathBuf,
+    ) -> Result<Self> {
+        let mut preparer = Self::new(backend, trader, max_target_atas, min_idle)?;
+        match tokio::fs::read(&state_path).await {
+            Ok(bytes) => preparer.restore(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        preparer.state_path = Some(state_path);
+        preparer.last_state_flush_ms = unix_ms();
+        Ok(preparer)
+    }
+
+    /// Ensures candidate-specific accounts are ready outside the send loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when account inspection, creation, validation, or safe
+    /// LRU eviction fails.
+    pub async fn prepare(&mut self, candidate: &CandidateUpdate, now_ms: u64) -> Result<bool> {
+        let accounts = ExecutorAccounts::derive(self.trader, candidate, &self.ids);
+        let wsol = AtaSpec {
+            address: accounts.user_wsol,
+            authority: self.trader,
+            mint: self.ids.wsol_mint,
+            token_program: self.ids.token_program,
+        };
+        self.ensure_shared(wsol).await?;
+
+        if candidate.market.pump_is_cashback_coin {
+            if !self
+                .backend
+                .account_exists(accounts.pump_user_volume_accumulator)
+                .await?
+            {
+                return Ok(false);
+            }
+            let cashback = AtaSpec {
+                address: accounts.pump_user_volume_accumulator_wsol_ata,
+                authority: accounts.pump_user_volume_accumulator,
+                mint: self.ids.wsol_mint,
+                token_program: self.ids.token_program,
+            };
+            self.ensure_shared(cashback).await?;
+        }
+
+        let target = AtaSpec {
+            address: accounts.user_target,
+            authority: self.trader,
+            mint: accounts.target_mint,
+            token_program: accounts.target_token_program,
+        };
+        validate_persisted_spec(target, &self.ids)?;
+        if let Some(entry) = self.targets.get(&target.address).copied() {
+            if let Some(snapshot) = self.backend.token_account(target.address).await? {
+                validate_token_account(snapshot, target)?;
+                self.touch_target(target.address, now_ms)?;
+                self.persist_if_due(now_ms, false).await?;
+                return Ok(true);
+            }
+            if entry.managed {
+                self.touch_target(target.address, now_ms)?;
+                self.persist_if_due(now_ms, false).await?;
+                self.backend.create_idempotent(target).await?;
+                let snapshot = self
+                    .backend
+                    .token_account(target.address)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow!("target ATA is still missing after confirmed creation")
+                    })?;
+                validate_token_account(snapshot, target)?;
+                return Ok(true);
+            }
+            self.targets.remove(&target.address);
+        }
+        if let Some(snapshot) = self.backend.token_account(target.address).await? {
+            validate_token_account(snapshot, target)?;
+            if self.targets.len() < self.max_target_atas {
+                self.targets.insert(
+                    target.address,
+                    CacheEntry {
+                        spec: target,
+                        last_used_ms: now_ms,
+                        managed: false,
+                    },
+                );
+            }
+            return Ok(true);
+        }
+
+        self.reserve_target_slot(now_ms).await?;
+        self.targets.insert(
+            target.address,
+            CacheEntry {
+                spec: target,
+                last_used_ms: now_ms,
+                managed: true,
+            },
+        );
+        // Persist ownership before spending rent so a restart cannot orphan an
+        // app-managed ATA from the bounded LRU catalog.
+        self.persist_if_due(now_ms, true).await?;
+        self.backend.create_idempotent(target).await?;
+        let snapshot = self
+            .backend
+            .token_account(target.address)
+            .await?
+            .ok_or_else(|| anyhow!("target ATA is still missing after confirmed creation"))?;
+        validate_token_account(snapshot, target)?;
+        Ok(true)
+    }
+
+    async fn ensure_shared(&mut self, spec: AtaSpec) -> Result<()> {
+        if self.shared_ready.contains(&spec.address) {
+            if let Some(snapshot) = self.backend.token_account(spec.address).await? {
+                validate_token_account(snapshot, spec)?;
+                return Ok(());
+            }
+            self.shared_ready.remove(&spec.address);
+        }
+        if let Some(snapshot) = self.backend.token_account(spec.address).await? {
+            validate_token_account(snapshot, spec)?;
+        } else {
+            self.backend.create_idempotent(spec).await?;
+            let snapshot = self
+                .backend
+                .token_account(spec.address)
+                .await?
+                .ok_or_else(|| anyhow!("shared ATA is still missing after confirmed creation"))?;
+            validate_token_account(snapshot, spec)?;
+        }
+        self.shared_ready.insert(spec.address);
+        Ok(())
+    }
+
+    fn touch_target(&mut self, address: Pubkey, now_ms: u64) -> Result<()> {
+        let entry = self
+            .targets
+            .get_mut(&address)
+            .ok_or_else(|| anyhow!("target ATA cache changed unexpectedly"))?;
+        entry.last_used_ms = now_ms;
+        Ok(())
+    }
+
+    async fn reserve_target_slot(&mut self, now_ms: u64) -> Result<()> {
+        if self.targets.len() < self.max_target_atas {
+            return Ok(());
+        }
+        let mut candidates: Vec<_> = self.targets.values().copied().collect();
+        candidates.sort_by_key(|entry| entry.last_used_ms);
+        for entry in candidates {
+            if now_ms.saturating_sub(entry.last_used_ms) < self.min_idle_ms {
+                continue;
+            }
+            if !entry.managed {
+                self.targets.remove(&entry.spec.address);
+                return Ok(());
+            }
+            let Some(snapshot) = self.backend.token_account(entry.spec.address).await? else {
+                self.targets.remove(&entry.spec.address);
+                self.persist_if_due(now_ms, true).await?;
+                return Ok(());
+            };
+            validate_token_account(snapshot, entry.spec)?;
+            if snapshot.amount != 0 {
+                continue;
+            }
+            self.backend.close(entry.spec, self.trader).await?;
+            if self
+                .backend
+                .token_account(entry.spec.address)
+                .await?
+                .is_some()
+            {
+                bail!("target ATA still exists after confirmed close");
+            }
+            self.targets.remove(&entry.spec.address);
+            self.persist_if_due(now_ms, true).await?;
+            return Ok(());
+        }
+        bail!("target ATA cache is full and has no safely evictable LRU entry")
+    }
+
+    fn restore(&mut self, bytes: &[u8]) -> Result<()> {
+        let persisted: PersistedCache = serde_json::from_slice(bytes)?;
+        if persisted.version != CACHE_STATE_VERSION {
+            bail!("unsupported ATA cache state version");
+        }
+        if persisted.trader != self.trader.to_string() {
+            bail!("ATA cache state belongs to a different trader");
+        }
+        if persisted.entries.len() > self.max_target_atas {
+            bail!("ATA cache state exceeds the configured target ATA cap");
+        }
+        for entry in persisted.entries {
+            let spec = AtaSpec {
+                address: parse_pubkey(&entry.address)?,
+                authority: self.trader,
+                mint: parse_pubkey(&entry.mint)?,
+                token_program: parse_pubkey(&entry.token_program)?,
+            };
+            validate_persisted_spec(spec, &self.ids)?;
+            if self
+                .targets
+                .insert(
+                    spec.address,
+                    CacheEntry {
+                        spec,
+                        last_used_ms: entry.last_used_ms,
+                        managed: true,
+                    },
+                )
+                .is_some()
+            {
+                bail!("ATA cache state contains duplicate entries");
+            }
+        }
+        Ok(())
+    }
+
+    async fn persist_if_due(&mut self, now_ms: u64, force: bool) -> Result<()> {
+        if !force && now_ms.saturating_sub(self.last_state_flush_ms) < CACHE_STATE_FLUSH_INTERVAL_MS
+        {
+            return Ok(());
+        }
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
+        persist_cache(path, self.trader, &self.targets).await?;
+        self.last_state_flush_ms = now_ms;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn target_count(&self) -> usize {
+        self.targets.len()
+    }
+}
+
+fn parse_pubkey(value: &str) -> Result<Pubkey> {
+    Pubkey::from_str(value).map_err(Into::into)
+}
+
+fn validate_persisted_spec(spec: AtaSpec, ids: &ProgramIds) -> Result<()> {
+    let supported_program = spec.token_program == ids.token_program
+        || spec.token_program == Pubkey::from_str("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")?;
+    if !supported_program || spec.address != canonical_ata(spec, ids) {
+        bail!("ATA cache state contains an unsupported or non-canonical entry");
+    }
+    Ok(())
+}
+
+fn canonical_ata(spec: AtaSpec, ids: &ProgramIds) -> Pubkey {
+    Pubkey::find_program_address(
+        &[
+            spec.authority.as_ref(),
+            spec.token_program.as_ref(),
+            spec.mint.as_ref(),
+        ],
+        &ids.associated_token_program,
+    )
+    .0
+}
+
+async fn persist_cache(
+    path: &Path,
+    trader: Pubkey,
+    targets: &HashMap<Pubkey, CacheEntry>,
+) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut entries: Vec<_> = targets
+        .values()
+        .filter(|entry| entry.managed)
+        .map(|entry| PersistedEntry {
+            address: entry.spec.address.to_string(),
+            mint: entry.spec.mint.to_string(),
+            token_program: entry.spec.token_program.to_string(),
+            last_used_ms: entry.last_used_ms,
+        })
+        .collect();
+    entries.sort_by(|left, right| left.address.cmp(&right.address));
+    let bytes = serde_json::to_vec_pretty(&PersistedCache {
+        version: CACHE_STATE_VERSION,
+        trader: trader.to_string(),
+        entries,
+    })?;
+    let temporary = path.with_extension("tmp");
+    tokio::fs::write(&temporary, bytes).await?;
+    #[cfg(unix)]
+    tokio::fs::set_permissions(
+        &temporary,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .await?;
+    tokio::fs::rename(temporary, path).await?;
+    Ok(())
+}
+
+pub async fn run<B: AtaBackend>(
+    mut candidate_receiver: watch::Receiver<Option<CandidateUpdate>>,
+    ready_sender: watch::Sender<Option<CandidateUpdate>>,
+    mut preparer: AccountPreparer<B>,
+) {
+    while candidate_receiver.changed().await.is_ok() {
+        let Some(candidate) = candidate_receiver.borrow().clone() else {
+            ready_sender.send_replace(None);
+            continue;
+        };
+        let identity = (candidate.candidate_id, candidate.candidate_version);
+        let now_ms = unix_ms();
+        match preparer.prepare(&candidate, now_ms).await {
+            Ok(true)
+                if candidate_receiver.borrow().as_ref().is_some_and(|current| {
+                    (current.candidate_id, current.candidate_version) == identity
+                }) =>
+            {
+                ready_sender.send_replace(Some(candidate));
+            }
+            Ok(true) => {}
+            Ok(false) => {
+                ready_sender.send_replace(None);
+                tracing::warn!("candidate suppressed because a non-ATA prerequisite is missing");
+            }
+            Err(error) => {
+                ready_sender.send_replace(None);
+                tracing::warn!(error = %error, "candidate account preparation failed");
+            }
+        }
+    }
+}
+
+fn validate_token_account(snapshot: TokenAccountSnapshot, spec: AtaSpec) -> Result<()> {
+    if snapshot.program_owner != spec.token_program
+        || snapshot.mint != spec.mint
+        || snapshot.authority != spec.authority
+        || snapshot.state != 1
+    {
+        bail!("derived ATA exists with incompatible token-account metadata");
+    }
+    Ok(())
+}
+
+fn create_idempotent_instruction(payer: Pubkey, spec: AtaSpec) -> Instruction {
+    let ids = ProgramIds::default();
+    Instruction {
+        program_id: ids.associated_token_program,
+        accounts: vec![
+            AccountMeta::new(payer, true),
+            AccountMeta::new(spec.address, false),
+            AccountMeta::new_readonly(spec.authority, false),
+            AccountMeta::new_readonly(spec.mint, false),
+            AccountMeta::new_readonly(ids.system_program, false),
+            AccountMeta::new_readonly(spec.token_program, false),
+        ],
+        data: vec![1],
+    }
+}
+
+fn close_account_instruction(spec: AtaSpec, destination: Pubkey) -> Instruction {
+    Instruction {
+        program_id: spec.token_program,
+        accounts: vec![
+            AccountMeta::new(spec.address, false),
+            AccountMeta::new(destination, false),
+            AccountMeta::new_readonly(spec.authority, true),
+        ],
+        // SPL Token and Token-2022 both retain CloseAccount at tag 9.
+        data: vec![9],
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use arb_contracts::{
+        Address, CandidateKey, ExecutionProfileId, MarketExecutionContext, SnapshotRef,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeState {
+        accounts: HashMap<Pubkey, TokenAccountSnapshot>,
+        generic_accounts: HashSet<Pubkey>,
+        created: Vec<Pubkey>,
+        closed: Vec<Pubkey>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeBackend(Arc<Mutex<FakeState>>);
+
+    #[async_trait]
+    impl AtaBackend for FakeBackend {
+        async fn account_exists(&self, address: Pubkey) -> Result<bool> {
+            Ok(self.0.lock().unwrap().generic_accounts.contains(&address))
+        }
+
+        async fn token_account(&self, address: Pubkey) -> Result<Option<TokenAccountSnapshot>> {
+            Ok(self.0.lock().unwrap().accounts.get(&address).copied())
+        }
+
+        async fn create_idempotent(&self, spec: AtaSpec) -> Result<()> {
+            let mut state = self.0.lock().unwrap();
+            state.created.push(spec.address);
+            state
+                .accounts
+                .entry(spec.address)
+                .or_insert(TokenAccountSnapshot {
+                    program_owner: spec.token_program,
+                    mint: spec.mint,
+                    authority: spec.authority,
+                    amount: 0,
+                    state: 1,
+                });
+            Ok(())
+        }
+
+        async fn close(&self, spec: AtaSpec, _destination: Pubkey) -> Result<()> {
+            let mut state = self.0.lock().unwrap();
+            state.closed.push(spec.address);
+            state.accounts.remove(&spec.address);
+            Ok(())
+        }
+    }
+
+    fn address(byte: u8) -> Address {
+        Address::new([byte; 32])
+    }
+
+    fn candidate(byte: u8, cashback: bool) -> CandidateUpdate {
+        let ids = ProgramIds::default();
+        let key = CandidateKey {
+            target_mint: address(byte),
+            pump_pool: address(byte.saturating_add(1)),
+            meteora_pool: address(byte.saturating_add(2)),
+        };
+        CandidateUpdate {
+            candidate_id: key.id(),
+            candidate_version: 1,
+            execution_profile_id: ExecutionProfileId(1),
+            key,
+            snapshot: SnapshotRef {
+                source_slot: 100,
+                version: 1,
+                observed_at_unix_ms: 1,
+            },
+            valid_until_slot: 132,
+            market: MarketExecutionContext {
+                target_token_program: Address::new(ids.token_program.to_bytes()),
+                pump_is_cashback_coin: cashback,
+                pump_global_config: address(10),
+                pump_base_vault: address(11),
+                pump_quote_vault: address(12),
+                pump_protocol_fee_recipient: address(13),
+                pump_buyback_fee_recipient: address(14),
+                pump_coin_creator: address(15),
+                meteora_bitmap_extension: None,
+                meteora_reserve_x: address(16),
+                meteora_reserve_y: address(17),
+                meteora_oracle: address(18),
+                meteora_bin_arrays: vec![address(19)],
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn prepares_missing_accounts_outside_the_hot_path() {
+        let backend = FakeBackend::default();
+        let trader = Pubkey::new_unique();
+        let mut preparer =
+            AccountPreparer::new(backend.clone(), trader, 50, Duration::ZERO).unwrap();
+        let candidate = candidate(1, false);
+
+        assert!(preparer.prepare(&candidate, 1).await.unwrap());
+        assert!(preparer.prepare(&candidate, 2).await.unwrap());
+        assert_eq!(preparer.target_count(), 1);
+        assert_eq!(backend.0.lock().unwrap().created.len(), 2);
+    }
+
+    #[test]
+    fn rejects_a_target_cache_limit_above_fifty() {
+        let result = AccountPreparer::new(
+            FakeBackend::default(),
+            Pubkey::new_unique(),
+            MAX_MANAGED_TARGET_ATAS + 1,
+            Duration::ZERO,
+        );
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn restores_managed_lru_entries_across_restart() {
+        let backend = FakeBackend::default();
+        let trader = Pubkey::new_unique();
+        let state_path = std::env::temp_dir().join(format!(
+            "sol-arb-ata-cache-{}-{}.json",
+            std::process::id(),
+            Pubkey::new_unique()
+        ));
+        let candidate = candidate(1, false);
+        let mut preparer = AccountPreparer::load(
+            backend.clone(),
+            trader,
+            MAX_MANAGED_TARGET_ATAS,
+            Duration::ZERO,
+            state_path.clone(),
+        )
+        .await
+        .unwrap();
+        preparer.prepare(&candidate, 1).await.unwrap();
+        drop(preparer);
+
+        let restored = AccountPreparer::load(
+            backend,
+            trader,
+            MAX_MANAGED_TARGET_ATAS,
+            Duration::ZERO,
+            state_path.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(restored.target_count(), 1);
+        tokio::fs::remove_file(state_path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn evicts_zero_balance_lru_before_admitting_a_new_target() {
+        let backend = FakeBackend::default();
+        let trader = Pubkey::new_unique();
+        let mut preparer =
+            AccountPreparer::new(backend.clone(), trader, 2, Duration::from_millis(10)).unwrap();
+        let first = candidate(1, false);
+        let second = candidate(30, false);
+        let third = candidate(60, false);
+        let first_ata =
+            ExecutorAccounts::derive(trader, &first, &ProgramIds::default()).user_target;
+
+        preparer.prepare(&first, 1).await.unwrap();
+        preparer.prepare(&second, 2).await.unwrap();
+        preparer.prepare(&third, 100).await.unwrap();
+
+        let state = backend.0.lock().unwrap();
+        assert_eq!(preparer.target_count(), 2);
+        assert_eq!(state.closed, vec![first_ata]);
+        assert!(!state.accounts.contains_key(&first_ata));
+    }
+
+    #[tokio::test]
+    async fn refuses_to_evict_nonzero_target_accounts() {
+        let backend = FakeBackend::default();
+        let trader = Pubkey::new_unique();
+        let mut preparer =
+            AccountPreparer::new(backend.clone(), trader, 2, Duration::ZERO).unwrap();
+        let first = candidate(1, false);
+        let second = candidate(30, false);
+        preparer.prepare(&first, 1).await.unwrap();
+        preparer.prepare(&second, 2).await.unwrap();
+        for snapshot in backend.0.lock().unwrap().accounts.values_mut() {
+            if snapshot.mint != ProgramIds::default().wsol_mint {
+                snapshot.amount = 1;
+            }
+        }
+
+        let error = preparer
+            .prepare(&candidate(60, false), 100)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no safely evictable"));
+        assert!(backend.0.lock().unwrap().closed.is_empty());
+        assert_eq!(preparer.target_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn shared_cashback_ata_does_not_consume_target_capacity() {
+        let backend = FakeBackend::default();
+        let trader = Pubkey::new_unique();
+        let candidate = candidate(1, true);
+        let accounts = ExecutorAccounts::derive(trader, &candidate, &ProgramIds::default());
+        backend
+            .0
+            .lock()
+            .unwrap()
+            .generic_accounts
+            .insert(accounts.pump_user_volume_accumulator);
+        let mut preparer =
+            AccountPreparer::new(backend.clone(), trader, 1, Duration::ZERO).unwrap();
+
+        assert!(preparer.prepare(&candidate, 1).await.unwrap());
+        assert_eq!(preparer.target_count(), 1);
+        assert_eq!(backend.0.lock().unwrap().created.len(), 3);
+    }
+
+    #[test]
+    fn ata_instruction_shapes_are_pinned() {
+        let ids = ProgramIds::default();
+        let payer = Pubkey::new_unique();
+        let spec = AtaSpec {
+            address: Pubkey::new_unique(),
+            authority: payer,
+            mint: Pubkey::new_unique(),
+            token_program: ids.token_program,
+        };
+        let create = create_idempotent_instruction(payer, spec);
+        assert_eq!(create.program_id, ids.associated_token_program);
+        assert_eq!(create.data, [1]);
+        assert_eq!(create.accounts.len(), 6);
+        assert!(create.accounts[0].is_signer);
+        let close = close_account_instruction(spec, payer);
+        assert_eq!(close.program_id, ids.token_program);
+        assert_eq!(close.data, [9]);
+        assert_eq!(close.accounts.len(), 3);
+        assert!(close.accounts[2].is_signer);
+    }
+}

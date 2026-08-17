@@ -4,6 +4,20 @@ use anyhow::{bail, Context, Result};
 use arb_contracts::{ExecutionMode, ExecutionProfileId};
 use solana_pubkey::Pubkey;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmissionMode {
+    LocalBuild { skip_account_readiness: bool },
+    Simulate,
+    Send,
+}
+
+#[derive(Clone, Debug)]
+pub struct AtaPreparerConfig {
+    pub min_idle: Duration,
+    pub confirmation_timeout: Duration,
+    pub state_file: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutorConfig {
     pub rpc_url: String,
@@ -20,12 +34,11 @@ pub struct ExecutorConfig {
     pub max_in_flight: usize,
     pub blockhash_refresh: Duration,
     pub blockhash_max_age: Duration,
-    pub send_enabled: bool,
-    pub simulate_only: bool,
-    pub dry_run_skip_account_readiness: bool,
+    pub submission_mode: SubmissionMode,
     pub rpc_timeout: Duration,
     pub startup_rpc_max_attempts: u32,
     pub startup_rpc_initial_backoff: Duration,
+    pub ata_preparer: Option<AtaPreparerConfig>,
 }
 
 impl ExecutorConfig {
@@ -36,25 +49,8 @@ impl ExecutorConfig {
     /// Returns an error when a required value is missing, malformed, unsafe,
     /// or inconsistent with another timing/sending setting.
     pub fn from_env() -> Result<Self> {
-        let send_enabled = parse("EXECUTOR_SEND_ENABLED", "false")?;
-        let simulate_only = parse("EXECUTOR_SIMULATE_ONLY", "false")?;
-        let dry_run_skip_account_readiness =
-            parse("EXECUTOR_DRY_RUN_SKIP_ACCOUNT_READINESS", "false")?;
-        if send_enabled && simulate_only {
-            bail!("simulation and live sending cannot both be enabled");
-        }
-        if (send_enabled || simulate_only) && dry_run_skip_account_readiness {
-            bail!("account-readiness checks can only be skipped in local-build dry-run mode");
-        }
-        if send_enabled {
-            let network = required("EXECUTOR_NETWORK")?;
-            if network == "mainnet"
-                && env::var("EXECUTOR_MAINNET_ACK").as_deref()
-                    != Ok("I_UNDERSTAND_THIS_SENDS_REAL_TRANSACTIONS")
-            {
-                bail!("mainnet sending requires the explicit mainnet acknowledgement");
-            }
-        }
+        let submission_mode = submission_mode()?;
+        let ata_preparer = ata_preparer_config(submission_mode)?;
         let compute_unit_limit = parse("COMPUTE_UNIT_LIMIT", "300000")?;
         if !(50_000..=1_400_000).contains(&compute_unit_limit) {
             bail!("COMPUTE_UNIT_LIMIT is outside the supported range");
@@ -107,14 +103,87 @@ impl ExecutorConfig {
             max_in_flight,
             blockhash_refresh,
             blockhash_max_age,
-            send_enabled,
-            simulate_only,
-            dry_run_skip_account_readiness,
+            submission_mode,
             rpc_timeout,
             startup_rpc_max_attempts,
             startup_rpc_initial_backoff,
+            ata_preparer,
         })
     }
+}
+
+fn submission_mode() -> Result<SubmissionMode> {
+    let send_enabled = parse("EXECUTOR_SEND_ENABLED", "false")?;
+    let simulate_only = parse("EXECUTOR_SIMULATE_ONLY", "false")?;
+    let skip_account_readiness = parse("EXECUTOR_DRY_RUN_SKIP_ACCOUNT_READINESS", "false")?;
+    if send_enabled && simulate_only {
+        bail!("simulation and live sending cannot both be enabled");
+    }
+    if (send_enabled || simulate_only) && skip_account_readiness {
+        bail!("account-readiness checks can only be skipped in local-build dry-run mode");
+    }
+    if send_enabled {
+        require_mainnet_ack(
+            "EXECUTOR_MAINNET_ACK",
+            "I_UNDERSTAND_THIS_SENDS_REAL_TRANSACTIONS",
+            "mainnet sending requires the explicit mainnet acknowledgement",
+        )?;
+        return Ok(SubmissionMode::Send);
+    }
+    if simulate_only {
+        Ok(SubmissionMode::Simulate)
+    } else {
+        Ok(SubmissionMode::LocalBuild {
+            skip_account_readiness,
+        })
+    }
+}
+
+fn ata_preparer_config(submission_mode: SubmissionMode) -> Result<Option<AtaPreparerConfig>> {
+    if !parse("ATA_PREPARER_ENABLED", "false")? {
+        return Ok(None);
+    }
+    if matches!(
+        submission_mode,
+        SubmissionMode::LocalBuild {
+            skip_account_readiness: true
+        }
+    ) {
+        bail!("ATA preparation cannot be combined with skipped account-readiness checks");
+    }
+    require_mainnet_ack(
+        "ATA_PREPARER_MAINNET_ACK",
+        "I_UNDERSTAND_ATA_PREPARATION_SPENDS_SOL",
+        "mainnet ATA preparation requires the explicit ATA acknowledgement",
+    )?;
+    let min_idle = Duration::from_secs(parse("ATA_PREPARER_MIN_IDLE_SECS", "3600")?);
+    let confirmation_timeout =
+        Duration::from_secs(parse("ATA_PREPARER_CONFIRM_TIMEOUT_SECS", "30")?);
+    if min_idle < Duration::from_secs(300) {
+        bail!("ATA_PREPARER_MIN_IDLE_SECS must be at least 300");
+    }
+    if !(Duration::from_secs(5)..=Duration::from_secs(120)).contains(&confirmation_timeout) {
+        bail!("ATA_PREPARER_CONFIRM_TIMEOUT_SECS must be between 5 and 120");
+    }
+    Ok(Some(AtaPreparerConfig {
+        min_idle,
+        confirmation_timeout,
+        state_file: PathBuf::from(
+            env::var("ATA_PREPARER_STATE_FILE")
+                .unwrap_or_else(|_| "target/ata-cache-state.json".to_owned()),
+        ),
+    }))
+}
+
+fn require_mainnet_ack(
+    name: &'static str,
+    expected: &'static str,
+    message: &'static str,
+) -> Result<()> {
+    if required("EXECUTOR_NETWORK")? == "mainnet" && env::var(name).as_deref() != Ok(expected) {
+        bail!(message);
+    }
+    Ok(())
 }
 
 fn execution_mode(value: &str) -> Result<ExecutionMode> {

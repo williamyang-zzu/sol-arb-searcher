@@ -7,6 +7,7 @@ use arb_executor_program_client::{
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_hash::Hash;
+use solana_instruction::Instruction;
 use solana_message::{v0, AddressLookupTableAccount, VersionedMessage};
 use solana_signature::Signature;
 use solana_transaction::versioned::VersionedTransaction;
@@ -67,10 +68,30 @@ pub fn build_and_sign(
         ComputeBudgetInstruction::set_compute_unit_limit(envelope.compute_unit_limit),
         route_instruction,
     ];
-    let message = v0::Message::try_compile(
-        &signer.pubkey(),
+    build_and_sign_instructions(
         &instructions,
         std::slice::from_ref(lookup_table),
+        blockhash,
+        signer,
+    )
+}
+
+/// Builds and signs an arbitrary v0 envelope for control-plane transactions.
+///
+/// # Errors
+///
+/// Returns an error when message compilation, signing serialization, or packet
+/// size validation fails.
+pub fn build_and_sign_instructions(
+    instructions: &[Instruction],
+    lookup_tables: &[AddressLookupTableAccount],
+    blockhash: &BlockhashSnapshot,
+    signer: &SigningKey,
+) -> Result<PreparedTransaction, TransactionBuildError> {
+    let message = v0::Message::try_compile(
+        &signer.pubkey(),
+        instructions,
+        lookup_tables,
         blockhash.blockhash,
     )
     .map_err(|_| TransactionBuildError::MessageCompile)?;
