@@ -286,6 +286,12 @@ async function run(): Promise<void> {
   const targetMint = new PublicKey(required("SURFPOOL_TARGET_MINT"));
   const pumpPoolAddress = new PublicKey(required("SURFPOOL_PUMP_POOL"));
   const meteoraPoolAddress = new PublicKey(required("SURFPOOL_METEORA_POOL"));
+  const legacyAtaProbeMint = new PublicKey(
+    required("SURFPOOL_LEGACY_ATA_PROBE_MINT"),
+  );
+  const token2022AtaProbeMint = new PublicKey(
+    required("SURFPOOL_TOKEN_2022_ATA_PROBE_MINT"),
+  );
   const scenario = scenarioFromEnvironment();
   const wsolAmountIn = positiveSafeInteger("SURFPOOL_WSOL_INPUT", "1000000");
   const minProfitLamports = positiveSafeInteger("SURFPOOL_MIN_PROFIT", "1");
@@ -328,17 +334,25 @@ async function run(): Promise<void> {
     ) {
       throw new Error("target mint uses an unsupported token program");
     }
+    const legacyProbeMint = await connection.getAccountInfo(
+      legacyAtaProbeMint,
+      "processed",
+    );
+    if (!legacyProbeMint?.owner.equals(TOKEN_PROGRAM_ID)) {
+      throw new Error("legacy ATA probe mint is unavailable or incompatible");
+    }
+    const token2022ProbeMint = await connection.getAccountInfo(
+      token2022AtaProbeMint,
+      "processed",
+    );
+    if (!token2022ProbeMint?.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+      throw new Error("Token-2022 ATA probe mint is unavailable or incompatible");
+    }
     currentStage = "local-token-setup";
     surfnet.fundToken(
       trader.publicKey.toBase58(),
       NATIVE_MINT.toBase58(),
       2_000_000_000,
-    );
-    surfnet.fundToken(
-      trader.publicKey.toBase58(),
-      targetMint.toBase58(),
-      1_000_000_000,
-      targetTokenProgram.toBase58(),
     );
     const userWsol = new PublicKey(
       surfnet.getAta(trader.publicKey.toBase58(), NATIVE_MINT.toBase58()),
@@ -354,7 +368,7 @@ async function run(): Promise<void> {
       trader.publicKey,
       PUMP_AMM_PROGRAM_ID,
     );
-    if (pumpPool.isCashbackCoin && scenario.endsWith("reverse")) {
+    if (pumpPool.isCashbackCoin) {
       const encoded = await pumpProgram.coder.accounts.encode(
         "userVolumeAccumulator",
         {
@@ -378,12 +392,8 @@ async function run(): Promise<void> {
         PUMP_AMM_PROGRAM_ID.toBase58(),
       );
     }
-    if (pumpPool.isCashbackCoin) {
-      surfnet.fundToken(
-        pumpUserVolumeAccumulator.toBase58(),
-        NATIVE_MINT.toBase58(),
-        1,
-      );
+    if (await connection.getAccountInfo(userTarget, "processed")) {
+      throw new Error("target ATA fixture must begin absent");
     }
 
     currentStage = "meteora-state-load";
@@ -542,32 +552,40 @@ async function run(): Promise<void> {
         : METEORA_PROGRAM_ID.toBase58(),
       wsolAmountIn,
       minProfitLamports,
+      legacyAtaProbeMint: legacyAtaProbeMint.toBase58(),
+      token2022AtaProbeMint: token2022AtaProbeMint.toBase58(),
+      ataStatePath: join(temporaryDirectory, "ata-cache-state.json"),
     };
     const fixturePath = join(temporaryDirectory, "runtime-fixture.json");
     writeFileSync(fixturePath, JSON.stringify(runtimeFixture), { mode: 0o600 });
     currentStage = "rust-e2e-child";
-    const child = spawnSync(
-      "cargo",
-      [
-        "test",
-        "-p",
-        "sol-arb-surfpool-e2e",
-        "--test",
-        "e2e",
-        "real_protocol_candidate_to_atomic_execution",
-        "--",
-        "--ignored",
-        "--exact",
-        "--nocapture",
-      ],
-      {
-        cwd: resolve("."),
-        env: childEnvironment(fixturePath),
-        stdio: "inherit",
-      },
-    );
-    if (child.status !== 0) {
-      throw new Error("Rust Surfpool E2E child failed");
+    for (const testName of [
+      "missing_ata_preparation_to_simulation",
+      "real_protocol_candidate_to_atomic_execution",
+    ]) {
+      const child = spawnSync(
+        "cargo",
+        [
+          "test",
+          "-p",
+          "sol-arb-surfpool-e2e",
+          "--test",
+          "e2e",
+          testName,
+          "--",
+          "--ignored",
+          "--exact",
+          "--nocapture",
+        ],
+        {
+          cwd: resolve("."),
+          env: childEnvironment(fixturePath),
+          stdio: "inherit",
+        },
+      );
+      if (child.status !== 0) {
+        throw new Error(`Rust Surfpool E2E child failed: ${testName}`);
+      }
     }
   } finally {
     surfnet?.stop();

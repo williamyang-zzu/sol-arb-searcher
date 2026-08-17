@@ -1,4 +1,4 @@
-use std::{env, path::Path, str::FromStr, time::Duration};
+use std::{env, path::Path, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
 use arb_candidate_feed::{
@@ -14,6 +14,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sol_arb_executor_client::{
+    account_preparer::{self, AccountPreparer, AtaBackend, AtaSpec, RpcAtaBackend},
     broadcaster::RpcTransport,
     intake::CandidateIntake,
     signer::SigningKey,
@@ -48,6 +49,9 @@ struct RuntimeFixture {
     expected_first_program: String,
     wsol_amount_in: u64,
     min_profit_lamports: u64,
+    legacy_ata_probe_mint: String,
+    token2022_ata_probe_mint: String,
+    ata_state_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,14 +80,7 @@ impl AccountFixture {
 #[tokio::test]
 #[ignore = "started only by tests/surfpool/run.ts"]
 async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
-    if env::var("SURFPOOL_E2E_CHILD_GATE").as_deref() != Ok("isolated-local-surfnet") {
-        bail!("Surfpool E2E child gate is not enabled");
-    }
-    let fixture_path = env::var("SURFPOOL_E2E_RUNTIME_FIXTURE")
-        .context("missing ephemeral Surfpool runtime fixture")?;
-    let fixture: RuntimeFixture = serde_json::from_slice(
-        &std::fs::read(fixture_path).context("failed to read ephemeral runtime fixture")?,
-    )?;
+    let fixture = load_runtime_fixture()?;
     ensure_loopback_rpc(&fixture.rpc_url)?;
 
     let candidate = candidate_feed_round_trip(candidate_from_fixture(&fixture)?).await?;
@@ -148,6 +145,202 @@ async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
         "surfpool_e2e_result signature={signature} execution_mode={} first_program={} cu_consumed={consumed} gross_profit_lamports={gross_profit_lamports}",
         fixture.execution_mode, fixture.expected_first_program,
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "started only by tests/surfpool/run.ts"]
+async fn missing_ata_preparation_to_simulation() -> Result<()> {
+    let fixture = load_runtime_fixture()?;
+    ensure_loopback_rpc(&fixture.rpc_url)?;
+    let candidate = candidate_feed_round_trip(candidate_from_fixture(&fixture)?).await?;
+    let signer = Arc::new(SigningKey::from_file(Path::new(&fixture.wallet_path))?);
+    let transport = RpcTransport::new(fixture.rpc_url.clone(), Duration::from_secs(5))?;
+    let backend = RpcAtaBackend::new(
+        transport.clone(),
+        signer.clone(),
+        Duration::from_secs(5),
+        3,
+        Duration::from_millis(25),
+    );
+    assert_supported_ata_programs(&backend, &fixture).await?;
+
+    let accounts = ExecutorAccounts::derive(signer.pubkey(), &candidate, &ProgramIds::default());
+    if transport
+        .token_account(accounts.user_target)
+        .await?
+        .is_some()
+    {
+        bail!("target ATA must be absent before account preparation");
+    }
+    let ready = prepare_candidate(&fixture, candidate.clone(), &signer, backend).await?;
+    validate_prepared_target(&transport, &signer, &accounts).await?;
+    let consumed = simulate_ready_candidate(&fixture, ready, &signer, &transport).await?;
+    println!("surfpool_ata_preparation_result ready=true simulation=true cu_consumed={consumed}");
+    Ok(())
+}
+
+async fn assert_supported_ata_programs(
+    backend: &RpcAtaBackend,
+    fixture: &RuntimeFixture,
+) -> Result<()> {
+    assert_real_ata_creation(
+        backend,
+        fixture.legacy_ata_probe_mint.parse()?,
+        ProgramIds::default().token_program,
+    )
+    .await?;
+    assert_real_ata_creation(
+        backend,
+        fixture.token2022_ata_probe_mint.parse()?,
+        Pubkey::from_str("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")?,
+    )
+    .await
+}
+
+async fn prepare_candidate(
+    fixture: &RuntimeFixture,
+    candidate: CandidateUpdate,
+    signer: &Arc<SigningKey>,
+    backend: RpcAtaBackend,
+) -> Result<CandidateUpdate> {
+    let preparer = AccountPreparer::load(
+        backend,
+        signer.pubkey(),
+        50,
+        Duration::from_secs(300),
+        fixture.ata_state_path.clone().into(),
+    )
+    .await?;
+    let (candidate_sender, candidate_receiver) = watch::channel(None);
+    let (ready_sender, mut ready_receiver) = watch::channel(None);
+    let worker = tokio::spawn(account_preparer::run(
+        candidate_receiver,
+        ready_sender,
+        preparer,
+    ));
+    candidate_sender.send_replace(Some(candidate.clone()));
+    let ready = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            ready_receiver.changed().await?;
+            if let Some(candidate) = ready_receiver.borrow().clone() {
+                return Ok::<CandidateUpdate, watch::error::RecvError>(candidate);
+            }
+        }
+    })
+    .await
+    .context("ATA preparation did not publish a ready candidate")??;
+    worker.abort();
+    if ready.candidate_id != candidate.candidate_id
+        || ready.candidate_version != candidate.candidate_version
+    {
+        bail!("ATA preparation published a different candidate");
+    }
+    Ok(ready)
+}
+
+async fn validate_prepared_target(
+    transport: &RpcTransport,
+    signer: &SigningKey,
+    accounts: &ExecutorAccounts,
+) -> Result<()> {
+    let target = transport
+        .token_account(accounts.user_target)
+        .await?
+        .context("target ATA is missing after preparation")?;
+    if target.mint != accounts.target_mint
+        || target.authority != signer.pubkey()
+        || target.program_owner != accounts.target_token_program
+        || target.state != 1
+    {
+        bail!("prepared target ATA metadata is incompatible");
+    }
+    Ok(())
+}
+
+async fn simulate_ready_candidate(
+    fixture: &RuntimeFixture,
+    ready: CandidateUpdate,
+    signer: &SigningKey,
+    transport: &RpcTransport,
+) -> Result<u64> {
+    let lookup_table = transport
+        .load_lookup_table(Pubkey::from_str(&fixture.lookup_table)?)
+        .await?;
+    let blockhash = transport.latest_blockhash().await?;
+    let route_transaction = build_and_sign(
+        ready,
+        execution_mode(&fixture.execution_mode)?,
+        ExecutionArgs {
+            wsol_amount_in: fixture.wsol_amount_in,
+            min_profit_lamports: fixture.min_profit_lamports,
+        },
+        EnvelopeConfig {
+            compute_unit_limit: CU_LIMIT,
+            compute_unit_price_micro_lamports: 300,
+        },
+        &lookup_table,
+        &blockhash,
+        signer,
+    )?;
+    let simulation = transport.simulate(&route_transaction).await?;
+    if simulation.program_error.is_some() {
+        bail!("prepared-candidate Surfpool simulation reverted");
+    }
+    let consumed = simulation
+        .units_consumed
+        .context("prepared-candidate simulation CU value is missing")?;
+    if consumed == 0 || consumed > u64::from(CU_LIMIT) {
+        bail!("prepared-candidate simulation exceeded the CU acceptance range");
+    }
+    Ok(consumed)
+}
+
+fn load_runtime_fixture() -> Result<RuntimeFixture> {
+    if env::var("SURFPOOL_E2E_CHILD_GATE").as_deref() != Ok("isolated-local-surfnet") {
+        bail!("Surfpool E2E child gate is not enabled");
+    }
+    let fixture_path = env::var("SURFPOOL_E2E_RUNTIME_FIXTURE")
+        .context("missing ephemeral Surfpool runtime fixture")?;
+    serde_json::from_slice(
+        &std::fs::read(fixture_path).context("failed to read ephemeral runtime fixture")?,
+    )
+    .map_err(Into::into)
+}
+
+async fn assert_real_ata_creation(
+    backend: &RpcAtaBackend,
+    mint: Pubkey,
+    token_program: Pubkey,
+) -> Result<()> {
+    let authority = Pubkey::new_unique();
+    let ids = ProgramIds::default();
+    let address = Pubkey::find_program_address(
+        &[authority.as_ref(), token_program.as_ref(), mint.as_ref()],
+        &ids.associated_token_program,
+    )
+    .0;
+    let spec = AtaSpec {
+        address,
+        authority,
+        mint,
+        token_program,
+    };
+    if backend.token_account(address).await?.is_some() {
+        bail!("ATA probe must begin absent");
+    }
+    backend.create_idempotent(spec).await?;
+    let snapshot = backend
+        .token_account(address)
+        .await?
+        .context("ATA probe account was not created")?;
+    if snapshot.program_owner != token_program
+        || snapshot.mint != mint
+        || snapshot.authority != authority
+        || snapshot.state != 1
+    {
+        bail!("ATA probe account metadata is incompatible");
+    }
     Ok(())
 }
 

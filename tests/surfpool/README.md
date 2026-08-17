@@ -10,16 +10,19 @@ modified or executed by the harness; it may supply only a previously built
 2. Reject an Executor `.so` that does not match the pinned lock file.
 3. Deploy the pinned Executor into Surfnet.
 4. Clone the selected public PumpSwap and Meteora market accounts.
-5. Generate an ephemeral local trader, token accounts, cashback prerequisites,
-   and one activated ALT.
+5. Generate an ephemeral local trader, cashback prerequisites, and one
+   activated ALT while deliberately leaving the target ATA absent.
 6. Create a controlled profitable state by changing only the local Pump quote
    vault balance.
 7. Pass raw real-protocol account data to the ignored Rust E2E test.
-8. Decode those accounts through `arb-protocol-adapters`, build the candidate
-   through the Searcher registry/ranker, and build/sign/broadcast through the
-   Rust Executor Client.
-9. Assert both CPIs and their order, minimum gross WSOL profit, no residual
-   target-token balance change, and consumption at or below 300,000 CU.
+8. Exercise real idempotent ATA creation for legacy Token and Token-2022, then
+   run the Executor Client account-preparation control plane until the actual
+   candidate becomes ready.
+9. Simulate the full atomic route, then decode those accounts through
+   `arb-protocol-adapters`, build the candidate through the Searcher
+   registry/ranker, and build/sign/broadcast through the Rust Executor Client.
+10. Assert both CPIs and their order, minimum gross WSOL profit, no residual
+    target-token balance change, and consumption at or below 300,000 CU.
 
 The TypeScript harness is environment orchestration only. It is not the source
 of truth for decoding, candidate construction, instruction bytes, or v0
@@ -46,6 +49,10 @@ Configure the dedicated test values in `.env`, using the names documented in
 ```bash
 ./scripts/run-surfpool-e2e.sh
 ```
+
+The two ATA probe mints are compatibility fixtures only: one must be owned by
+the legacy SPL Token Program and the other by Token-2022. They do not need to
+belong to the selected PumpSwap/Meteora market.
 
 The command loads `.env` directly through Node without echoing it. The optional
 `SURFPOOL_E2E_REMOTE_RPC_URL` overrides `SEARCHER_RPC_URL`; otherwise the
