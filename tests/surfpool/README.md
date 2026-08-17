@@ -40,16 +40,18 @@ selection.
 
 ## Safety and configuration
 
-The harness does not load `.env`. Export a dedicated test configuration in the
-current shell, using the names documented in `.env.example`, then run:
+Configure the dedicated test values in `.env`, using the names documented in
+`.env.example`, then run:
 
 ```bash
 ./scripts/run-surfpool-e2e.sh
 ```
 
-The remote RPC URL is passed only to the in-process Surfnet. The Rust child is
-given only a loopback Surfpool URL. Remote URLs and API keys are not printed or
-written to runtime fixtures.
+The command loads `.env` directly through Node without echoing it. The optional
+`SURFPOOL_E2E_REMOTE_RPC_URL` overrides `SEARCHER_RPC_URL`; otherwise the
+Searcher RPC is reused. The remote RPC URL is passed only to the in-process
+Surfnet. The Rust child is given only a loopback Surfpool URL. Remote URLs and
+API keys are not printed or written to runtime fixtures.
 
 The temporary wallet and runtime fixture are created with mode `0600` under the
 operating-system temporary directory and deleted in `finally` teardown. They

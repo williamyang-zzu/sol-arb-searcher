@@ -61,6 +61,43 @@ interface AccountFixture {
   dataBase64: string;
 }
 
+let currentStage = "initialization";
+
+function safeErrorCategory(error: unknown): string {
+  const message = String(error).toLowerCase();
+  if (message.includes("429") || message.includes("rate limit")) {
+    return "rpc-rate-limit";
+  }
+  if (message.includes("timeout") || message.includes("timed out")) {
+    return "rpc-timeout";
+  }
+  if (message.includes("not found")) return "account-missing";
+  if (message.includes("decode") || message.includes("layout")) {
+    return "decode-failure";
+  }
+  if (
+    message.includes("cannot read properties") ||
+    message.includes("undefined") ||
+    message.includes("null")
+  ) {
+    return "unexpected-null";
+  }
+  if (message.includes("fetch") || message.includes("network")) {
+    return "rpc-transport";
+  }
+  return "unclassified";
+}
+
+function safeErrorSummary(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message
+    .split("\n", 1)[0]
+    .replace(/https?:\/\/[^\s"'`]+/giu, "[redacted-url]")
+    .replace(/(?:api[-_]?key|token|authorization)\s*[=:]\s*[^\s,;]+/giu, "$1=[redacted]")
+    .replace(/[A-Za-z0-9_-]{24,}/gu, "[redacted-value]")
+    .slice(0, 240);
+}
+
 function required(name: string): string {
   const value = process.env[name];
   if (!value) throw new Error(`missing required configuration ${name}`);
@@ -234,10 +271,12 @@ function childEnvironment(runtimeFixture: string): NodeJS.ProcessEnv {
 }
 
 async function run(): Promise<void> {
+  currentStage = "configuration";
   if (process.env.SURFPOOL_E2E_ENABLED !== "true") {
     throw new Error("SURFPOOL_E2E_ENABLED=true is required");
   }
-  const remoteRpcUrl = required("SURFPOOL_E2E_REMOTE_RPC_URL");
+  const remoteRpcUrl =
+    process.env.SURFPOOL_E2E_REMOTE_RPC_URL ?? required("SEARCHER_RPC_URL");
   const remote = new URL(remoteRpcUrl);
   if (remote.protocol !== "https:") {
     throw new Error("Surfpool remote datasource must use HTTPS");
@@ -253,6 +292,7 @@ async function run(): Promise<void> {
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "sol-arb-surfpool-"));
   let surfnet: Surfnet | undefined;
   try {
+    currentStage = "surfpool-start";
     const payer = Surfnet.newKeypair();
     const trader = Keypair.fromSecretKey(Uint8Array.from(payer.secretKey));
     surfnet = Surfnet.startWithConfig({
@@ -267,6 +307,7 @@ async function run(): Promise<void> {
       idlPath: resolve("idl/sol_arb_executor.json"),
     });
     const connection = new Connection(surfnet.rpcUrl, "processed");
+    currentStage = "pump-state-load";
     const pumpProgram = getPumpAmmProgram(connection);
     const pumpPool = await pumpProgram.account.pool.fetch(pumpPoolAddress);
     const pumpGlobal = await pumpProgram.account.globalConfig.fetch(
@@ -287,6 +328,7 @@ async function run(): Promise<void> {
     ) {
       throw new Error("target mint uses an unsupported token program");
     }
+    currentStage = "local-token-setup";
     surfnet.fundToken(
       trader.publicKey.toBase58(),
       NATIVE_MINT.toBase58(),
@@ -344,6 +386,7 @@ async function run(): Promise<void> {
       );
     }
 
+    currentStage = "meteora-state-load";
     const dlmm = await DLMM.create(connection, meteoraPoolAddress);
     const targetIsX = dlmm.lbPair.tokenXMint.equals(targetMint);
     const otherMint = targetIsX
@@ -354,6 +397,7 @@ async function run(): Promise<void> {
     }
     const forwardArrays = await dlmm.getBinArrayForSwap(targetIsX, 2);
     const reverseArrays = await dlmm.getBinArrayForSwap(!targetIsX, 2);
+    currentStage = `meteora-bin-array-selection-forward-${forwardArrays.length}-reverse-${reverseArrays.length}`;
     const selectedArrays = scenario.startsWith("best")
       ? [
           ...new Map(
@@ -367,9 +411,12 @@ async function run(): Promise<void> {
         ? forwardArrays
         : reverseArrays;
     if (selectedArrays.length === 0 || selectedArrays.length > 4) {
-      throw new Error("scenario requires one to four unique Meteora bin arrays");
+      throw new Error(
+        `scenario requires one to four unique Meteora bin arrays (selected ${selectedArrays.length})`,
+      );
     }
 
+    currentStage = "route-account-derivation";
     const protocolFeeRecipient = pumpGlobal.protocolFeeRecipients[0];
     const buybackFeeRecipient = pumpGlobal.buybackFeeRecipients[0];
     const creatorVault = ammCreatorVaultPda(pumpPool.coinCreator);
@@ -432,6 +479,7 @@ async function run(): Promise<void> {
       memoProgram: MEMO_PROGRAM_ID,
       meteoraEventAuthority: deriveEventAuthority(METEORA_PROGRAM_ID)[0],
     };
+    currentStage = "deterministic-price-fixture";
     const quoteVault = await connection.getAccountInfo(
       pumpPool.poolQuoteTokenAccount,
       "processed",
@@ -456,6 +504,7 @@ async function run(): Promise<void> {
       pumpPool.poolQuoteTokenAccount,
       controlledAmount,
     );
+    currentStage = "lookup-table-setup";
     const lookupTable = await createLookupTable(connection, trader, [
       ...Object.values(routeAccounts),
       ...selectedArrays.map(({ publicKey }) => publicKey),
@@ -496,6 +545,7 @@ async function run(): Promise<void> {
     };
     const fixturePath = join(temporaryDirectory, "runtime-fixture.json");
     writeFileSync(fixturePath, JSON.stringify(runtimeFixture), { mode: 0o600 });
+    currentStage = "rust-e2e-child";
     const child = spawnSync(
       "cargo",
       [
@@ -525,7 +575,12 @@ async function run(): Promise<void> {
   }
 }
 
-run().catch(() => {
-  console.error("Surfpool E2E failed; sensitive error details were suppressed");
-  process.exitCode = 1;
-});
+run().then(
+  () => process.exit(0),
+  (error: unknown) => {
+    console.error(
+      `Surfpool E2E failed at stage ${currentStage} (${safeErrorCategory(error)}): ${safeErrorSummary(error)}`,
+    );
+    process.exit(1);
+  },
+);

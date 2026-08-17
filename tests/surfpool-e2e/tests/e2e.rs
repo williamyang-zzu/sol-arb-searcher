@@ -141,6 +141,13 @@ async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
     if final_target != initial_target {
         bail!("Surfpool success path left a target-token residue");
     }
+    let gross_profit_lamports = final_wsol
+        .checked_sub(initial_wsol)
+        .context("Surfpool gross-profit reporting underflowed")?;
+    println!(
+        "surfpool_e2e_result signature={signature} execution_mode={} first_program={} cu_consumed={consumed} gross_profit_lamports={gross_profit_lamports}",
+        fixture.execution_mode, fixture.expected_first_program,
+    );
     Ok(())
 }
 

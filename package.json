@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test:surfpool": "ts-node tests/surfpool/run.ts"
+    "test:surfpool": "node --env-file=.env node_modules/ts-node/dist/bin.js tests/surfpool/run.ts"
   },
   "devDependencies": {
     "@coral-xyz/anchor": "0.31.1",
