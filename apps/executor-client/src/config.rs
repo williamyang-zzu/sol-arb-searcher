@@ -21,6 +21,7 @@ pub struct ExecutorConfig {
     pub blockhash_refresh: Duration,
     pub blockhash_max_age: Duration,
     pub send_enabled: bool,
+    pub simulate_only: bool,
     pub dry_run_skip_account_readiness: bool,
     pub rpc_timeout: Duration,
     pub startup_rpc_max_attempts: u32,
@@ -36,10 +37,14 @@ impl ExecutorConfig {
     /// or inconsistent with another timing/sending setting.
     pub fn from_env() -> Result<Self> {
         let send_enabled = parse("EXECUTOR_SEND_ENABLED", "false")?;
+        let simulate_only = parse("EXECUTOR_SIMULATE_ONLY", "false")?;
         let dry_run_skip_account_readiness =
             parse("EXECUTOR_DRY_RUN_SKIP_ACCOUNT_READINESS", "false")?;
-        if send_enabled && dry_run_skip_account_readiness {
-            bail!("account-readiness checks cannot be skipped while live sending is enabled");
+        if send_enabled && simulate_only {
+            bail!("simulation and live sending cannot both be enabled");
+        }
+        if (send_enabled || simulate_only) && dry_run_skip_account_readiness {
+            bail!("account-readiness checks can only be skipped in local-build dry-run mode");
         }
         if send_enabled {
             let network = required("EXECUTOR_NETWORK")?;
@@ -103,6 +108,7 @@ impl ExecutorConfig {
             blockhash_refresh,
             blockhash_max_age,
             send_enabled,
+            simulate_only,
             dry_run_skip_account_readiness,
             rpc_timeout,
             startup_rpc_max_attempts,

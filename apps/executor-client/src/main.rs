@@ -91,6 +91,10 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
+        if config.simulate_only {
+            spawn_simulation(transport.clone(), prepared, semaphore.clone());
+            continue;
+        }
         if !config.send_enabled {
             log_dry_run(&prepared);
             continue;
@@ -115,6 +119,32 @@ async fn main() -> Result<()> {
             }
         });
     }
+}
+
+fn spawn_simulation(
+    transport: RpcTransport,
+    prepared: PreparedTransaction,
+    semaphore: Arc<Semaphore>,
+) {
+    let Ok(permit) = semaphore.try_acquire_owned() else {
+        tracing::warn!("simulation skipped because the in-flight limit is full");
+        return;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        match transport.simulate(&prepared).await {
+            Ok(outcome) if outcome.program_error.is_none() => tracing::info!(
+                units_consumed = ?outcome.units_consumed,
+                "transaction simulation succeeded"
+            ),
+            Ok(outcome) => tracing::info!(
+                units_consumed = ?outcome.units_consumed,
+                program_error = ?outcome.program_error.as_deref(),
+                "transaction simulation completed with program rollback"
+            ),
+            Err(error) => tracing::warn!(error = %error, "transaction simulation RPC failed"),
+        }
+    });
 }
 
 async fn load_startup_state(

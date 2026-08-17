@@ -17,6 +17,12 @@ use tokio::time::Instant;
 
 use crate::transaction_builder::{BlockhashSnapshot, PreparedTransaction};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SimulationOutcome {
+    pub units_consumed: Option<u64>,
+    pub program_error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct RpcTransport {
     endpoint: String,
@@ -140,6 +146,30 @@ impl RpcTransport {
         Ok(values.len() == addresses.len() && values.iter().all(|value| !value.is_null()))
     }
 
+    /// Simulates an already signed transaction against current RPC state without
+    /// broadcasting or committing any account changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport/RPC failures or malformed responses.
+    pub async fn simulate(&self, transaction: &PreparedTransaction) -> Result<SimulationOutcome> {
+        let encoded = STANDARD.encode(&transaction.wire_bytes);
+        let result = self
+            .call(
+                "simulateTransaction",
+                json!([encoded, {
+                    "encoding":"base64",
+                    "sigVerify":true,
+                    "replaceRecentBlockhash":false,
+                    "commitment":"processed",
+                    "innerInstructions":false,
+                    "minContextSlot":transaction.blockhash_context_slot
+                }]),
+            )
+            .await?;
+        parse_simulation_outcome(&result)
+    }
+
     /// Sends an already signed transaction without transport-side retries.
     ///
     /// # Errors
@@ -194,5 +224,60 @@ impl RpcTransport {
         body.get("result")
             .cloned()
             .ok_or_else(|| anyhow!("{method} response is missing result"))
+    }
+}
+
+fn parse_simulation_outcome(result: &Value) -> Result<SimulationOutcome> {
+    let value = result
+        .get("value")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| anyhow!("simulateTransaction result is malformed"))?;
+    Ok(SimulationOutcome {
+        units_consumed: value.get("unitsConsumed").and_then(Value::as_u64),
+        program_error: value
+            .get("err")
+            .filter(|error| !error.is_null())
+            .map(ToString::to_string),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_successful_simulation_without_retaining_logs() {
+        let result = json!({
+            "context": {"slot": 10},
+            "value": {
+                "err": null,
+                "logs": ["sensitive operational detail"],
+                "unitsConsumed": 218_000
+            }
+        });
+        let outcome = parse_simulation_outcome(&result).unwrap();
+        assert_eq!(outcome.units_consumed, Some(218_000));
+        assert_eq!(outcome.program_error, None);
+    }
+
+    #[test]
+    fn preserves_structured_program_error_for_classification() {
+        let result = json!({
+            "value": {
+                "err": {"InstructionError": [2, {"Custom": 6001}]},
+                "unitsConsumed": 201_000
+            }
+        });
+        let outcome = parse_simulation_outcome(&result).unwrap();
+        assert_eq!(outcome.units_consumed, Some(201_000));
+        assert_eq!(
+            outcome.program_error.as_deref(),
+            Some("{\"InstructionError\":[2,{\"Custom\":6001}]}")
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_simulation_response() {
+        assert!(parse_simulation_outcome(&json!({"value": null})).is_err());
     }
 }
