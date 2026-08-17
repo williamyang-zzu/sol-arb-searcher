@@ -12,12 +12,17 @@ pub async fn run(
     ready_sender: watch::Sender<Option<CandidateUpdate>>,
     transport: RpcTransport,
     trader: Pubkey,
+    skip_account_checks: bool,
 ) {
     while candidate_receiver.changed().await.is_ok() {
         let Some(candidate) = candidate_receiver.borrow().clone() else {
             ready_sender.send_replace(None);
             continue;
         };
+        if skip_account_checks {
+            ready_sender.send_replace(Some(candidate));
+            continue;
+        }
         let ids = ProgramIds::default();
         let accounts = ExecutorAccounts::derive(trader, &candidate, &ids);
         let mut required = vec![accounts.user_wsol, accounts.user_target];

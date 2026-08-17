@@ -57,6 +57,12 @@ impl CandidateIntake {
                 FeedPayload::Set(candidate)
                     if candidate.execution_profile_id == self.profile_id =>
                 {
+                    tracing::debug!(
+                        source_slot = candidate.snapshot.source_slot,
+                        valid_until_slot = candidate.valid_until_slot,
+                        candidate_version = candidate.candidate_version,
+                        "candidate update accepted"
+                    );
                     sender.send_replace(Some(*candidate));
                 }
                 FeedPayload::Set(_) | FeedPayload::Clear => {

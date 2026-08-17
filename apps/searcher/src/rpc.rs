@@ -1,14 +1,13 @@
 //! Cold-start and gap-recovery snapshots from the configured public RPC.
 
 use std::{
-    collections::HashSet,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use anyhow::{anyhow, Context, Result};
 use arb_contracts::Address;
-use arb_protocol_adapters::{meteora, pump, AccountSnapshot};
+use arb_protocol_adapters::{pump, AccountSnapshot};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -47,72 +46,22 @@ impl RpcReconciler {
         })
     }
 
-    /// Fetches a consistent-enough full supported-market reconciliation set.
+    /// Fetches the fixed state required before the live account stream can
+    /// incrementally assemble active markets.
     ///
     /// # Errors
     ///
     /// Returns an error for transport, RPC, decoding, or relationship failures.
     pub async fn bootstrap(&self) -> Result<ReconciliationSnapshot> {
         let mut sequence = 0_u64;
-        let mut context_slot = 0_u64;
-        let mut accounts = Vec::new();
-        for (program, discriminator) in [
-            (pump::program_id(), pump::POOL_DISCRIMINATOR),
-            (pump::program_id(), pump::GLOBAL_CONFIG_DISCRIMINATOR),
-            (meteora::program_id(), meteora::LB_PAIR_DISCRIMINATOR),
-        ] {
-            let (slot, mut page) = self
-                .program_accounts(program, discriminator, &mut sequence)
-                .await?;
-            context_slot = context_slot.max(slot);
-            accounts.append(&mut page);
+        let global = pump_global_config_address();
+        let (context_slot, accounts) = self.accounts(vec![global], &mut sequence).await?;
+        if accounts.len() != 1 || pump::parse_global_config(&accounts[0]).is_err() {
+            return Err(anyhow!("Pump global config is missing or incompatible"));
         }
-
-        let mints: HashSet<_> = accounts
-            .iter()
-            .filter_map(|account| pump::parse_pool(account).ok())
-            .map(|pool| pool.base_mint)
-            .collect();
-        let mint_owners = self.account_owners(mints.iter().copied().collect()).await?;
-        let wsol: Address = "So11111111111111111111111111111111111111112".parse()?;
-        let mut relevant_accounts = HashSet::new();
-        for pair in accounts
-            .iter()
-            .filter_map(|account| meteora::parse_pair(account).ok())
-        {
-            let target = if pair.token_x_mint == wsol {
-                pair.token_y_mint
-            } else if pair.token_y_mint == wsol {
-                pair.token_x_mint
-            } else {
-                continue;
-            };
-            if !mints.contains(&target) {
-                continue;
-            }
-            let pair_key = Pubkey::new_from_array(pair.address.to_bytes());
-            let program = Pubkey::new_from_array(meteora::program_id().to_bytes());
-            let active_index = i64::from(pair.active_id).div_euclid(70);
-            for delta in [0_i64, -1, 1, -2, 2] {
-                let index = active_index.saturating_add(delta);
-                let key = Pubkey::find_program_address(
-                    &[b"bin_array", pair_key.as_ref(), &index.to_le_bytes()],
-                    &program,
-                )
-                .0;
-                relevant_accounts.insert(Address::new(key.to_bytes()));
-            }
-            let bitmap = Pubkey::find_program_address(&[b"bitmap", pair_key.as_ref()], &program).0;
-            relevant_accounts.insert(Address::new(bitmap.to_bytes()));
-        }
-        let (slot, mut market_accounts) = self
-            .accounts(relevant_accounts.into_iter().collect(), &mut sequence)
-            .await?;
-        context_slot = context_slot.max(slot);
-        accounts.append(&mut market_accounts);
         Ok(ReconciliationSnapshot {
             accounts,
-            mint_owners,
+            mint_owners: Vec::new(),
             context_slot,
         })
     }
@@ -129,41 +78,6 @@ impl RpcReconciler {
             .into_iter()
             .next()
             .map(|(_, owner)| owner))
-    }
-
-    async fn program_accounts(
-        &self,
-        program: Address,
-        discriminator: [u8; 8],
-        sequence: &mut u64,
-    ) -> Result<(u64, Vec<AccountSnapshot>)> {
-        let params = json!([
-            program.to_string(),
-            {
-                "commitment": "processed",
-                "encoding": "base64",
-                "withContext": true,
-                "filters": [{
-                    "memcmp": {
-                        "offset": 0,
-                        "bytes": bs58::encode(discriminator).into_string()
-                    }
-                }]
-            }
-        ]);
-        let result = self.call("getProgramAccounts", params).await?;
-        let slot = result["context"]["slot"]
-            .as_u64()
-            .ok_or_else(|| anyhow!("getProgramAccounts result is missing context slot"))?;
-        let values = result["value"]
-            .as_array()
-            .ok_or_else(|| anyhow!("getProgramAccounts result is missing values"))?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            *sequence = sequence.saturating_add(1);
-            output.push(parse_program_account(value, slot, *sequence)?);
-        }
-        Ok((slot, output))
     }
 
     async fn account_owners(&self, addresses: Vec<Address>) -> Result<Vec<(Address, Address)>> {
@@ -238,13 +152,13 @@ impl RpcReconciler {
             .await
             .with_context(|| format!("{method} transport failed [endpoint redacted]"))?;
         let status = response.status();
+        if !status.is_success() {
+            return Err(anyhow!("{method} returned HTTP {status}"));
+        }
         let body: Value = response
             .json()
             .await
             .with_context(|| format!("{method} returned invalid JSON [endpoint redacted]"))?;
-        if !status.is_success() {
-            return Err(anyhow!("{method} returned HTTP {status}"));
-        }
         if let Some(error) = body.get("error") {
             let code = error
                 .get("code")
@@ -258,12 +172,10 @@ impl RpcReconciler {
     }
 }
 
-fn parse_program_account(value: &Value, slot: u64, sequence: u64) -> Result<AccountSnapshot> {
-    let address: Address = value["pubkey"]
-        .as_str()
-        .ok_or_else(|| anyhow!("program account is missing pubkey"))?
-        .parse()?;
-    parse_account(address, &value["account"], slot, sequence)
+fn pump_global_config_address() -> Address {
+    let program = Pubkey::new_from_array(pump::program_id().to_bytes());
+    let key = Pubkey::find_program_address(&[b"global_config"], &program).0;
+    Address::new(key.to_bytes())
 }
 
 fn parse_account(
@@ -295,17 +207,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_contextual_program_account_without_endpoint_data() {
-        let value = json!({
-            "pubkey": Address::new([1; 32]).to_string(),
-            "account": {
-                "owner": pump::program_id().to_string(),
-                "data": [STANDARD.encode([9_u8; 8]), "base64"]
-            }
+    fn parses_account_without_endpoint_data() {
+        let account = json!({
+            "owner": pump::program_id().to_string(),
+            "data": [STANDARD.encode([9_u8; 8]), "base64"]
         });
-        let parsed = parse_program_account(&value, 7, 3).unwrap();
+        let parsed = parse_account(Address::new([1; 32]), &account, 7, 3).unwrap();
         assert_eq!(parsed.slot, 7);
         assert_eq!(parsed.local_sequence, 3);
         assert_eq!(parsed.data, [9_u8; 8]);
+    }
+
+    #[test]
+    fn derives_pinned_pump_global_config() {
+        assert_eq!(
+            pump_global_config_address().to_string(),
+            "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw"
+        );
     }
 }

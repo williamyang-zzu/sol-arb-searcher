@@ -11,7 +11,10 @@ use arb_protocol_adapters::{meteora, pump, AccountSnapshot};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::{mpsc, watch},
+    time::sleep,
+};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,13 +29,67 @@ pub enum ChainEvent {
         signature: String,
         program: Address,
     },
-    Slot(u64),
     GapDetected,
 }
 
 pub struct HeliusWssSource {
     endpoint: String,
     sequence: AtomicU64,
+}
+
+/// Maintains a dedicated, coalescing slot control stream so high-volume market
+/// notifications cannot delay freshness updates behind the event queue.
+pub struct HeliusSlotSource {
+    endpoint: String,
+}
+
+impl HeliusSlotSource {
+    #[must_use]
+    pub fn new(endpoint: String) -> Self {
+        Self { endpoint }
+    }
+
+    pub async fn run(&self, sender: watch::Sender<u64>) {
+        let mut reconnect_delay = Duration::from_millis(250);
+        loop {
+            if let Err(error) = self.run_connection(&sender).await {
+                tracing::warn!(
+                    error = %sanitize_error(&error),
+                    "slot control stream disconnected"
+                );
+            }
+            sleep(reconnect_delay).await;
+            reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(8));
+        }
+    }
+
+    async fn run_connection(&self, sender: &watch::Sender<u64>) -> Result<()> {
+        let (stream, _) = connect_async(&self.endpoint)
+            .await
+            .context("failed to connect to configured slot WSS endpoint")?;
+        let (mut sink, mut source) = stream.split();
+        sink.send(Message::Text(
+            slot_subscription_request().to_string().into(),
+        ))
+        .await?;
+        while let Some(message) = source.next().await {
+            match message? {
+                Message::Text(text) => {
+                    let message: Value = serde_json::from_str(&text)?;
+                    if message.get("method").and_then(Value::as_str) == Some("slotNotification") {
+                        let slot = message["params"]["result"]["slot"]
+                            .as_u64()
+                            .ok_or_else(|| anyhow!("slot notification is missing slot"))?;
+                        sender.send_replace(slot);
+                    }
+                }
+                Message::Ping(payload) => sink.send(Message::Pong(payload)).await?,
+                Message::Close(_) => return Err(anyhow!("slot WSS peer closed the stream")),
+                _ => {}
+            }
+        }
+        Err(anyhow!("slot WSS stream ended"))
+    }
 }
 
 impl HeliusWssSource {
@@ -152,7 +209,6 @@ impl HeliusWssSource {
                     program,
                 }))
             }
-            "slotNotification" => Ok(result["slot"].as_u64().map(ChainEvent::Slot)),
             _ => Ok(None),
         }
     }
@@ -173,8 +229,11 @@ fn subscription_requests() -> Vec<Value> {
         program_subscription(5, meteora::program_id(), &meteora_bitmap_discriminator),
         logs_subscription(6, pump::program_id()),
         logs_subscription(7, meteora::program_id()),
-        json!({"jsonrpc":"2.0","id":8,"method":"slotSubscribe"}),
     ]
+}
+
+fn slot_subscription_request() -> Value {
+    json!({"jsonrpc":"2.0","id":1,"method":"slotSubscribe"})
 }
 
 fn program_subscription(id: u64, program: Address, discriminator: &str) -> Value {
@@ -215,10 +274,11 @@ mod tests {
     #[test]
     fn subscription_filters_are_pinned() {
         let requests = subscription_requests();
-        assert_eq!(requests.len(), 8);
+        assert_eq!(requests.len(), 7);
         assert_eq!(requests[0]["params"][0], pump::program_id().to_string());
         assert_eq!(requests[1]["params"][0], pump::program_id().to_string());
         assert_eq!(requests[2]["params"][0], meteora::program_id().to_string());
+        assert_eq!(slot_subscription_request()["method"], "slotSubscribe");
     }
 
     #[test]

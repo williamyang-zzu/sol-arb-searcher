@@ -247,7 +247,11 @@ impl PoolRegistry {
                         pump_pool: pump.address,
                         meteora_pool: pair.address,
                     },
-                    source_slot: pump.slot.min(pair.slot),
+                    // Account write slots describe when a pool last changed, not how fresh our
+                    // continuously observed chain view is. Candidate validity is anchored to the
+                    // latest slot observed by the registry; stream-gap handling separately marks
+                    // the registry unhealthy and suppresses candidates.
+                    source_slot: self.latest_slot,
                     pump_fee_bps: global.fees.total_bps(),
                     meteora_fee_bps,
                     activity_count: pump_activity.0.saturating_add(meteora_activity.0),
@@ -369,9 +373,11 @@ mod tests {
             index: 0,
             lb_pair: address(9),
         });
+        registry.observe_slot(100);
         let candidates = registry.candidates(1_000, Duration::from_secs(60));
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].key.target_mint, target);
+        assert_eq!(candidates[0].source_slot, 100);
     }
 
     #[test]

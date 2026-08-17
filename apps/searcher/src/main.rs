@@ -10,12 +10,12 @@ use arb_protocol_adapters::{meteora, pump};
 use sol_arb_searcher::{
     candidate::{RankedCandidateSet, ScoreWeights},
     config::SearcherConfig,
-    ingestion::{ChainEvent, HeliusWssSource},
+    ingestion::{ChainEvent, HeliusSlotSource, HeliusWssSource},
     pool_registry::{PoolRegistry, RegistryHealth},
     publisher::CandidatePublisher,
     rpc::{ReconciliationSnapshot, RpcReconciler},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tonic::transport::Server;
 
 #[tokio::main]
@@ -40,6 +40,11 @@ async fn main() -> Result<()> {
         {
             tracing::error!(error = %error, "candidate feed stopped");
         }
+    });
+    let (slot_sender, mut slot_receiver) = watch::channel(0_u64);
+    let slot_source = HeliusSlotSource::new(config.wss_url.clone());
+    tokio::spawn(async move {
+        slot_source.run(slot_sender).await;
     });
 
     let reconciler = RpcReconciler::new(config.rpc_url.clone(), config.rpc_timeout)?;
@@ -74,6 +79,12 @@ async fn main() -> Result<()> {
     );
     loop {
         tokio::select! {
+            changed = slot_receiver.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                registry.observe_slot(*slot_receiver.borrow_and_update());
+            }
             recovery = recovery_receiver.recv(), if recovery_active => {
                 let Some((generation, snapshot)) = recovery else {
                     break;
@@ -126,7 +137,6 @@ async fn main() -> Result<()> {
                             registry.upsert_bitmap_extension(bitmap);
                         }
                     }
-                    ChainEvent::Slot(slot) => registry.observe_slot(slot),
                     ChainEvent::GapDetected => {
                         recovery_generation = recovery_generation.saturating_add(1);
                         registry.set_health(RegistryHealth::Degraded);
@@ -178,11 +188,17 @@ fn spawn_recovery(
     tokio::spawn(async move {
         let mut retry_delay = Duration::from_millis(250);
         loop {
-            if let Ok(snapshot) = reconciler.bootstrap().await {
-                let _ = sender.send((generation, snapshot)).await;
-                return;
+            match reconciler.bootstrap().await {
+                Ok(snapshot) => {
+                    let _ = sender.send((generation, snapshot)).await;
+                    return;
+                }
+                Err(error) => tracing::warn!(
+                    generation,
+                    error = %error,
+                    "RPC reconciliation retry scheduled"
+                ),
             }
-            tracing::warn!(generation, "RPC reconciliation retry scheduled");
             tokio::time::sleep(retry_delay).await;
             retry_delay = (retry_delay * 2).min(Duration::from_secs(8));
         }

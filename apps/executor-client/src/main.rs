@@ -1,6 +1,6 @@
 //! Latency-sensitive transaction-submission process entry point.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use arb_executor_program_client::instruction::ExecutionArgs;
@@ -11,7 +11,10 @@ use sol_arb_executor_client::{
     readiness,
     scheduler::AbsoluteScheduler,
     signer::SigningKey,
-    transaction_builder::{build_and_sign, EnvelopeConfig},
+    transaction_builder::{
+        build_and_sign, BlockhashSnapshot, EnvelopeConfig, PreparedTransaction,
+        TransactionBuildError,
+    },
 };
 use tokio::sync::{watch, Semaphore};
 
@@ -35,21 +38,11 @@ async fn main() -> Result<()> {
 
     let initial_blockhash = transport.latest_blockhash().await?;
     let (blockhash_sender, blockhash_receiver) = watch::channel(initial_blockhash);
-    let blockhash_transport = transport.clone();
-    let blockhash_refresh = config.blockhash_refresh;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(blockhash_refresh);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            match blockhash_transport.latest_blockhash().await {
-                Ok(blockhash) => {
-                    blockhash_sender.send_replace(blockhash);
-                }
-                Err(error) => tracing::warn!(error = %error, "blockhash refresh failed"),
-            }
-        }
-    });
+    spawn_blockhash_refresher(
+        transport.clone(),
+        config.blockhash_refresh,
+        blockhash_sender,
+    );
 
     let (candidate_sender, candidate_receiver) = watch::channel(None);
     let intake = CandidateIntake::new(config.candidate_feed_url.clone(), config.profile_id);
@@ -60,6 +53,7 @@ async fn main() -> Result<()> {
         ready_sender,
         transport.clone(),
         signer.pubkey(),
+        config.dry_run_skip_account_readiness,
     ));
 
     let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
@@ -73,6 +67,8 @@ async fn main() -> Result<()> {
         if blockhash.fetched_at.elapsed() > config.blockhash_max_age {
             continue;
         }
+        let candidate_source_slot = candidate.snapshot.source_slot;
+        let candidate_valid_until_slot = candidate.valid_until_slot;
         let prepared = match build_and_sign(
             candidate,
             config.mode,
@@ -90,12 +86,17 @@ async fn main() -> Result<()> {
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
-                tracing::warn!(error = %error, "transaction preparation skipped");
+                log_build_failure(
+                    &error,
+                    candidate_source_slot,
+                    candidate_valid_until_slot,
+                    blockhash.context_slot,
+                );
                 continue;
             }
         };
         if !config.send_enabled {
-            tracing::debug!("transaction prepared; live sending is disabled");
+            log_dry_run(&prepared);
             continue;
         }
         let Ok(permit) = semaphore.clone().try_acquire_owned() else {
@@ -118,4 +119,46 @@ async fn main() -> Result<()> {
             }
         });
     }
+}
+
+fn spawn_blockhash_refresher(
+    transport: RpcTransport,
+    refresh: Duration,
+    sender: watch::Sender<BlockhashSnapshot>,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(refresh);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match transport.latest_blockhash().await {
+                Ok(blockhash) => {
+                    sender.send_replace(blockhash);
+                }
+                Err(error) => tracing::warn!(error = %error, "blockhash refresh failed"),
+            }
+        }
+    });
+}
+
+fn log_dry_run(prepared: &PreparedTransaction) {
+    tracing::debug!(
+        wire_bytes = prepared.wire_bytes.len(),
+        "transaction prepared; live sending is disabled"
+    );
+}
+
+fn log_build_failure(
+    error: &TransactionBuildError,
+    candidate_source_slot: u64,
+    candidate_valid_until_slot: u64,
+    blockhash_context_slot: u64,
+) {
+    tracing::warn!(
+        error = %error,
+        candidate_source_slot,
+        candidate_valid_until_slot,
+        blockhash_context_slot,
+        "transaction preparation skipped"
+    );
 }
