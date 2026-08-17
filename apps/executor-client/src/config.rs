@@ -23,6 +23,8 @@ pub struct ExecutorConfig {
     pub send_enabled: bool,
     pub dry_run_skip_account_readiness: bool,
     pub rpc_timeout: Duration,
+    pub startup_rpc_max_attempts: u32,
+    pub startup_rpc_initial_backoff: Duration,
 }
 
 impl ExecutorConfig {
@@ -68,8 +70,19 @@ impl ExecutorConfig {
         let blockhash_refresh = Duration::from_millis(parse("BLOCKHASH_REFRESH_MS", "400")?);
         let blockhash_max_age = Duration::from_millis(parse("BLOCKHASH_MAX_AGE_MS", "1500")?);
         let rpc_timeout = Duration::from_millis(parse("EXECUTOR_RPC_TIMEOUT_MS", "3000")?);
+        let startup_rpc_max_attempts = parse("EXECUTOR_STARTUP_RPC_MAX_ATTEMPTS", "5")?;
+        let startup_rpc_initial_backoff =
+            Duration::from_millis(parse("EXECUTOR_STARTUP_RPC_INITIAL_BACKOFF_MS", "200")?);
         if interval.is_zero() || blockhash_refresh.is_zero() || rpc_timeout.is_zero() {
             bail!("executor timing intervals must be greater than zero");
+        }
+        if !(1..=20).contains(&startup_rpc_max_attempts) {
+            bail!("EXECUTOR_STARTUP_RPC_MAX_ATTEMPTS must be between 1 and 20");
+        }
+        if startup_rpc_initial_backoff.is_zero()
+            || startup_rpc_initial_backoff > Duration::from_secs(10)
+        {
+            bail!("EXECUTOR_STARTUP_RPC_INITIAL_BACKOFF_MS must be between 1 and 10000");
         }
         if blockhash_max_age < blockhash_refresh {
             bail!("BLOCKHASH_MAX_AGE_MS must not be less than BLOCKHASH_REFRESH_MS");
@@ -92,6 +105,8 @@ impl ExecutorConfig {
             send_enabled,
             dry_run_skip_account_readiness,
             rpc_timeout,
+            startup_rpc_max_attempts,
+            startup_rpc_initial_backoff,
         })
     }
 }

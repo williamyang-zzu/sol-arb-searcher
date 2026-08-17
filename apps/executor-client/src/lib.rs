@@ -6,4 +6,5 @@ pub mod intake;
 pub mod readiness;
 pub mod scheduler;
 pub mod signer;
+pub mod startup_retry;
 pub mod transaction_builder;

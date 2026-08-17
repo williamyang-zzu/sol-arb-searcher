@@ -11,11 +11,13 @@ use sol_arb_executor_client::{
     readiness,
     scheduler::AbsoluteScheduler,
     signer::SigningKey,
+    startup_retry,
     transaction_builder::{
         build_and_sign, BlockhashSnapshot, EnvelopeConfig, PreparedTransaction,
         TransactionBuildError,
     },
 };
+use solana_message::AddressLookupTableAccount;
 use tokio::sync::{watch, Semaphore};
 
 #[tokio::main]
@@ -29,14 +31,8 @@ async fn main() -> Result<()> {
     let config = ExecutorConfig::from_env()?;
     let signer = Arc::new(SigningKey::from_file(&config.wallet_path)?);
     let transport = RpcTransport::new(config.rpc_url.clone(), config.rpc_timeout)?;
-    let lookup_table = Arc::new(
-        transport
-            .load_lookup_table(config.lookup_table)
-            .await
-            .context("configured reusable ALT failed validation")?,
-    );
-
-    let initial_blockhash = transport.latest_blockhash().await?;
+    let (lookup_table, initial_blockhash) = load_startup_state(&config, &transport).await?;
+    let lookup_table = Arc::new(lookup_table);
     let (blockhash_sender, blockhash_receiver) = watch::channel(initial_blockhash);
     spawn_blockhash_refresher(
         transport.clone(),
@@ -119,6 +115,28 @@ async fn main() -> Result<()> {
             }
         });
     }
+}
+
+async fn load_startup_state(
+    config: &ExecutorConfig,
+    transport: &RpcTransport,
+) -> Result<(AddressLookupTableAccount, BlockhashSnapshot)> {
+    let lookup_table = startup_retry::retry(
+        "ALT loading and validation",
+        config.startup_rpc_max_attempts,
+        config.startup_rpc_initial_backoff,
+        || transport.load_lookup_table(config.lookup_table),
+    )
+    .await
+    .context("configured reusable ALT failed validation")?;
+    let blockhash = startup_retry::retry(
+        "initial blockhash acquisition",
+        config.startup_rpc_max_attempts,
+        config.startup_rpc_initial_backoff,
+        || transport.latest_blockhash(),
+    )
+    .await?;
+    Ok((lookup_table, blockhash))
 }
 
 fn spawn_blockhash_refresher(
