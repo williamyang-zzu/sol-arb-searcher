@@ -18,6 +18,13 @@ pub struct AtaPreparerConfig {
     pub state_file: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SmokeLimits {
+    pub duration: Duration,
+    pub max_broadcasts: usize,
+    pub max_new_target_atas: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutorConfig {
     pub rpc_url: String,
@@ -36,6 +43,7 @@ pub struct ExecutorConfig {
     pub blockhash_max_age: Duration,
     pub submission_mode: SubmissionMode,
     pub one_shot: bool,
+    pub smoke_limits: Option<SmokeLimits>,
     pub rpc_timeout: Duration,
     pub startup_rpc_max_attempts: u32,
     pub startup_rpc_initial_backoff: Duration,
@@ -56,6 +64,7 @@ impl ExecutorConfig {
         if one_shot && submission_mode != SubmissionMode::Simulate {
             bail!("EXECUTOR_ONE_SHOT requires simulate-only mode");
         }
+        let smoke_limits = smoke_limits(submission_mode, one_shot)?;
         let compute_unit_limit = parse("COMPUTE_UNIT_LIMIT", "300000")?;
         if !(50_000..=1_400_000).contains(&compute_unit_limit) {
             bail!("COMPUTE_UNIT_LIMIT is outside the supported range");
@@ -110,12 +119,52 @@ impl ExecutorConfig {
             blockhash_max_age,
             submission_mode,
             one_shot,
+            smoke_limits,
             rpc_timeout,
             startup_rpc_max_attempts,
             startup_rpc_initial_backoff,
             ata_preparer,
         })
     }
+}
+
+fn smoke_limits(submission_mode: SubmissionMode, one_shot: bool) -> Result<Option<SmokeLimits>> {
+    if !parse("EXECUTOR_SMOKE_MODE", "false")? {
+        return Ok(None);
+    }
+    if one_shot {
+        bail!("EXECUTOR_SMOKE_MODE cannot be combined with EXECUTOR_ONE_SHOT");
+    }
+    if submission_mode != SubmissionMode::Send {
+        bail!("EXECUTOR_SMOKE_MODE requires live sending to be enabled");
+    }
+    validate_smoke_limits(
+        required_parse("SMOKE_RUN_DURATION_SECS")?,
+        required_parse("SMOKE_MAX_BROADCASTS")?,
+        required_parse("SMOKE_MAX_NEW_TARGET_ATAS")?,
+    )
+    .map(Some)
+}
+
+fn validate_smoke_limits(
+    duration_secs: u64,
+    max_broadcasts: usize,
+    max_new_target_atas: usize,
+) -> Result<SmokeLimits> {
+    if !(1..=3_600).contains(&duration_secs) {
+        bail!("SMOKE_RUN_DURATION_SECS must be between 1 and 3600");
+    }
+    if !(1..=10_000).contains(&max_broadcasts) {
+        bail!("SMOKE_MAX_BROADCASTS must be between 1 and 10000");
+    }
+    if max_new_target_atas > 50 {
+        bail!("SMOKE_MAX_NEW_TARGET_ATAS must not exceed 50");
+    }
+    Ok(SmokeLimits {
+        duration: Duration::from_secs(duration_secs),
+        max_broadcasts,
+        max_new_target_atas,
+    })
 }
 
 fn submission_mode() -> Result<SubmissionMode> {
@@ -224,4 +273,24 @@ where
         .unwrap_or_else(|_| default.to_owned())
         .parse()
         .with_context(|| format!("invalid value for {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_bounded_smoke_limits() {
+        let limits = validate_smoke_limits(60, 60, 3).unwrap();
+        assert_eq!(limits.duration, Duration::from_secs(60));
+        assert_eq!(limits.max_broadcasts, 60);
+        assert_eq!(limits.max_new_target_atas, 3);
+    }
+
+    #[test]
+    fn rejects_unbounded_smoke_values() {
+        assert!(validate_smoke_limits(0, 1, 0).is_err());
+        assert!(validate_smoke_limits(1, 0, 0).is_err());
+        assert!(validate_smoke_limits(1, 1, 51).is_err());
+    }
 }

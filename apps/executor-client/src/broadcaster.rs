@@ -40,6 +40,13 @@ pub enum SignatureOutcome {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LandedTransaction {
+    pub succeeded: bool,
+    pub units_consumed: Option<u64>,
+    pub fee_lamports: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct RpcTransport {
     endpoint: String,
@@ -144,6 +151,18 @@ impl RpcTransport {
             .ok_or_else(|| anyhow!("getSlot result is malformed"))
     }
 
+    /// Returns the current processed block height used for blockhash expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, RPC, or malformed-response failures.
+    pub async fn current_block_height(&self) -> Result<u64> {
+        self.call("getBlockHeight", json!([{"commitment":"processed"}]))
+            .await?
+            .as_u64()
+            .ok_or_else(|| anyhow!("getBlockHeight result is malformed"))
+    }
+
     /// Checks that every requested account currently exists.
     ///
     /// # Errors
@@ -185,13 +204,58 @@ impl RpcTransport {
     ///
     /// Returns an error for transport/RPC failures or malformed status data.
     pub async fn signature_outcome(&self, signature: &Signature) -> Result<SignatureOutcome> {
+        self.signature_outcomes(std::slice::from_ref(signature))
+            .await?
+            .pop()
+            .ok_or_else(|| anyhow!("signature status result is empty"))
+    }
+
+    /// Returns states for up to 256 signatures in one RPC request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty/oversized request, transport/RPC failure,
+    /// or malformed status data.
+    pub async fn signature_outcomes(
+        &self,
+        signatures: &[Signature],
+    ) -> Result<Vec<SignatureOutcome>> {
+        if signatures.is_empty() || signatures.len() > 256 {
+            return Err(anyhow!(
+                "signature status batch must contain 1 to 256 signatures"
+            ));
+        }
+        let signatures: Vec<_> = signatures.iter().map(ToString::to_string).collect();
         let result = self
             .call(
                 "getSignatureStatuses",
-                json!([[signature.to_string()], {"searchTransactionHistory":true}]),
+                json!([signatures, {"searchTransactionHistory":true}]),
             )
             .await?;
-        parse_signature_outcome(&result)
+        parse_signature_outcomes(&result)
+    }
+
+    /// Loads redacted execution metrics for a landed transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport/RPC failures or malformed transaction
+    /// metadata. No logs, instructions, or account addresses are retained.
+    pub async fn landed_transaction(
+        &self,
+        signature: &Signature,
+    ) -> Result<Option<LandedTransaction>> {
+        let result = self
+            .call(
+                "getTransaction",
+                json!([signature.to_string(), {
+                    "commitment":"confirmed",
+                    "encoding":"json",
+                    "maxSupportedTransactionVersion":0
+                }]),
+            )
+            .await?;
+        parse_landed_transaction(&result)
     }
 
     /// Simulates an already signed transaction against current RPC state without
@@ -315,13 +379,17 @@ fn parse_token_account(result: &Value) -> Result<Option<TokenAccountSnapshot>> {
     }))
 }
 
-fn parse_signature_outcome(result: &Value) -> Result<SignatureOutcome> {
+fn parse_signature_outcomes(result: &Value) -> Result<Vec<SignatureOutcome>> {
     let values = result["value"]
         .as_array()
         .ok_or_else(|| anyhow!("signature status result is malformed"))?;
-    let Some(status) = values.first().filter(|value| !value.is_null()) else {
+    values.iter().map(parse_signature_status).collect()
+}
+
+fn parse_signature_status(status: &Value) -> Result<SignatureOutcome> {
+    if status.is_null() {
         return Ok(SignatureOutcome::Pending);
-    };
+    }
     if let Some(error) = status.get("err").filter(|error| !error.is_null()) {
         return Ok(SignatureOutcome::Failed(error.to_string()));
     }
@@ -330,6 +398,24 @@ fn parse_signature_outcome(result: &Value) -> Result<SignatureOutcome> {
         Some("processed") | None => Ok(SignatureOutcome::Pending),
         Some(_) => Err(anyhow!("signature confirmation status is malformed")),
     }
+}
+
+fn parse_landed_transaction(result: &Value) -> Result<Option<LandedTransaction>> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    let meta = result
+        .get("meta")
+        .filter(|meta| meta.is_object())
+        .ok_or_else(|| anyhow!("getTransaction metadata is malformed"))?;
+    let error = meta
+        .get("err")
+        .ok_or_else(|| anyhow!("getTransaction metadata is missing execution status"))?;
+    Ok(Some(LandedTransaction {
+        succeeded: error.is_null(),
+        units_consumed: meta.get("computeUnitsConsumed").and_then(Value::as_u64),
+        fee_lamports: meta.get("fee").and_then(Value::as_u64),
+    }))
 }
 
 #[cfg(test)]
@@ -398,16 +484,55 @@ mod tests {
     fn parses_signature_terminal_states() {
         let confirmed = json!({"value": [{"err": null, "confirmationStatus":"confirmed"}]});
         assert_eq!(
-            parse_signature_outcome(&confirmed).unwrap(),
-            SignatureOutcome::Confirmed
+            parse_signature_outcomes(&confirmed).unwrap(),
+            vec![SignatureOutcome::Confirmed]
         );
         let failed = json!({"value": [{
             "err": {"InstructionError":[0,"InvalidAccountData"]},
             "confirmationStatus":"confirmed"
         }]});
         assert!(matches!(
-            parse_signature_outcome(&failed).unwrap(),
-            SignatureOutcome::Failed(_)
+            parse_signature_outcomes(&failed).unwrap().as_slice(),
+            [SignatureOutcome::Failed(_)]
         ));
+    }
+
+    #[test]
+    fn preserves_batch_order_and_pending_entries() {
+        let statuses = json!({"value": [
+            null,
+            {"err": null, "confirmationStatus":"processed"},
+            {"err": null, "confirmationStatus":"finalized"}
+        ]});
+        assert_eq!(
+            parse_signature_outcomes(&statuses).unwrap(),
+            vec![
+                SignatureOutcome::Pending,
+                SignatureOutcome::Pending,
+                SignatureOutcome::Confirmed
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_only_safe_landed_metrics() {
+        let result = json!({
+            "slot": 10,
+            "meta": {
+                "err": null,
+                "fee": 5_900,
+                "computeUnitsConsumed": 217_595,
+                "logMessages": ["sensitive operational detail"]
+            },
+            "transaction": {"message": {"accountKeys": ["sensitive address"]}}
+        });
+        assert_eq!(
+            parse_landed_transaction(&result).unwrap(),
+            Some(LandedTransaction {
+                succeeded: true,
+                units_consumed: Some(217_595),
+                fee_lamports: Some(5_900),
+            })
+        );
     }
 }

@@ -75,9 +75,17 @@ inside the send path and rejects missing, deactivating, or not-yet-activated
 tables.
 
 The hot path also requires the trader's WSOL ATA, target-token ATA, and (for a
-cashback coin) cashback WSOL ATA to exist. Readiness checks run outside the send
-loop and suppress an unprepared candidate; this first version deliberately does
-not spend rent automatically.
+cashback coin) cashback WSOL ATA to exist. Readiness checks and separately
+authorized idempotent ATA preparation run outside the send loop. Target ATAs
+are kept in a persistent, bounded 50-entry LRU catalog; a candidate is
+suppressed when its accounts cannot be prepared safely.
+
+`EXECUTOR_SMOKE_MODE=true` selects a bounded live-send acceptance mode. It
+requires explicit duration, broadcast-count, and new-target-ATA limits, stops
+creating attempts when either runtime or broadcast limit is reached, and then
+performs bounded terminal-state collection. The default continuous mode does
+not apply these per-run limits; the global 50-target-ATA safety cap still
+applies. Smoke mode and one-shot simulation are mutually exclusive.
 
 The sibling executor repository's TypeScript mainnet smoke sender was used only
 as an auxiliary parity reference for compute-budget ordering, v0/ALT handling,

@@ -159,6 +159,8 @@ pub struct AccountPreparer<B> {
     shared_ready: HashSet<Pubkey>,
     state_path: Option<PathBuf>,
     last_state_flush_ms: u64,
+    new_target_creation_limit: Option<usize>,
+    new_target_creation_attempts: usize,
 }
 
 impl<B: AtaBackend> AccountPreparer<B> {
@@ -186,7 +188,17 @@ impl<B: AtaBackend> AccountPreparer<B> {
             shared_ready: HashSet::new(),
             state_path: None,
             last_state_flush_ms: 0,
+            new_target_creation_limit: None,
+            new_target_creation_attempts: 0,
         })
+    }
+
+    /// Applies a process-local cap to new target ATA creation attempts.
+    /// Shared WSOL and cashback ATAs do not consume this budget.
+    #[must_use]
+    pub fn with_new_target_creation_limit(mut self, limit: usize) -> Self {
+        self.new_target_creation_limit = Some(limit);
+        self
     }
 
     /// Restores the process-owned target ATA catalog from a local state file.
@@ -261,6 +273,7 @@ impl<B: AtaBackend> AccountPreparer<B> {
                 return Ok(true);
             }
             if entry.managed {
+                self.consume_target_creation_budget()?;
                 self.touch_target(target.address, now_ms)?;
                 self.persist_if_due(now_ms, false).await?;
                 self.backend.create_idempotent(target).await?;
@@ -291,6 +304,7 @@ impl<B: AtaBackend> AccountPreparer<B> {
             return Ok(true);
         }
 
+        self.ensure_target_creation_budget()?;
         self.reserve_target_slot(now_ms).await?;
         self.targets.insert(
             target.address,
@@ -303,6 +317,7 @@ impl<B: AtaBackend> AccountPreparer<B> {
         // Persist ownership before spending rent so a restart cannot orphan an
         // app-managed ATA from the bounded LRU catalog.
         self.persist_if_due(now_ms, true).await?;
+        self.consume_target_creation_budget()?;
         self.backend.create_idempotent(target).await?;
         let snapshot = self
             .backend
@@ -311,6 +326,25 @@ impl<B: AtaBackend> AccountPreparer<B> {
             .ok_or_else(|| anyhow!("target ATA is still missing after confirmed creation"))?;
         validate_token_account(snapshot, target)?;
         Ok(true)
+    }
+
+    fn ensure_target_creation_budget(&self) -> Result<()> {
+        if self
+            .new_target_creation_limit
+            .is_some_and(|limit| self.new_target_creation_attempts >= limit)
+        {
+            bail!("smoke-run target ATA creation limit reached");
+        }
+        Ok(())
+    }
+
+    fn consume_target_creation_budget(&mut self) -> Result<()> {
+        self.ensure_target_creation_budget()?;
+        self.new_target_creation_attempts = self
+            .new_target_creation_attempts
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("target ATA creation counter overflow"))?;
+        Ok(())
     }
 
     async fn ensure_shared(&mut self, spec: AtaSpec) -> Result<()> {
@@ -833,6 +867,26 @@ mod tests {
         assert!(preparer.prepare(&candidate, 1).await.unwrap());
         assert_eq!(preparer.target_count(), 1);
         assert_eq!(backend.0.lock().unwrap().created.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn smoke_limit_caps_only_new_target_ata_creation() {
+        let backend = FakeBackend::default();
+        let trader = Pubkey::new_unique();
+        let mut preparer = AccountPreparer::new(backend.clone(), trader, 50, Duration::ZERO)
+            .unwrap()
+            .with_new_target_creation_limit(1);
+
+        assert!(preparer.prepare(&candidate(1, false), 1).await.unwrap());
+        let error = preparer
+            .prepare(&candidate(30, false), 2)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("creation limit reached"));
+        assert_eq!(preparer.target_count(), 1);
+        // One shared WSOL ATA plus one target ATA were created.
+        assert_eq!(backend.0.lock().unwrap().created.len(), 2);
     }
 
     #[test]

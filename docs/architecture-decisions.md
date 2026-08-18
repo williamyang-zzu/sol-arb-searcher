@@ -228,6 +228,21 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   and their last-use timestamps are stored in a git-ignored local catalog so
   the 50-entry limit survives restarts; deployments must preserve this file.
 
+## ADR-021: Separate bounded live smoke runs from continuous operation
+
+- Status: accepted
+- Decision: live smoke testing is an explicit, default-off Executor Client
+  mode with required runtime, broadcast-count, and per-run new-target-ATA
+  limits. It cannot be combined with one-shot simulation. Continuous operation
+  ignores the smoke-only limits while retaining the global target-ATA cap.
+- Rationale: acceptance testing needs a deterministic stop condition and a
+  bounded rent-spend envelope, but those controls must not accidentally stop a
+  production process.
+- Consequence: after the smoke sender reaches either stop condition, it stops
+  creating new attempts and performs bounded, batched terminal-state
+  collection. Its summary exposes only aggregate acknowledgement, success,
+  rollback, expiry, unresolved, CU, and fee metrics.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR
