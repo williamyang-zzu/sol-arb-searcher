@@ -537,6 +537,31 @@ pub async fn run<B: AtaBackend>(
     }
 }
 
+/// Freezes and prepares the first published candidate for a bounded smoke test.
+///
+/// # Errors
+///
+/// Returns an error if the candidate stream closes, preparation fails, or a
+/// non-ATA prerequisite is missing.
+pub async fn prepare_first<B: AtaBackend>(
+    mut candidate_receiver: watch::Receiver<Option<CandidateUpdate>>,
+    mut preparer: AccountPreparer<B>,
+) -> Result<CandidateUpdate> {
+    loop {
+        candidate_receiver
+            .changed()
+            .await
+            .map_err(|_| anyhow!("candidate stream closed before publishing a candidate"))?;
+        let Some(candidate) = candidate_receiver.borrow().clone() else {
+            continue;
+        };
+        if !preparer.prepare(&candidate, unix_ms()).await? {
+            bail!("first candidate is missing a non-ATA prerequisite");
+        }
+        return Ok(candidate);
+    }
+}
+
 fn validate_token_account(snapshot: TokenAccountSnapshot, spec: AtaSpec) -> Result<()> {
     if snapshot.program_owner != spec.token_program
         || snapshot.mint != spec.mint

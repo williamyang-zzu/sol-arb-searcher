@@ -24,26 +24,56 @@ use tokio::sync::{watch, Semaphore};
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
+    initialize_tracing();
+    run().await
+}
+
+async fn run() -> Result<()> {
+    let config = ExecutorConfig::from_env()?;
+    let signer = Arc::new(SigningKey::from_file(&config.wallet_path)?);
+    let transport = RpcTransport::new(config.rpc_url.clone(), config.rpc_timeout)?;
+    let (lookup_table, blockhash_receiver) = initialize_runtime(&config, &transport).await?;
+
+    let (candidate_sender, candidate_receiver) = watch::channel(None);
+    let intake = CandidateIntake::new(config.candidate_feed_url.clone(), config.profile_id);
+    tokio::spawn(intake.run(candidate_sender));
+    if config.one_shot {
+        return run_one_shot(
+            &config,
+            transport,
+            signer,
+            &lookup_table,
+            candidate_receiver,
+        )
+        .await;
+    }
+    run_continuous(
+        config,
+        transport,
+        signer,
+        lookup_table,
+        blockhash_receiver,
+        candidate_receiver,
+    )
+    .await
+}
+
+fn initialize_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_target(false)
         .compact()
         .init();
-    let config = ExecutorConfig::from_env()?;
-    let signer = Arc::new(SigningKey::from_file(&config.wallet_path)?);
-    let transport = RpcTransport::new(config.rpc_url.clone(), config.rpc_timeout)?;
-    let (lookup_table, initial_blockhash) = load_startup_state(&config, &transport).await?;
-    let lookup_table = Arc::new(lookup_table);
-    let (blockhash_sender, blockhash_receiver) = watch::channel(initial_blockhash);
-    spawn_blockhash_refresher(
-        transport.clone(),
-        config.blockhash_refresh,
-        blockhash_sender,
-    );
+}
 
-    let (candidate_sender, candidate_receiver) = watch::channel(None);
-    let intake = CandidateIntake::new(config.candidate_feed_url.clone(), config.profile_id);
-    tokio::spawn(intake.run(candidate_sender));
+async fn run_continuous(
+    config: ExecutorConfig,
+    transport: RpcTransport,
+    signer: Arc<SigningKey>,
+    lookup_table: Arc<AddressLookupTableAccount>,
+    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
+    candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
+) -> Result<()> {
     let (ready_sender, ready_receiver) = watch::channel(None);
     spawn_candidate_readiness(
         &config,
@@ -126,6 +156,95 @@ async fn main() -> Result<()> {
     }
 }
 
+async fn run_one_shot(
+    config: &ExecutorConfig,
+    transport: RpcTransport,
+    signer: Arc<SigningKey>,
+    lookup_table: &AddressLookupTableAccount,
+    candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
+) -> Result<()> {
+    let candidate = if let Some(ata_config) = &config.ata_preparer {
+        let backend = RpcAtaBackend::new(
+            transport.clone(),
+            signer.clone(),
+            ata_config.confirmation_timeout,
+            config.startup_rpc_max_attempts,
+            config.startup_rpc_initial_backoff,
+        );
+        let preparer = AccountPreparer::load(
+            backend,
+            signer.pubkey(),
+            MAX_MANAGED_TARGET_ATAS,
+            ata_config.min_idle,
+            ata_config.state_file.clone(),
+        )
+        .await?;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            account_preparer::prepare_first(candidate_receiver, preparer),
+        )
+        .await
+        .context("one-shot candidate preparation timed out")??
+    } else {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            readiness::first_ready(candidate_receiver, &transport, signer.pubkey()),
+        )
+        .await
+        .context("one-shot read-only readiness timed out")??
+    };
+    let blockhash = startup_retry::retry(
+        "one-shot blockhash acquisition",
+        config.startup_rpc_max_attempts,
+        config.startup_rpc_initial_backoff,
+        || transport.latest_blockhash(),
+    )
+    .await?;
+    let route_transaction = build_and_sign(
+        candidate,
+        config.mode,
+        ExecutionArgs {
+            wsol_amount_in: config.wsol_amount_in,
+            min_profit_lamports: config.min_profit_lamports,
+        },
+        EnvelopeConfig {
+            compute_unit_limit: config.compute_unit_limit,
+            compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
+        },
+        lookup_table,
+        &blockhash,
+        &signer,
+    )?;
+    let outcome = transport.simulate(&route_transaction).await?;
+    let status = if outcome.program_error.is_none() {
+        "success"
+    } else {
+        "rollback"
+    };
+    println!(
+        "executor_one_shot_result status={status} units_consumed={}",
+        outcome.units_consumed.unwrap_or_default()
+    );
+    Ok(())
+}
+
+async fn initialize_runtime(
+    config: &ExecutorConfig,
+    transport: &RpcTransport,
+) -> Result<(
+    Arc<AddressLookupTableAccount>,
+    watch::Receiver<BlockhashSnapshot>,
+)> {
+    let (lookup_table, initial_blockhash) = load_startup_state(config, transport).await?;
+    let (blockhash_sender, blockhash_receiver) = watch::channel(initial_blockhash);
+    spawn_blockhash_refresher(
+        transport.clone(),
+        config.blockhash_refresh,
+        blockhash_sender,
+    );
+    Ok((Arc::new(lookup_table), blockhash_receiver))
+}
+
 async fn spawn_candidate_readiness(
     config: &ExecutorConfig,
     transport: RpcTransport,
@@ -183,19 +302,23 @@ fn spawn_simulation(
     };
     tokio::spawn(async move {
         let _permit = permit;
-        match transport.simulate(&prepared).await {
-            Ok(outcome) if outcome.program_error.is_none() => tracing::info!(
-                units_consumed = ?outcome.units_consumed,
-                "transaction simulation succeeded"
-            ),
-            Ok(outcome) => tracing::info!(
-                units_consumed = ?outcome.units_consumed,
-                program_error = ?outcome.program_error.as_deref(),
-                "transaction simulation completed with program rollback"
-            ),
-            Err(error) => tracing::warn!(error = %error, "transaction simulation RPC failed"),
-        }
+        log_simulation(&transport, &prepared).await;
     });
+}
+
+async fn log_simulation(transport: &RpcTransport, prepared: &PreparedTransaction) {
+    match transport.simulate(prepared).await {
+        Ok(outcome) if outcome.program_error.is_none() => tracing::info!(
+            units_consumed = ?outcome.units_consumed,
+            "transaction simulation succeeded"
+        ),
+        Ok(outcome) => tracing::info!(
+            units_consumed = ?outcome.units_consumed,
+            program_error = ?outcome.program_error.as_deref(),
+            "transaction simulation completed with program rollback"
+        ),
+        Err(error) => tracing::warn!(error = %error, "transaction simulation RPC failed"),
+    }
 }
 
 async fn load_startup_state(

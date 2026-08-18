@@ -35,6 +35,7 @@ pub struct ExecutorConfig {
     pub blockhash_refresh: Duration,
     pub blockhash_max_age: Duration,
     pub submission_mode: SubmissionMode,
+    pub one_shot: bool,
     pub rpc_timeout: Duration,
     pub startup_rpc_max_attempts: u32,
     pub startup_rpc_initial_backoff: Duration,
@@ -51,6 +52,10 @@ impl ExecutorConfig {
     pub fn from_env() -> Result<Self> {
         let submission_mode = submission_mode()?;
         let ata_preparer = ata_preparer_config(submission_mode)?;
+        let one_shot = parse("EXECUTOR_ONE_SHOT", "false")?;
+        if one_shot && submission_mode != SubmissionMode::Simulate {
+            bail!("EXECUTOR_ONE_SHOT requires simulate-only mode");
+        }
         let compute_unit_limit = parse("COMPUTE_UNIT_LIMIT", "300000")?;
         if !(50_000..=1_400_000).contains(&compute_unit_limit) {
             bail!("COMPUTE_UNIT_LIMIT is outside the supported range");
@@ -104,6 +109,7 @@ impl ExecutorConfig {
             blockhash_refresh,
             blockhash_max_age,
             submission_mode,
+            one_shot,
             rpc_timeout,
             startup_rpc_max_attempts,
             startup_rpc_initial_backoff,
