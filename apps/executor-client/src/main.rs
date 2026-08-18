@@ -57,6 +57,18 @@ async fn run() -> Result<()> {
         .await;
     }
     if let Some(limits) = config.smoke_limits {
+        tracing::info!(
+            network = "mainnet",
+            max_duration_secs = limits.duration.as_secs(),
+            max_broadcasts = limits.max_broadcasts,
+            max_new_target_atas = limits.max_new_target_atas,
+            wsol_amount_in = config.wsol_amount_in,
+            execution_mode = ?config.mode,
+            compute_unit_limit = config.compute_unit_limit,
+            compute_unit_price_micro_lamports = config.compute_unit_price_micro_lamports,
+            signer_public_key = %signer.pubkey(),
+            "authorized smoke-run boundary"
+        );
         return run_smoke(
             config,
             limits,
