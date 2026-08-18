@@ -83,9 +83,12 @@ suppressed when its accounts cannot be prepared safely.
 `EXECUTOR_SMOKE_MODE=true` selects a bounded live-send acceptance mode. It
 requires explicit duration, broadcast-count, and new-target-ATA limits, stops
 creating attempts when either runtime or broadcast limit is reached, and then
-performs bounded terminal-state collection. The default continuous mode does
-not apply these per-run limits; the global 50-target-ATA safety cap still
-applies. Smoke mode and one-shot simulation are mutually exclusive.
+performs bounded terminal-state collection. Each run atomically overwrites a
+private-permission JSON report containing only public signatures, RPC
+acknowledgement, redacted error classes, CU, fees, and terminal states. The
+default continuous mode does not apply these per-run limits; the global
+50-target-ATA safety cap still applies. Smoke mode and one-shot simulation are
+mutually exclusive.
 
 The sibling executor repository's TypeScript mainnet smoke sender was used only
 as an auxiliary parity reference for compute-budget ordering, v0/ALT handling,

@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use solana_address_lookup_table_interface::state::AddressLookupTable;
 use solana_message::AddressLookupTableAccount;
@@ -319,13 +319,10 @@ impl RpcTransport {
             .await
             .with_context(|| format!("{method} transport failed [endpoint redacted]"))?;
         let status = response.status();
-        let body: Value = response
-            .json()
-            .await
-            .with_context(|| format!("{method} returned invalid JSON [endpoint redacted]"))?;
-        if !status.is_success() {
-            return Err(anyhow!("{method} returned HTTP {status}"));
-        }
+        ensure_success_status(method, status)?;
+        let body: Value = response.json().await.with_context(|| {
+            format!("{method} returned invalid JSON with HTTP {status} [endpoint redacted]")
+        })?;
         if let Some(error) = body.get("error") {
             let code = error
                 .get("code")
@@ -337,6 +334,13 @@ impl RpcTransport {
             .cloned()
             .ok_or_else(|| anyhow!("{method} response is missing result"))
     }
+}
+
+fn ensure_success_status(method: &'static str, status: StatusCode) -> Result<()> {
+    if !status.is_success() {
+        return Err(anyhow!("{method} returned HTTP {status}"));
+    }
+    Ok(())
 }
 
 fn parse_simulation_outcome(result: &Value) -> Result<SimulationOutcome> {
@@ -533,6 +537,16 @@ mod tests {
                 units_consumed: Some(217_595),
                 fee_lamports: Some(5_900),
             })
+        );
+    }
+
+    #[test]
+    fn reports_http_rate_limits_before_body_parsing() {
+        let error =
+            ensure_success_status("getLatestBlockhash", StatusCode::TOO_MANY_REQUESTS).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "getLatestBlockhash returned HTTP 429 Too Many Requests"
         );
     }
 }

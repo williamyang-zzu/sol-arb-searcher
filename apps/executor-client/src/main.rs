@@ -1,9 +1,11 @@
 //! Latency-sensitive transaction-submission process entry point.
 
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use arb_executor_program_client::instruction::ExecutionArgs;
+use serde::Serialize;
+use serde_json::Value;
 use sol_arb_executor_client::{
     account_preparer::{self, AccountPreparer, RpcAtaBackend, MAX_MANAGED_TARGET_ATAS},
     broadcaster::{LandedTransaction, RpcTransport, SignatureOutcome},
@@ -56,7 +58,7 @@ async fn run() -> Result<()> {
         )
         .await;
     }
-    if let Some(limits) = config.smoke_limits {
+    if let Some(limits) = config.smoke_limits.clone() {
         tracing::info!(
             network = "mainnet",
             max_duration_secs = limits.duration.as_secs(),
@@ -192,13 +194,30 @@ async fn run_continuous(
 
 #[derive(Clone)]
 struct SmokeAttempt {
+    sequence: usize,
     signature: Signature,
     last_valid_block_height: u64,
+    rpc_acknowledged: bool,
 }
 
-struct SmokeBroadcastResult {
-    attempt: SmokeAttempt,
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum SmokeTerminalState {
+    Success,
+    Reverted,
+    Expired,
+    Unresolved,
+}
+
+#[derive(Serialize)]
+struct SmokeAttemptReport {
+    sequence: usize,
+    signature: String,
     rpc_acknowledged: bool,
+    terminal_state: SmokeTerminalState,
+    error_class: Option<String>,
+    units_consumed: Option<u64>,
+    fee_lamports: Option<u64>,
 }
 
 #[derive(Default)]
@@ -215,6 +234,24 @@ struct SmokeReport {
     total_cu: u64,
     total_fee_lamports: u64,
     monitor_rpc_errors: usize,
+    attempts: Vec<SmokeAttemptReport>,
+}
+
+#[derive(Serialize)]
+struct PersistedSmokeReport<'a> {
+    version: u8,
+    stop_reason: &'a str,
+    attempted: usize,
+    rpc_acknowledged: usize,
+    rpc_ack_errors: usize,
+    successful: usize,
+    reverted: usize,
+    expired: usize,
+    unresolved: usize,
+    average_cu: u64,
+    average_fee_lamports: u64,
+    monitor_rpc_errors: usize,
+    attempts: &'a [SmokeAttemptReport],
 }
 
 async fn run_smoke(
@@ -294,25 +331,30 @@ async fn run_smoke(
         broadcasts.spawn(async move {
             let _permit = permit;
             let attempt = SmokeAttempt {
+                sequence: attempted,
                 signature: prepared.signature,
                 last_valid_block_height: prepared.last_valid_block_height,
+                rpc_acknowledged: transport.broadcast(&prepared).await.is_ok(),
             };
-            let rpc_acknowledged = transport.broadcast(&prepared).await.is_ok();
-            SmokeBroadcastResult {
-                attempt,
-                rpc_acknowledged,
-            }
+            attempt
         });
     }
 
     let (mut report, attempts) = join_smoke_broadcasts(broadcasts, attempted).await;
     collect_smoke_terminal_outcomes(&transport, attempts, &mut report).await;
-    print_smoke_report(&report, attempted >= limits.max_broadcasts);
+    report.attempts.sort_by_key(|attempt| attempt.sequence);
+    let stop_reason = if attempted >= limits.max_broadcasts {
+        "broadcast-limit"
+    } else {
+        "duration-limit"
+    };
+    persist_smoke_report(&limits.report_file, &report, stop_reason).await?;
+    print_smoke_report(&report, stop_reason);
     Ok(())
 }
 
 async fn join_smoke_broadcasts(
-    mut broadcasts: JoinSet<SmokeBroadcastResult>,
+    mut broadcasts: JoinSet<SmokeAttempt>,
     attempted: usize,
 ) -> (SmokeReport, Vec<SmokeAttempt>) {
     let mut report = SmokeReport {
@@ -321,13 +363,13 @@ async fn join_smoke_broadcasts(
     };
     let mut attempts = Vec::with_capacity(attempted);
     while let Some(result) = broadcasts.join_next().await {
-        if let Ok(result) = result {
-            if result.rpc_acknowledged {
+        if let Ok(attempt) = result {
+            if attempt.rpc_acknowledged {
                 report.rpc_acknowledged = report.rpc_acknowledged.saturating_add(1);
             } else {
                 report.rpc_ack_errors = report.rpc_ack_errors.saturating_add(1);
             }
-            attempts.push(result.attempt);
+            attempts.push(attempt);
         } else {
             report.rpc_ack_errors = report.rpc_ack_errors.saturating_add(1);
             report.unresolved = report.unresolved.saturating_add(1);
@@ -365,16 +407,32 @@ async fn collect_smoke_terminal_outcomes(
             for (attempt, outcome) in chunk.iter().zip(outcomes) {
                 match outcome {
                     SignatureOutcome::Confirmed => {
-                        record_landed(transport, attempt, true, report).await;
+                        record_landed(transport, attempt, true, None, report).await;
                     }
-                    SignatureOutcome::Failed(_) => {
-                        record_landed(transport, attempt, false, report).await;
+                    SignatureOutcome::Failed(error) => {
+                        record_landed(
+                            transport,
+                            attempt,
+                            false,
+                            Some(classify_transaction_failure(&error)),
+                            report,
+                        )
+                        .await;
                     }
                     SignatureOutcome::Pending
                         if current_block_height
                             .is_some_and(|height| height > attempt.last_valid_block_height) =>
                     {
                         report.expired = report.expired.saturating_add(1);
+                        report.attempts.push(SmokeAttemptReport {
+                            sequence: attempt.sequence,
+                            signature: attempt.signature.to_string(),
+                            rpc_acknowledged: attempt.rpc_acknowledged,
+                            terminal_state: SmokeTerminalState::Expired,
+                            error_class: Some("blockhash-expired".to_owned()),
+                            units_consumed: None,
+                            fee_lamports: None,
+                        });
                     }
                     SignatureOutcome::Pending => next_pending.push(attempt.clone()),
                 }
@@ -386,12 +444,24 @@ async fn collect_smoke_terminal_outcomes(
         }
     }
     report.unresolved = report.unresolved.saturating_add(pending.len());
+    report
+        .attempts
+        .extend(pending.into_iter().map(|attempt| SmokeAttemptReport {
+            sequence: attempt.sequence,
+            signature: attempt.signature.to_string(),
+            rpc_acknowledged: attempt.rpc_acknowledged,
+            terminal_state: SmokeTerminalState::Unresolved,
+            error_class: Some("terminal-state-timeout".to_owned()),
+            units_consumed: None,
+            fee_lamports: None,
+        }));
 }
 
 async fn record_landed(
     transport: &RpcTransport,
     attempt: &SmokeAttempt,
     status_succeeded: bool,
+    mut error_class: Option<String>,
     report: &mut SmokeReport,
 ) {
     let details = if let Ok(details) = transport.landed_transaction(&attempt.signature).await {
@@ -400,15 +470,31 @@ async fn record_landed(
         report.monitor_rpc_errors = report.monitor_rpc_errors.saturating_add(1);
         None
     };
-    let succeeded = details
-        .as_ref()
-        .map_or(status_succeeded, |details| details.succeeded);
+    let succeeded = status_succeeded && details.as_ref().is_none_or(|details| details.succeeded);
+    let units_consumed = details.as_ref().and_then(|details| details.units_consumed);
+    let fee_lamports = details.as_ref().and_then(|details| details.fee_lamports);
     if succeeded {
         report.successful = report.successful.saturating_add(1);
     } else {
         report.reverted = report.reverted.saturating_add(1);
+        if error_class.is_none() {
+            error_class = Some("transaction-error-unavailable".to_owned());
+        }
     }
     record_landed_metrics(report, details);
+    report.attempts.push(SmokeAttemptReport {
+        sequence: attempt.sequence,
+        signature: attempt.signature.to_string(),
+        rpc_acknowledged: attempt.rpc_acknowledged,
+        terminal_state: if succeeded {
+            SmokeTerminalState::Success
+        } else {
+            SmokeTerminalState::Reverted
+        },
+        error_class,
+        units_consumed,
+        fee_lamports,
+    });
 }
 
 fn record_landed_metrics(report: &mut SmokeReport, details: Option<LandedTransaction>) {
@@ -425,7 +511,105 @@ fn record_landed_metrics(report: &mut SmokeReport, details: Option<LandedTransac
     }
 }
 
-fn print_smoke_report(report: &SmokeReport, broadcast_limit_reached: bool) {
+fn classify_transaction_failure(error: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(error) else {
+        return "unclassified-transaction-error".to_owned();
+    };
+    if let Some(parts) = value.get("InstructionError").and_then(Value::as_array) {
+        let instruction_index = parts.first().and_then(Value::as_u64).unwrap_or_default();
+        let Some(detail) = parts.get(1) else {
+            return format!("instruction-{instruction_index}-error");
+        };
+        if let Some(code) = detail.get("Custom").and_then(Value::as_u64) {
+            return format!("instruction-{instruction_index}-custom-{code}");
+        }
+        if let Some(name) = detail.as_str() {
+            return format!(
+                "instruction-{instruction_index}-{}",
+                sanitize_error_label(name)
+            );
+        }
+        if let Some(name) = detail.as_object().and_then(|object| object.keys().next()) {
+            return format!(
+                "instruction-{instruction_index}-{}",
+                sanitize_error_label(name)
+            );
+        }
+        return format!("instruction-{instruction_index}-error");
+    }
+    if let Some(name) = value.as_str() {
+        return sanitize_error_label(name);
+    }
+    value
+        .as_object()
+        .and_then(|object| object.keys().next())
+        .map_or_else(
+            || "unclassified-transaction-error".to_owned(),
+            |name| sanitize_error_label(name),
+        )
+}
+
+fn sanitize_error_label(value: &str) -> String {
+    let mut label = String::with_capacity(value.len().min(64));
+    for character in value.chars().take(64) {
+        if character.is_ascii_alphanumeric() {
+            label.push(character.to_ascii_lowercase());
+        } else if !label.ends_with('-') {
+            label.push('-');
+        }
+    }
+    let label = label.trim_matches('-');
+    if label.is_empty() {
+        "unclassified-transaction-error".to_owned()
+    } else {
+        label.to_owned()
+    }
+}
+
+async fn persist_smoke_report(path: &Path, report: &SmokeReport, stop_reason: &str) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .context("failed to create smoke report directory [path redacted]")?;
+    }
+    let persisted = PersistedSmokeReport {
+        version: 1,
+        stop_reason,
+        attempted: report.attempted,
+        rpc_acknowledged: report.rpc_acknowledged,
+        rpc_ack_errors: report.rpc_ack_errors,
+        successful: report.successful,
+        reverted: report.reverted,
+        expired: report.expired,
+        unresolved: report.unresolved,
+        average_cu: average(report.total_cu, report.landed_with_cu),
+        average_fee_lamports: average(report.total_fee_lamports, report.landed_with_fee),
+        monitor_rpc_errors: report.monitor_rpc_errors,
+        attempts: &report.attempts,
+    };
+    let bytes = serde_json::to_vec_pretty(&persisted)
+        .context("failed to serialize redacted smoke report")?;
+    let temporary = path.with_extension("tmp");
+    tokio::fs::write(&temporary, bytes)
+        .await
+        .context("failed to write smoke report [path redacted]")?;
+    #[cfg(unix)]
+    tokio::fs::set_permissions(
+        &temporary,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .await
+    .context("failed to secure smoke report permissions [path redacted]")?;
+    tokio::fs::rename(temporary, path)
+        .await
+        .context("failed to publish smoke report [path redacted]")?;
+    Ok(())
+}
+
+fn print_smoke_report(report: &SmokeReport, stop_reason: &str) {
     let average_cu = average(report.total_cu, report.landed_with_cu);
     let average_fee_lamports = average(report.total_fee_lamports, report.landed_with_fee);
     println!(
@@ -440,11 +624,7 @@ fn print_smoke_report(report: &SmokeReport, broadcast_limit_reached: bool) {
         average_cu,
         average_fee_lamports,
         report.monitor_rpc_errors,
-        if broadcast_limit_reached {
-            "broadcast-limit"
-        } else {
-            "duration-limit"
-        }
+        stop_reason
     );
 }
 
@@ -686,4 +866,80 @@ fn log_build_failure(
         blockhash_context_slot,
         "transaction preparation skipped"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_structured_failures_without_raw_error_text() {
+        assert_eq!(
+            classify_transaction_failure(r#"{"InstructionError":[2,{"Custom":6012}]}"#),
+            "instruction-2-custom-6012"
+        );
+        assert_eq!(
+            classify_transaction_failure(r#"{"InstructionError":[1,"InvalidAccountData"]}"#),
+            "instruction-1-invalidaccountdata"
+        );
+        assert_eq!(
+            classify_transaction_failure("not-json"),
+            "unclassified-transaction-error"
+        );
+    }
+
+    #[tokio::test]
+    async fn persists_redacted_smoke_report_with_private_permissions() {
+        let path = std::env::temp_dir().join(format!(
+            "sol-arb-smoke-report-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let report = SmokeReport {
+            attempted: 1,
+            rpc_acknowledged: 1,
+            reverted: 1,
+            landed_with_cu: 1,
+            landed_with_fee: 1,
+            total_cu: 57_572,
+            total_fee_lamports: 5_090,
+            attempts: vec![SmokeAttemptReport {
+                sequence: 1,
+                signature: Signature::default().to_string(),
+                rpc_acknowledged: true,
+                terminal_state: SmokeTerminalState::Reverted,
+                error_class: Some("instruction-2-custom-6012".to_owned()),
+                units_consumed: Some(57_572),
+                fee_lamports: Some(5_090),
+            }],
+            ..SmokeReport::default()
+        };
+
+        persist_smoke_report(&path, &report, "duration-limit")
+            .await
+            .unwrap();
+        let bytes = tokio::fs::read(&path).await.unwrap();
+        let persisted: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(persisted["version"], 1);
+        assert_eq!(
+            persisted["attempts"][0]["error_class"],
+            "instruction-2-custom-6012"
+        );
+        assert!(persisted.get("rpc_url").is_none());
+        assert!(persisted.get("wallet_path").is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = tokio::fs::metadata(&path)
+                .await
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        tokio::fs::remove_file(path).await.unwrap();
+    }
 }

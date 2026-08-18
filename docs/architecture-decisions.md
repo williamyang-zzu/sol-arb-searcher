@@ -241,7 +241,10 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 - Consequence: after the smoke sender reaches either stop condition, it stops
   creating new attempts and performs bounded, batched terminal-state
   collection. Its summary exposes only aggregate acknowledgement, success,
-  rollback, expiry, unresolved, CU, and fee metrics.
+  rollback, expiry, unresolved, CU, and fee metrics. A mode-local atomic report
+  stores public signatures and normalized error classes with private filesystem
+  permissions; it excludes endpoints, wallet paths, account lists, raw logs,
+  and candidate strategy metadata.
 
 ## Decision update rule
 

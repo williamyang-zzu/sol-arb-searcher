@@ -18,11 +18,12 @@ pub struct AtaPreparerConfig {
     pub state_file: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SmokeLimits {
     pub duration: Duration,
     pub max_broadcasts: usize,
     pub max_new_target_atas: usize,
+    pub report_file: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +143,10 @@ fn smoke_limits(submission_mode: SubmissionMode, one_shot: bool) -> Result<Optio
         required_parse("SMOKE_RUN_DURATION_SECS")?,
         required_parse("SMOKE_MAX_BROADCASTS")?,
         required_parse("SMOKE_MAX_NEW_TARGET_ATAS")?,
+        PathBuf::from(
+            env::var("SMOKE_REPORT_FILE")
+                .unwrap_or_else(|_| "target/executor-smoke-report.json".to_owned()),
+        ),
     )
     .map(Some)
 }
@@ -150,6 +155,7 @@ fn validate_smoke_limits(
     duration_secs: u64,
     max_broadcasts: usize,
     max_new_target_atas: usize,
+    report_file: PathBuf,
 ) -> Result<SmokeLimits> {
     if !(1..=3_600).contains(&duration_secs) {
         bail!("SMOKE_RUN_DURATION_SECS must be between 1 and 3600");
@@ -160,10 +166,14 @@ fn validate_smoke_limits(
     if max_new_target_atas > 50 {
         bail!("SMOKE_MAX_NEW_TARGET_ATAS must not exceed 50");
     }
+    if report_file.as_os_str().is_empty() {
+        bail!("SMOKE_REPORT_FILE must not be empty");
+    }
     Ok(SmokeLimits {
         duration: Duration::from_secs(duration_secs),
         max_broadcasts,
         max_new_target_atas,
+        report_file,
     })
 }
 
@@ -281,16 +291,19 @@ mod tests {
 
     #[test]
     fn validates_bounded_smoke_limits() {
-        let limits = validate_smoke_limits(60, 60, 3).unwrap();
+        let limits = validate_smoke_limits(60, 60, 3, PathBuf::from("target/smoke.json")).unwrap();
         assert_eq!(limits.duration, Duration::from_secs(60));
         assert_eq!(limits.max_broadcasts, 60);
         assert_eq!(limits.max_new_target_atas, 3);
+        assert_eq!(limits.report_file, PathBuf::from("target/smoke.json"));
     }
 
     #[test]
     fn rejects_unbounded_smoke_values() {
-        assert!(validate_smoke_limits(0, 1, 0).is_err());
-        assert!(validate_smoke_limits(1, 0, 0).is_err());
-        assert!(validate_smoke_limits(1, 1, 51).is_err());
+        let path = || PathBuf::from("target/smoke.json");
+        assert!(validate_smoke_limits(0, 1, 0, path()).is_err());
+        assert!(validate_smoke_limits(1, 0, 0, path()).is_err());
+        assert!(validate_smoke_limits(1, 1, 51, path()).is_err());
+        assert!(validate_smoke_limits(1, 1, 0, PathBuf::new()).is_err());
     }
 }
