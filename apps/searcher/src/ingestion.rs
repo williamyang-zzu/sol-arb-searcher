@@ -30,6 +30,8 @@ pub enum ChainEvent {
         program: Address,
     },
     GapDetected,
+    TokenProgramLookupFailed,
+    TokenProgramOwnerMissing,
 }
 
 pub struct HeliusWssSource {
@@ -152,6 +154,13 @@ impl HeliusWssSource {
 
     fn parse_message(&self, text: &str) -> Result<Option<ChainEvent>> {
         let message: Value = serde_json::from_str(text)?;
+        if let Some(error) = message.get("error") {
+            let code = error
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
+            return Err(anyhow!("WSS subscription RPC error {code}"));
+        }
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             return Ok(None);
         };
@@ -287,5 +296,15 @@ mod tests {
         let sanitized = sanitize_error(&error);
         assert!(!sanitized.contains("secret"));
         assert!(!sanitized.contains("example.invalid"));
+    }
+
+    #[test]
+    fn subscription_rpc_errors_are_not_silently_ignored() {
+        let source = HeliusWssSource::new("wss://example.invalid".to_owned());
+        let error = source
+            .parse_message(r#"{"jsonrpc":"2.0","error":{"code":-32005},"id":1}"#)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "WSS subscription RPC error -32005");
+        assert!(!error.to_string().contains("example.invalid"));
     }
 }

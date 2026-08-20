@@ -51,6 +51,11 @@ deferred choices, and minimum verification requirements.
    compute-budget instructions, and the pinned executor ABI. Broadcast runs in
    a bounded background task and never waits for the preceding confirmation.
 
+When no candidate is publishable, Searcher emits a throttled, address-free
+diagnostic snapshot every ten seconds. It reports only aggregate ingestion,
+pool-join, missing-account, fee-filter, and freshness counts; endpoints,
+wallets, account addresses, and ranking parameters are excluded.
+
 The execution mode may be `best-direction`, `pump-to-meteora`, or
 `meteora-to-pump`. Searcher selection and executor direction remain separate;
 the first mode leaves direction selection to the on-chain Program.

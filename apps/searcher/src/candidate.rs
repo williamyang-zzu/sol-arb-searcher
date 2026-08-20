@@ -25,6 +25,13 @@ pub struct ScoreWeights {
     pub fees: i128,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RankingDiagnostics {
+    pub input_candidates: usize,
+    pub fee_filtered: usize,
+    pub eligible_candidates: usize,
+}
+
 struct RankedEntry {
     context: CandidateContext,
     priority: Priority,
@@ -49,11 +56,14 @@ impl RankedCandidateSet {
         }
     }
 
-    pub fn replace(&mut self, candidates: Vec<CandidateContext>) {
+    pub fn replace(&mut self, candidates: Vec<CandidateContext>) -> RankingDiagnostics {
+        let input_candidates = candidates.len();
+        let mut fee_filtered = 0_usize;
         let mut next = HashMap::with_capacity(candidates.len());
         for context in candidates {
             let total_fee = context.pump_fee_bps.saturating_add(context.meteora_fee_bps);
             if total_fee > self.max_total_fee_bps {
+                fee_filtered = fee_filtered.saturating_add(1);
                 continue;
             }
             let id = context.key.id();
@@ -82,6 +92,21 @@ impl RankedCandidateSet {
             );
         }
         self.entries = next;
+        RankingDiagnostics {
+            input_candidates,
+            fee_filtered,
+            eligible_candidates: self.entries.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn fresh_count(&self, observed_slot: u64) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry.context.source_slot.saturating_add(self.ttl_slots) >= observed_slot
+            })
+            .count()
     }
 
     #[must_use]
@@ -169,7 +194,10 @@ mod tests {
                 fees: 1,
             },
         );
-        set.replace(vec![candidate(1, 5, 20), candidate(30, 8, 600)]);
+        let diagnostics = set.replace(vec![candidate(1, 5, 20), candidate(30, 8, 600)]);
+        assert_eq!(diagnostics.input_candidates, 2);
+        assert_eq!(diagnostics.fee_filtered, 1);
+        assert_eq!(diagnostics.eligible_candidates, 1);
         assert_eq!(
             set.best(10, 100).unwrap().key.target_mint,
             Address::new([1; 32])
@@ -208,5 +236,6 @@ mod tests {
         );
         set.replace(vec![candidate(1, 5, 20)]);
         assert!(set.best(10, 133).is_none());
+        assert_eq!(set.fresh_count(133), 0);
     }
 }

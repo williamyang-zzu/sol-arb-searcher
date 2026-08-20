@@ -32,6 +32,32 @@ pub struct CandidateContext {
     pub market: MarketExecutionContext,
 }
 
+/// Aggregate, address-free explanation of the registry's candidate pipeline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CandidateDiagnostics {
+    pub health: RegistryHealth,
+    pub latest_slot: u64,
+    pub pump_global_present: bool,
+    pub pump_pools: usize,
+    pub pump_wsol_pools: usize,
+    pub meteora_pairs: usize,
+    pub meteora_wsol_pairs: usize,
+    pub bin_array_pairs: usize,
+    pub bin_arrays: usize,
+    pub token_programs: usize,
+    pub missing_token_program: usize,
+    pub missing_meteora_pair: usize,
+    pub joined_routes: usize,
+    pub missing_bin_arrays: usize,
+    pub invalid_meteora_fee: usize,
+    pub executable_candidates: usize,
+}
+
+pub struct CandidateEvaluation {
+    pub candidates: Vec<CandidateContext>,
+    pub diagnostics: CandidateDiagnostics,
+}
+
 #[derive(Default)]
 struct ActivityWindow {
     events: VecDeque<(u64, i32)>,
@@ -190,11 +216,31 @@ impl PoolRegistry {
     ///
     /// Panics only if the compile-time pinned WSOL address is malformed.
     pub fn candidates(&mut self, now_ms: u64, activity_window: Duration) -> Vec<CandidateContext> {
+        self.evaluate_candidates(now_ms, activity_window).candidates
+    }
+
+    /// Builds candidates together with an address-free diagnostic snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the compile-time pinned WSOL address is malformed.
+    pub fn evaluate_candidates(
+        &mut self,
+        now_ms: u64,
+        activity_window: Duration,
+    ) -> CandidateEvaluation {
+        let mut diagnostics = self.candidate_diagnostics();
         if self.health != RegistryHealth::Synced {
-            return Vec::new();
+            return CandidateEvaluation {
+                candidates: Vec::new(),
+                diagnostics,
+            };
         }
         let Some(global) = self.pump_global.clone() else {
-            return Vec::new();
+            return CandidateEvaluation {
+                candidates: Vec::new(),
+                diagnostics,
+            };
         };
         let wsol = Address::from_str("So11111111111111111111111111111111111111112")
             .expect("hard-coded WSOL mint must be valid");
@@ -208,6 +254,7 @@ impl PoolRegistry {
             } else {
                 continue;
             };
+            diagnostics.meteora_wsol_pairs = diagnostics.meteora_wsol_pairs.saturating_add(1);
             pairs_by_target
                 .entry(target)
                 .or_default()
@@ -218,14 +265,22 @@ impl PoolRegistry {
             if pump.quote_mint != wsol {
                 continue;
             }
+            diagnostics.pump_wsol_pools = diagnostics.pump_wsol_pools.saturating_add(1);
             let Some(token_program) = self.token_programs.get(&pump.base_mint).copied() else {
+                diagnostics.missing_token_program =
+                    diagnostics.missing_token_program.saturating_add(1);
                 continue;
             };
             let Some(meteora_pairs) = pairs_by_target.get(&pump.base_mint) else {
+                diagnostics.missing_meteora_pair =
+                    diagnostics.missing_meteora_pair.saturating_add(1);
                 continue;
             };
             for pair in meteora_pairs {
+                diagnostics.joined_routes = diagnostics.joined_routes.saturating_add(1);
                 let Some(arrays) = self.select_bin_arrays(pair.address, pair.active_id) else {
+                    diagnostics.missing_bin_arrays =
+                        diagnostics.missing_bin_arrays.saturating_add(1);
                     continue;
                 };
                 let pump_activity = self
@@ -239,6 +294,8 @@ impl PoolRegistry {
                     .or_default()
                     .summarize(now_ms, activity_window);
                 let Ok(meteora_fee_bps) = pair.fee_parameters.total_bps_ceil() else {
+                    diagnostics.invalid_meteora_fee =
+                        diagnostics.invalid_meteora_fee.saturating_add(1);
                     continue;
                 };
                 output.push(CandidateContext {
@@ -256,28 +313,64 @@ impl PoolRegistry {
                     meteora_fee_bps,
                     activity_count: pump_activity.0.saturating_add(meteora_activity.0),
                     active_bin_delta: meteora_activity.1,
-                    market: MarketExecutionContext {
-                        target_token_program: token_program,
-                        pump_is_cashback_coin: pump.is_cashback_coin,
-                        pump_global_config: global.address,
-                        pump_base_vault: pump.base_vault,
-                        pump_quote_vault: pump.quote_vault,
-                        pump_protocol_fee_recipient: global.protocol_fee_recipient,
-                        pump_buyback_fee_recipient: global.buyback_fee_recipient,
-                        pump_coin_creator: pump.coin_creator,
-                        meteora_bitmap_extension: self
-                            .bitmap_extensions
-                            .get(&pair.address)
-                            .map(|snapshot| snapshot.address),
-                        meteora_reserve_x: pair.reserve_x,
-                        meteora_reserve_y: pair.reserve_y,
-                        meteora_oracle: pair.oracle,
-                        meteora_bin_arrays: arrays,
-                    },
+                    market: self.market_context(token_program, &pump, &global, pair, arrays),
                 });
             }
         }
-        output
+        diagnostics.executable_candidates = output.len();
+        CandidateEvaluation {
+            candidates: output,
+            diagnostics,
+        }
+    }
+
+    fn candidate_diagnostics(&self) -> CandidateDiagnostics {
+        CandidateDiagnostics {
+            health: self.health,
+            latest_slot: self.latest_slot,
+            pump_global_present: self.pump_global.is_some(),
+            pump_pools: self.pump_pools.len(),
+            pump_wsol_pools: 0,
+            meteora_pairs: self.meteora_pairs.len(),
+            meteora_wsol_pairs: 0,
+            bin_array_pairs: self.bin_arrays.len(),
+            bin_arrays: self.bin_arrays.values().map(BTreeMap::len).sum(),
+            token_programs: self.token_programs.len(),
+            missing_token_program: 0,
+            missing_meteora_pair: 0,
+            joined_routes: 0,
+            missing_bin_arrays: 0,
+            invalid_meteora_fee: 0,
+            executable_candidates: 0,
+        }
+    }
+
+    fn market_context(
+        &self,
+        token_program: Address,
+        pump: &PumpPoolSnapshot,
+        global: &PumpGlobalSnapshot,
+        pair: &MeteoraPairSnapshot,
+        arrays: Vec<Address>,
+    ) -> MarketExecutionContext {
+        MarketExecutionContext {
+            target_token_program: token_program,
+            pump_is_cashback_coin: pump.is_cashback_coin,
+            pump_global_config: global.address,
+            pump_base_vault: pump.base_vault,
+            pump_quote_vault: pump.quote_vault,
+            pump_protocol_fee_recipient: global.protocol_fee_recipient,
+            pump_buyback_fee_recipient: global.buyback_fee_recipient,
+            pump_coin_creator: pump.coin_creator,
+            meteora_bitmap_extension: self
+                .bitmap_extensions
+                .get(&pair.address)
+                .map(|snapshot| snapshot.address),
+            meteora_reserve_x: pair.reserve_x,
+            meteora_reserve_y: pair.reserve_y,
+            meteora_oracle: pair.oracle,
+            meteora_bin_arrays: arrays,
+        }
     }
 
     fn select_bin_arrays(&self, pair: Address, active_id: i32) -> Option<Vec<Address>> {
@@ -309,7 +402,10 @@ mod tests {
     #[test]
     fn unhealthy_registry_does_not_publish_candidates() {
         let mut registry = PoolRegistry::default();
-        assert!(registry.candidates(0, Duration::from_secs(60)).is_empty());
+        let evaluation = registry.evaluate_candidates(0, Duration::from_secs(60));
+        assert!(evaluation.candidates.is_empty());
+        assert_eq!(evaluation.diagnostics.health, RegistryHealth::Bootstrapping);
+        assert!(!evaluation.diagnostics.pump_global_present);
     }
 
     #[test]
@@ -378,6 +474,47 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].key.target_mint, target);
         assert_eq!(candidates[0].source_slot, 100);
+    }
+
+    #[test]
+    fn diagnostics_explain_incomplete_join_without_addresses() {
+        let mut registry = PoolRegistry::default();
+        let target = address(1);
+        let wsol = Address::from_str("So11111111111111111111111111111111111111112").unwrap();
+        registry.set_health(RegistryHealth::Synced);
+        registry.set_pump_global(PumpGlobalSnapshot {
+            address: address(2),
+            slot: 10,
+            fees: arb_protocol_adapters::pump::PumpFees {
+                lp_fee_bps: 10,
+                protocol_fee_bps: 5,
+                creator_fee_bps: 5,
+            },
+            protocol_fee_recipient: address(3),
+            buyback_fee_recipient: address(4),
+        });
+        registry.upsert_pump(
+            PumpPoolSnapshot {
+                address: address(5),
+                slot: 10,
+                local_sequence: 1,
+                base_mint: target,
+                quote_mint: wsol,
+                base_vault: address(6),
+                quote_vault: address(7),
+                coin_creator: address(8),
+                is_cashback_coin: false,
+                virtual_quote_reserves: 0,
+            },
+            1_000,
+        );
+
+        let evaluation = registry.evaluate_candidates(1_000, Duration::from_secs(60));
+        assert!(evaluation.candidates.is_empty());
+        assert_eq!(evaluation.diagnostics.pump_pools, 1);
+        assert_eq!(evaluation.diagnostics.pump_wsol_pools, 1);
+        assert_eq!(evaluation.diagnostics.missing_token_program, 1);
+        assert_eq!(evaluation.diagnostics.missing_meteora_pair, 0);
     }
 
     #[test]

@@ -16,7 +16,25 @@ use sol_arb_searcher::{
     rpc::{ReconciliationSnapshot, RpcReconciler},
 };
 use tokio::sync::{mpsc, watch};
+use tokio::time::MissedTickBehavior;
 use tonic::transport::Server;
+
+const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct IngestionDiagnostics {
+    pump_pools: u64,
+    pump_globals: u64,
+    pump_unrecognized: u64,
+    meteora_pairs: u64,
+    meteora_bin_arrays: u64,
+    meteora_bitmaps: u64,
+    meteora_unrecognized: u64,
+    token_programs: u64,
+    token_owner_lookup_failed: u64,
+    token_owner_missing: u64,
+    gaps: u64,
+}
 
 #[tokio::main]
 #[allow(clippy::too_many_lines)] // Fail-closed process wiring remains visible in one path.
@@ -77,8 +95,15 @@ async fn main() -> Result<()> {
         recovery_sender.clone(),
         recovery_generation,
     );
+    let mut ingestion_diagnostics = IngestionDiagnostics::default();
+    let mut diagnostics_tick = tokio::time::interval(DIAGNOSTICS_INTERVAL);
+    diagnostics_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
+        let mut emit_diagnostics = false;
         tokio::select! {
+            _ = diagnostics_tick.tick() => {
+                emit_diagnostics = true;
+            }
             changed = slot_receiver.changed() => {
                 if changed.is_err() {
                     break;
@@ -111,33 +136,51 @@ async fn main() -> Result<()> {
                 match event {
                     ChainEvent::Account(account) if account.owner == pump::program_id() => {
                         if let Ok(pool) = pump::parse_pool(&account) {
+                            ingestion_diagnostics.pump_pools =
+                                ingestion_diagnostics.pump_pools.saturating_add(1);
                             let mint = pool.base_mint;
                             registry.upsert_pump(pool, event_time);
                             if !registry.has_token_program(mint) {
                                 let reconciler = reconciler.clone();
                                 let sender = sender.clone();
                                 tokio::spawn(async move {
-                                    if let Ok(Some(program)) = reconciler.account_owner(mint).await {
-                                        let _ = sender
-                                            .send(ChainEvent::TokenProgram { mint, program })
-                                            .await;
-                                    }
+                                    let event = match reconciler.account_owner(mint).await {
+                                        Ok(Some(program)) => ChainEvent::TokenProgram { mint, program },
+                                        Ok(None) => ChainEvent::TokenProgramOwnerMissing,
+                                        Err(_) => ChainEvent::TokenProgramLookupFailed,
+                                    };
+                                    let _ = sender.send(event).await;
                                 });
                             }
                         } else if let Ok(global) = pump::parse_global_config(&account) {
+                            ingestion_diagnostics.pump_globals =
+                                ingestion_diagnostics.pump_globals.saturating_add(1);
                             registry.set_pump_global(global);
+                        } else {
+                            ingestion_diagnostics.pump_unrecognized =
+                                ingestion_diagnostics.pump_unrecognized.saturating_add(1);
                         }
                     }
                     ChainEvent::Account(account) if account.owner == meteora::program_id() => {
                         if let Ok(pair) = meteora::parse_pair(&account) {
+                            ingestion_diagnostics.meteora_pairs =
+                                ingestion_diagnostics.meteora_pairs.saturating_add(1);
                             registry.upsert_meteora(pair, event_time);
                         } else if let Ok(array) = meteora::parse_bin_array(&account) {
+                            ingestion_diagnostics.meteora_bin_arrays =
+                                ingestion_diagnostics.meteora_bin_arrays.saturating_add(1);
                             registry.upsert_bin_array(array);
                         } else if let Ok(bitmap) = meteora::parse_bitmap_extension(&account) {
+                            ingestion_diagnostics.meteora_bitmaps =
+                                ingestion_diagnostics.meteora_bitmaps.saturating_add(1);
                             registry.upsert_bitmap_extension(bitmap);
+                        } else {
+                            ingestion_diagnostics.meteora_unrecognized =
+                                ingestion_diagnostics.meteora_unrecognized.saturating_add(1);
                         }
                     }
                     ChainEvent::GapDetected => {
+                        ingestion_diagnostics.gaps = ingestion_diagnostics.gaps.saturating_add(1);
                         recovery_generation = recovery_generation.saturating_add(1);
                         registry.set_health(RegistryHealth::Degraded);
                         publisher.clear();
@@ -153,7 +196,19 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     ChainEvent::TokenProgram { mint, program } => {
+                        ingestion_diagnostics.token_programs =
+                            ingestion_diagnostics.token_programs.saturating_add(1);
                         registry.set_token_program(mint, program);
+                    }
+                    ChainEvent::TokenProgramLookupFailed => {
+                        ingestion_diagnostics.token_owner_lookup_failed = ingestion_diagnostics
+                            .token_owner_lookup_failed
+                            .saturating_add(1);
+                    }
+                    ChainEvent::TokenProgramOwnerMissing => {
+                        ingestion_diagnostics.token_owner_missing = ingestion_diagnostics
+                            .token_owner_missing
+                            .saturating_add(1);
                     }
                     ChainEvent::Activity {
                         slot,
@@ -170,8 +225,61 @@ async fn main() -> Result<()> {
             }
         }
         let now_ms = unix_ms()?;
-        ranked.replace(registry.candidates(now_ms, config.activity_window));
-        if let Some(candidate) = ranked.best(now_ms, registry.latest_slot()) {
+        let evaluation = registry.evaluate_candidates(now_ms, config.activity_window);
+        let registry_diagnostics = evaluation.diagnostics;
+        let ranking_diagnostics = ranked.replace(evaluation.candidates);
+        let fresh_candidates = ranked.fresh_count(registry.latest_slot());
+        let best = ranked.best(now_ms, registry.latest_slot());
+        if emit_diagnostics {
+            if best.is_some() {
+                tracing::info!(
+                    registry_health = ?registry_diagnostics.health,
+                    latest_slot = registry_diagnostics.latest_slot,
+                    pump_pools = registry_diagnostics.pump_pools,
+                    meteora_pairs = registry_diagnostics.meteora_pairs,
+                    joined_routes = registry_diagnostics.joined_routes,
+                    executable_candidates = registry_diagnostics.executable_candidates,
+                    fee_filtered = ranking_diagnostics.fee_filtered,
+                    fresh_candidates,
+                    "searcher candidate pipeline ready"
+                );
+            } else {
+                tracing::warn!(
+                    registry_health = ?registry_diagnostics.health,
+                    latest_slot = registry_diagnostics.latest_slot,
+                    pump_global_present = registry_diagnostics.pump_global_present,
+                    pump_pools = registry_diagnostics.pump_pools,
+                    pump_wsol_pools = registry_diagnostics.pump_wsol_pools,
+                    meteora_pairs = registry_diagnostics.meteora_pairs,
+                    meteora_wsol_pairs = registry_diagnostics.meteora_wsol_pairs,
+                    bin_array_pairs = registry_diagnostics.bin_array_pairs,
+                    bin_arrays = registry_diagnostics.bin_arrays,
+                    token_programs = registry_diagnostics.token_programs,
+                    missing_token_program = registry_diagnostics.missing_token_program,
+                    missing_meteora_pair = registry_diagnostics.missing_meteora_pair,
+                    joined_routes = registry_diagnostics.joined_routes,
+                    missing_bin_arrays = registry_diagnostics.missing_bin_arrays,
+                    invalid_meteora_fee = registry_diagnostics.invalid_meteora_fee,
+                    executable_candidates = registry_diagnostics.executable_candidates,
+                    fee_filtered = ranking_diagnostics.fee_filtered,
+                    eligible_candidates = ranking_diagnostics.eligible_candidates,
+                    fresh_candidates,
+                    wss_pump_pool_updates = ingestion_diagnostics.pump_pools,
+                    wss_pump_global_updates = ingestion_diagnostics.pump_globals,
+                    wss_pump_unrecognized = ingestion_diagnostics.pump_unrecognized,
+                    wss_meteora_pair_updates = ingestion_diagnostics.meteora_pairs,
+                    wss_meteora_bin_array_updates = ingestion_diagnostics.meteora_bin_arrays,
+                    wss_meteora_bitmap_updates = ingestion_diagnostics.meteora_bitmaps,
+                    wss_meteora_unrecognized = ingestion_diagnostics.meteora_unrecognized,
+                    token_owner_updates = ingestion_diagnostics.token_programs,
+                    token_owner_lookup_failed = ingestion_diagnostics.token_owner_lookup_failed,
+                    token_owner_missing = ingestion_diagnostics.token_owner_missing,
+                    stream_gaps = ingestion_diagnostics.gaps,
+                    "searcher candidate pipeline has no publishable candidate"
+                );
+            }
+        }
+        if let Some(candidate) = best {
             publisher.set(candidate);
         } else {
             publisher.clear();
