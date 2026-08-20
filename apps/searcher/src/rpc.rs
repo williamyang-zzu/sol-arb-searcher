@@ -1,30 +1,52 @@
 //! Cold-start and gap-recovery snapshots from the configured public RPC.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use anyhow::{anyhow, Context, Result};
 use arb_contracts::Address;
-use arb_protocol_adapters::{pump, AccountSnapshot};
+use arb_protocol_adapters::{meteora, pump, AccountSnapshot};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use reqwest::Client;
 use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
 
 const TOKEN_OWNER_BATCH_SIZE: usize = 100;
+const SUPPORT_ACCOUNT_BATCH_SIZE: usize = 100;
+const ACTIVE_ARRAY_DELTAS: [i64; 5] = [0, -1, 1, -2, 2];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReconciliationDiagnostics {
+    pub pump_pools: usize,
+    pub meteora_pairs: usize,
+    pub matched_mints: usize,
+    pub matched_pairs: usize,
+    pub support_accounts: usize,
+}
 
 pub struct ReconciliationSnapshot {
     pub accounts: Vec<AccountSnapshot>,
     pub mint_owners: Vec<(Address, Address)>,
     pub context_slot: u64,
+    pub diagnostics: ReconciliationDiagnostics,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct BootstrapPlan {
+    target_mints: Vec<Address>,
+    matched_pairs: Vec<(Address, i32)>,
 }
 
 #[derive(Clone)]
 pub struct RpcReconciler {
     endpoint: String,
+    snapshot_endpoint: String,
     client: Client,
+    snapshot_client: Client,
     request_id: std::sync::Arc<AtomicU64>,
 }
 
@@ -34,14 +56,25 @@ impl RpcReconciler {
     /// # Errors
     ///
     /// Returns an error if the underlying HTTP client cannot be configured.
-    pub fn new(endpoint: String, timeout: Duration) -> Result<Self> {
+    pub fn new(
+        endpoint: String,
+        snapshot_endpoint: String,
+        timeout: Duration,
+        snapshot_timeout: Duration,
+    ) -> Result<Self> {
         let client = Client::builder()
             .timeout(timeout)
             .build()
             .context("failed to configure RPC client")?;
+        let snapshot_client = Client::builder()
+            .timeout(snapshot_timeout)
+            .build()
+            .context("failed to configure snapshot RPC client")?;
         Ok(Self {
             endpoint,
+            snapshot_endpoint,
             client,
+            snapshot_client,
             request_id: std::sync::Arc::new(AtomicU64::new(1)),
         })
     }
@@ -53,16 +86,73 @@ impl RpcReconciler {
     ///
     /// Returns an error for transport, RPC, decoding, or relationship failures.
     pub async fn bootstrap(&self) -> Result<ReconciliationSnapshot> {
-        let mut sequence = 0_u64;
+        let fence_slot = self.slot().await?;
         let global = pump_global_config_address();
-        let (context_slot, accounts) = self.accounts(vec![global], &mut sequence).await?;
+        let (global_slot, mut accounts) =
+            self.accounts(vec![global], None, Some(fence_slot)).await?;
         if accounts.len() != 1 || pump::parse_global_config(&accounts[0]).is_err() {
             return Err(anyhow!("Pump global config is missing or incompatible"));
         }
+
+        let (pump_slot, pump_accounts) = self
+            .program_accounts(
+                pump::program_id(),
+                pump::POOL_DISCRIMINATOR,
+                pump::POOL_PREFIX_LEN,
+                Some(pump::POOL_PREFIX_LEN),
+                fence_slot,
+                &[(pump::POOL_QUOTE_MINT_OFFSET, wsol_address())],
+            )
+            .await
+            .context("Pump WSOL pool directory snapshot failed")?;
+        let pump_pools = pump_accounts
+            .iter()
+            .map(pump::parse_pool)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("filtered Pump pool snapshot is incompatible")?;
+
+        let (meteora_slot, meteora_accounts) = self
+            .meteora_wsol_accounts(fence_slot)
+            .await
+            .context("Meteora WSOL directory snapshot failed")?;
+        let meteora_pairs = meteora_accounts
+            .iter()
+            .map(meteora::parse_pair)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("filtered Meteora pair snapshot is incompatible")?;
+
+        let plan = build_bootstrap_plan(&pump_pools, &meteora_pairs);
+        let (owner_slot, mint_owners) = self
+            .account_owners(plan.target_mints.clone(), Some(fence_slot))
+            .await?;
+        let support_addresses = support_account_addresses(&plan);
+        let (support_slot, support_accounts) = self
+            .accounts(
+                support_addresses.clone(),
+                Some(meteora::BIN_ARRAY_PREFIX_LEN),
+                Some(fence_slot),
+            )
+            .await?;
+
+        accounts.extend(pump_accounts);
+        accounts.extend(meteora_accounts);
+        accounts.extend(support_accounts);
+        let context_slot = global_slot
+            .max(pump_slot)
+            .max(meteora_slot)
+            .max(owner_slot)
+            .max(support_slot);
         Ok(ReconciliationSnapshot {
             accounts,
-            mint_owners: Vec::new(),
+            mint_owners,
             context_slot,
+            diagnostics: ReconciliationDiagnostics {
+                pump_pools: pump_pools.len(),
+                meteora_pairs: meteora_pairs.len(),
+                matched_mints: plan.target_mints.len(),
+                matched_pairs: plan.matched_pairs.len(),
+                support_accounts: support_addresses.len(),
+            },
         })
     }
 
@@ -73,23 +163,28 @@ impl RpcReconciler {
     /// Returns an error for transport, RPC, or malformed-response failures.
     pub async fn account_owner(&self, address: Address) -> Result<Option<Address>> {
         Ok(self
-            .account_owners(vec![address])
+            .account_owners(vec![address], None)
             .await?
+            .1
             .into_iter()
             .next()
             .map(|(_, owner)| owner))
     }
 
-    async fn account_owners(&self, addresses: Vec<Address>) -> Result<Vec<(Address, Address)>> {
+    async fn account_owners(
+        &self,
+        addresses: Vec<Address>,
+        min_context_slot: Option<u64>,
+    ) -> Result<(u64, Vec<(Address, Address)>)> {
         let mut output = Vec::with_capacity(addresses.len());
+        let mut context_slot = min_context_slot.unwrap_or_default();
         for chunk in addresses.chunks(TOKEN_OWNER_BATCH_SIZE) {
             let keys: Vec<_> = chunk.iter().map(ToString::to_string).collect();
+            let config = account_read_config(Some(0), min_context_slot);
             let result = self
-                .call(
-                    "getMultipleAccounts",
-                    json!([keys, {"commitment": "processed", "encoding": "base64"}]),
-                )
+                .call("getMultipleAccounts", json!([keys, config]))
                 .await?;
+            context_slot = context_slot.max(response_context_slot(&result)?);
             let values = result["value"]
                 .as_array()
                 .ok_or_else(|| anyhow!("getMultipleAccounts result is missing values"))?;
@@ -103,27 +198,24 @@ impl RpcReconciler {
                 output.push((*address, owner.parse()?));
             }
         }
-        Ok(output)
+        Ok((context_slot, output))
     }
 
     async fn accounts(
         &self,
         addresses: Vec<Address>,
-        sequence: &mut u64,
+        prefix_len: Option<usize>,
+        min_context_slot: Option<u64>,
     ) -> Result<(u64, Vec<AccountSnapshot>)> {
-        let mut context_slot = 0_u64;
+        let mut context_slot = min_context_slot.unwrap_or_default();
         let mut output = Vec::new();
-        for chunk in addresses.chunks(TOKEN_OWNER_BATCH_SIZE) {
+        for chunk in addresses.chunks(SUPPORT_ACCOUNT_BATCH_SIZE) {
             let keys: Vec<_> = chunk.iter().map(ToString::to_string).collect();
+            let config = account_read_config(prefix_len, min_context_slot);
             let result = self
-                .call(
-                    "getMultipleAccounts",
-                    json!([keys, {"commitment": "processed", "encoding": "base64"}]),
-                )
+                .call("getMultipleAccounts", json!([keys, config]))
                 .await?;
-            let slot = result["context"]["slot"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("getMultipleAccounts context slot is missing"))?;
+            let slot = response_context_slot(&result)?;
             context_slot = context_slot.max(slot);
             let values = result["value"]
                 .as_array()
@@ -135,18 +227,90 @@ impl RpcReconciler {
                 if account.is_null() {
                     continue;
                 }
-                *sequence = sequence.saturating_add(1);
-                output.push(parse_account(*address, account, slot, *sequence)?);
+                output.push(parse_account(*address, account, slot)?);
             }
         }
         Ok((context_slot, output))
     }
 
+    async fn program_accounts(
+        &self,
+        program: Address,
+        discriminator: [u8; 8],
+        prefix_len: usize,
+        data_size: Option<usize>,
+        min_context_slot: u64,
+        additional_filters: &[(usize, Address)],
+    ) -> Result<(u64, Vec<AccountSnapshot>)> {
+        let config = program_accounts_config(
+            discriminator,
+            data_size,
+            min_context_slot,
+            additional_filters,
+        );
+        let result = self
+            .call_with_client(
+                &self.snapshot_client,
+                &self.snapshot_endpoint,
+                "getProgramAccounts",
+                json!([program.to_string(), config]),
+            )
+            .await?;
+        let (directory_slot, addresses) = parse_program_account_keys(&result)?;
+        let (account_slot, accounts) = self
+            .accounts(addresses, Some(prefix_len), Some(directory_slot))
+            .await?;
+        Ok((directory_slot.max(account_slot), accounts))
+    }
+
+    async fn meteora_wsol_accounts(
+        &self,
+        min_context_slot: u64,
+    ) -> Result<(u64, Vec<AccountSnapshot>)> {
+        let mut context_slot = min_context_slot;
+        let mut snapshots = Vec::new();
+        for mint_offset in [
+            meteora::LB_PAIR_TOKEN_X_OFFSET,
+            meteora::LB_PAIR_TOKEN_Y_OFFSET,
+        ] {
+            let (slot, accounts) = self
+                .program_accounts(
+                    meteora::program_id(),
+                    meteora::LB_PAIR_DISCRIMINATOR,
+                    meteora::LB_PAIR_PREFIX_LEN,
+                    None,
+                    min_context_slot,
+                    &[(mint_offset, wsol_address())],
+                )
+                .await?;
+            context_slot = context_slot.max(slot);
+            snapshots = merge_program_accounts(snapshots, accounts);
+        }
+        Ok((context_slot, snapshots))
+    }
+
+    async fn slot(&self) -> Result<u64> {
+        self.call("getSlot", json!([{"commitment": "processed"}]))
+            .await?
+            .as_u64()
+            .ok_or_else(|| anyhow!("getSlot response is not a slot"))
+    }
+
     async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
+        self.call_with_client(&self.client, &self.endpoint, method, params)
+            .await
+    }
+
+    async fn call_with_client(
+        &self,
+        client: &Client,
+        endpoint: &str,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value> {
         let id = self.request_id.fetch_add(1, Ordering::Relaxed);
-        let response = self
-            .client
-            .post(&self.endpoint)
+        let response = client
+            .post(endpoint)
             .json(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
             .send()
             .await
@@ -172,18 +336,134 @@ impl RpcReconciler {
     }
 }
 
+fn build_bootstrap_plan(
+    pump_pools: &[pump::PumpPoolSnapshot],
+    meteora_pairs: &[meteora::MeteoraPairSnapshot],
+) -> BootstrapPlan {
+    let wsol = wsol_address();
+    let pump_targets: BTreeSet<_> = pump_pools
+        .iter()
+        .filter(|pool| pool.quote_mint == wsol)
+        .map(|pool| pool.base_mint)
+        .collect();
+    let mut target_mints = BTreeSet::new();
+    let mut matched_pairs = BTreeMap::new();
+    for pair in meteora_pairs {
+        let target = if pair.token_x_mint == wsol {
+            pair.token_y_mint
+        } else if pair.token_y_mint == wsol {
+            pair.token_x_mint
+        } else {
+            continue;
+        };
+        if pump_targets.contains(&target) {
+            target_mints.insert(target);
+            matched_pairs.insert(pair.address, pair.active_id);
+        }
+    }
+    BootstrapPlan {
+        target_mints: target_mints.into_iter().collect(),
+        matched_pairs: matched_pairs.into_iter().collect(),
+    }
+}
+
+fn merge_program_accounts(
+    left: Vec<AccountSnapshot>,
+    right: Vec<AccountSnapshot>,
+) -> Vec<AccountSnapshot> {
+    let mut merged = BTreeMap::new();
+    for account in left.into_iter().chain(right) {
+        let replace = merged
+            .get(&account.address)
+            .is_none_or(|current: &AccountSnapshot| account.slot >= current.slot);
+        if replace {
+            merged.insert(account.address, account);
+        }
+    }
+    merged.into_values().collect()
+}
+
+fn support_account_addresses(plan: &BootstrapPlan) -> Vec<Address> {
+    let mut addresses = BTreeSet::new();
+    for (pair, active_id) in &plan.matched_pairs {
+        addresses.insert(meteora::bitmap_extension_address(*pair));
+        let active_index = meteora::bin_array_index(*active_id);
+        for delta in ACTIVE_ARRAY_DELTAS {
+            addresses.insert(meteora::bin_array_address(
+                *pair,
+                active_index.saturating_add(delta),
+            ));
+        }
+    }
+    addresses.into_iter().collect()
+}
+
+fn account_read_config(prefix_len: Option<usize>, min_context_slot: Option<u64>) -> Value {
+    let mut config = json!({"commitment": "processed", "encoding": "base64"});
+    if let Some(prefix_len) = prefix_len {
+        config["dataSlice"] = json!({"offset": 0, "length": prefix_len});
+    }
+    if let Some(slot) = min_context_slot {
+        config["minContextSlot"] = json!(slot);
+    }
+    config
+}
+
+fn program_accounts_config(
+    discriminator: [u8; 8],
+    data_size: Option<usize>,
+    min_context_slot: u64,
+    additional_filters: &[(usize, Address)],
+) -> Value {
+    let mut config = account_read_config(Some(0), Some(min_context_slot));
+    config["withContext"] = json!(true);
+    let mut filters = vec![json!({
+        "memcmp": {"offset": 0, "bytes": bs58::encode(discriminator).into_string()}
+    })];
+    if let Some(data_size) = data_size {
+        filters.push(json!({"dataSize": data_size}));
+    }
+    filters.extend(additional_filters.iter().map(
+        |(offset, address)| json!({"memcmp": {"offset": offset, "bytes": address.to_string()}}),
+    ));
+    config["filters"] = Value::Array(filters);
+    config
+}
+
+fn wsol_address() -> Address {
+    Address::from_str("So11111111111111111111111111111111111111112")
+        .expect("hard-coded WSOL mint must be valid")
+}
+
+fn parse_program_account_keys(result: &Value) -> Result<(u64, Vec<Address>)> {
+    let slot = response_context_slot(result)?;
+    let values = result["value"]
+        .as_array()
+        .ok_or_else(|| anyhow!("getProgramAccounts result is missing values"))?;
+    let mut addresses = Vec::with_capacity(values.len());
+    for value in values {
+        let address = value["pubkey"]
+            .as_str()
+            .ok_or_else(|| anyhow!("getProgramAccounts entry is missing pubkey"))?
+            .parse()?;
+        addresses.push(address);
+    }
+    Ok((slot, addresses))
+}
+
+fn response_context_slot(result: &Value) -> Result<u64> {
+    result["context"]["slot"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("RPC response context slot is missing"))
+}
+
 fn pump_global_config_address() -> Address {
     let program = Pubkey::new_from_array(pump::program_id().to_bytes());
     let key = Pubkey::find_program_address(&[b"global_config"], &program).0;
     Address::new(key.to_bytes())
 }
 
-fn parse_account(
-    address: Address,
-    account: &Value,
-    slot: u64,
-    sequence: u64,
-) -> Result<AccountSnapshot> {
+fn parse_account(address: Address, account: &Value, slot: u64) -> Result<AccountSnapshot> {
     let owner = account["owner"]
         .as_str()
         .ok_or_else(|| anyhow!("program account is missing owner"))?
@@ -197,7 +477,9 @@ fn parse_account(
         address,
         owner,
         slot,
-        local_sequence: sequence,
+        // WSS updates start at one. A notification from the same slot therefore
+        // wins when a cold-start snapshot is merged after subscription.
+        local_sequence: 0,
         data: STANDARD.decode(encoded)?,
     })
 }
@@ -212,9 +494,9 @@ mod tests {
             "owner": pump::program_id().to_string(),
             "data": [STANDARD.encode([9_u8; 8]), "base64"]
         });
-        let parsed = parse_account(Address::new([1; 32]), &account, 7, 3).unwrap();
+        let parsed = parse_account(Address::new([1; 32]), &account, 7).unwrap();
         assert_eq!(parsed.slot, 7);
-        assert_eq!(parsed.local_sequence, 3);
+        assert_eq!(parsed.local_sequence, 0);
         assert_eq!(parsed.data, [9_u8; 8]);
     }
 
@@ -224,5 +506,77 @@ mod tests {
             pump_global_config_address().to_string(),
             "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw"
         );
+    }
+
+    #[test]
+    fn program_account_filter_is_pinned_and_context_fenced() {
+        let config = program_accounts_config(
+            pump::POOL_DISCRIMINATOR,
+            Some(pump::POOL_PREFIX_LEN),
+            99,
+            &[(pump::POOL_QUOTE_MINT_OFFSET, wsol_address())],
+        );
+        assert_eq!(config["withContext"], true);
+        assert_eq!(config["minContextSlot"], 99);
+        assert_eq!(config["dataSlice"]["length"], 0);
+        assert_eq!(config["filters"][0]["memcmp"]["offset"], 0);
+        assert_eq!(
+            config["filters"][0]["memcmp"]["bytes"],
+            bs58::encode(pump::POOL_DISCRIMINATOR).into_string()
+        );
+        assert_eq!(config["filters"][1]["dataSize"], pump::POOL_PREFIX_LEN);
+        assert_eq!(
+            config["filters"][2]["memcmp"]["offset"],
+            pump::POOL_QUOTE_MINT_OFFSET
+        );
+        assert_eq!(
+            config["filters"][2]["memcmp"]["bytes"],
+            wsol_address().to_string()
+        );
+    }
+
+    #[test]
+    fn bootstrap_plan_keeps_only_cross_dex_wsol_markets() {
+        use arb_protocol_adapters::meteora::FeeParameters;
+
+        let wsol: Address = "So11111111111111111111111111111111111111112"
+            .parse()
+            .unwrap();
+        let target = Address::new([1; 32]);
+        let pump_pool = pump::PumpPoolSnapshot {
+            address: Address::new([2; 32]),
+            slot: 1,
+            local_sequence: 0,
+            base_mint: target,
+            quote_mint: wsol,
+            base_vault: Address::new([3; 32]),
+            quote_vault: Address::new([4; 32]),
+            coin_creator: Address::new([5; 32]),
+            is_cashback_coin: false,
+            virtual_quote_reserves: 1,
+        };
+        let pair = meteora::MeteoraPairSnapshot {
+            address: Address::new([6; 32]),
+            slot: 1,
+            local_sequence: 0,
+            token_x_mint: target,
+            token_y_mint: wsol,
+            reserve_x: Address::new([7; 32]),
+            reserve_y: Address::new([8; 32]),
+            oracle: Address::new([9; 32]),
+            active_id: 70,
+            fee_parameters: FeeParameters {
+                bin_step: 1,
+                base_factor: 1,
+                base_fee_power_factor: 0,
+                variable_fee_control: 0,
+                volatility_accumulator: 0,
+            },
+        };
+
+        let plan = build_bootstrap_plan(&[pump_pool], &[pair]);
+        assert_eq!(plan.target_mints, vec![target]);
+        assert_eq!(plan.matched_pairs, vec![(Address::new([6; 32]), 70)]);
+        assert_eq!(support_account_addresses(&plan).len(), 6);
     }
 }

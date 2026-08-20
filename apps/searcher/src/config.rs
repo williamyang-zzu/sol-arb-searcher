@@ -6,6 +6,7 @@ use arb_contracts::ExecutionProfileId;
 #[derive(Clone, Debug)]
 pub struct SearcherConfig {
     pub rpc_url: String,
+    pub snapshot_rpc_url: String,
     pub wss_url: String,
     pub feed_bind: SocketAddr,
     pub profile_id: ExecutionProfileId,
@@ -17,6 +18,7 @@ pub struct SearcherConfig {
     pub score_movement_weight: i128,
     pub score_fee_weight: i128,
     pub rpc_timeout: Duration,
+    pub snapshot_rpc_timeout: Duration,
 }
 
 impl SearcherConfig {
@@ -28,6 +30,10 @@ impl SearcherConfig {
     /// or violates a feed/timing/ranking invariant.
     pub fn from_env() -> Result<Self> {
         let rpc_url = required("SEARCHER_RPC_URL")?;
+        let snapshot_rpc_url = env::var("SEARCHER_SNAPSHOT_RPC_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| rpc_url.clone());
         let wss_url = required("SEARCHER_WSS_URL")?;
         let feed_bind: SocketAddr = parse("CANDIDATE_FEED_BIND", "127.0.0.1:50051")?;
         if !feed_bind.ip().is_loopback()
@@ -42,8 +48,13 @@ impl SearcherConfig {
         let candidate_ttl_slots = parse("SEARCHER_CANDIDATE_TTL_SLOTS", "32")?;
         let activity_window = Duration::from_secs(parse("SEARCHER_ACTIVITY_WINDOW_SECS", "120")?);
         let rpc_timeout = Duration::from_millis(parse("SEARCHER_RPC_TIMEOUT_MS", "15000")?);
+        let snapshot_rpc_timeout =
+            Duration::from_millis(parse("SEARCHER_SNAPSHOT_RPC_TIMEOUT_MS", "60000")?);
         if candidate_ttl_slots == 0 || activity_window.is_zero() || rpc_timeout.is_zero() {
             bail!("searcher TTL and timing intervals must be greater than zero");
+        }
+        if snapshot_rpc_timeout < rpc_timeout || snapshot_rpc_timeout > Duration::from_secs(300) {
+            bail!("SEARCHER_SNAPSHOT_RPC_TIMEOUT_MS must be at least the ordinary RPC timeout and at most 300000");
         }
         let score_activity_weight = required_parse("SEARCHER_SCORE_ACTIVITY_WEIGHT")?;
         let score_movement_weight = required_parse("SEARCHER_SCORE_MOVEMENT_WEIGHT")?;
@@ -56,6 +67,7 @@ impl SearcherConfig {
         }
         Ok(Self {
             rpc_url,
+            snapshot_rpc_url,
             wss_url,
             feed_bind,
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),
@@ -67,6 +79,7 @@ impl SearcherConfig {
             score_movement_weight,
             score_fee_weight,
             rpc_timeout,
+            snapshot_rpc_timeout,
         })
     }
 }

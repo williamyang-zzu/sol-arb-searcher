@@ -8,7 +8,7 @@ use std::{
 
 use arb_contracts::{Address, CandidateKey, MarketExecutionContext};
 use arb_protocol_adapters::{
-    meteora::{BinArraySnapshot, BitmapExtensionSnapshot, MeteoraPairSnapshot},
+    meteora::{self, BinArraySnapshot, BitmapExtensionSnapshot, MeteoraPairSnapshot},
     pump::{PumpGlobalSnapshot, PumpPoolSnapshot},
     token,
 };
@@ -375,7 +375,7 @@ impl PoolRegistry {
 
     fn select_bin_arrays(&self, pair: Address, active_id: i32) -> Option<Vec<Address>> {
         let arrays = self.bin_arrays.get(&pair)?;
-        let active_index = i64::from(active_id).div_euclid(70);
+        let active_index = meteora::bin_array_index(active_id);
         let mut selected = Vec::with_capacity(4);
         for delta in [0_i64, -1, 1, -2, 2] {
             if let Some(array) = arrays.get(&active_index.saturating_add(delta)) {

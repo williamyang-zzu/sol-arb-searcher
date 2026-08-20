@@ -57,6 +57,7 @@ name = "arb-protocol-adapters"
 version = "0.1.0"
 dependencies = [
  "arb-contracts",
+ "solana-pubkey",
  "thiserror",
 ]
 

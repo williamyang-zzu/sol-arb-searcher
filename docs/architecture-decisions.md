@@ -246,6 +246,27 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   permissions; it excludes endpoints, wallet paths, account lists, raw logs,
   and candidate strategy metadata.
 
+## ADR-022: Reconcile a complete pool directory behind a subscription-first fence
+
+- Status: accepted
+- Decision: Searcher must confirm its account/log subscriptions before an RPC
+  cold-start or gap-recovery snapshot begins. Reconciliation enumerates Pump
+  Pool and Meteora Pair accounts with pinned discriminator filters, joins them
+  by WSOL target mint, and fetches token owners plus only matched pairs' active
+  BinArray/Bitmap support accounts. WSS account updates received during the
+  snapshot are coalesced in a bounded buffer and replayed afterward; the
+  registry remains non-publishable until this completes.
+- Rationale: subscriptions deliver changes, not a complete pre-existing market
+  directory. Waiting for both sides of a route to change after startup makes
+  discovery nondeterministic, while downloading every DLMM BinArray globally
+  is unnecessarily expensive.
+- Consequence: each snapshot is fenced by a minimum context slot, RPC snapshot
+  records use sequence zero so same-slot WSS updates win, buffer overflow or a
+  stream gap invalidates the generation, and recovery replaces rather than
+  appends to the prior registry before replaying live updates. Directory reads
+  may use an explicitly configured snapshot RPC; failure remains fail-closed
+  and never causes an implicit provider switch.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

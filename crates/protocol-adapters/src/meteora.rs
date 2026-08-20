@@ -3,6 +3,7 @@
 use std::str::FromStr;
 
 use arb_contracts::Address;
+use solana_pubkey::Pubkey;
 use thiserror::Error;
 
 use crate::AccountSnapshot;
@@ -10,8 +11,12 @@ use crate::AccountSnapshot;
 pub const LB_PAIR_DISCRIMINATOR: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 pub const BIN_ARRAY_DISCRIMINATOR: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
 pub const BITMAP_EXTENSION_DISCRIMINATOR: [u8; 8] = [80, 111, 124, 113, 55, 237, 18, 5];
-const TOKEN_X_OFFSET: usize = 88;
-const TOKEN_Y_OFFSET: usize = 120;
+pub const LB_PAIR_PREFIX_LEN: usize = 584;
+pub const BIN_ARRAY_PREFIX_LEN: usize = 56;
+pub const BITMAP_EXTENSION_PREFIX_LEN: usize = 40;
+pub const BINS_PER_ARRAY: i32 = 70;
+pub const LB_PAIR_TOKEN_X_OFFSET: usize = 88;
+pub const LB_PAIR_TOKEN_Y_OFFSET: usize = 120;
 const RESERVE_X_OFFSET: usize = 152;
 const RESERVE_Y_OFFSET: usize = 184;
 const ORACLE_OFFSET: usize = 552;
@@ -30,6 +35,34 @@ const MAX_FEE_RATE: u128 = 100_000_000;
 pub fn program_id() -> Address {
     Address::from_str("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo")
         .expect("hard-coded Meteora program id must be valid")
+}
+
+#[must_use]
+pub fn bin_array_index(bin_id: i32) -> i64 {
+    i64::from(bin_id).div_euclid(i64::from(BINS_PER_ARRAY))
+}
+
+#[must_use]
+pub fn bin_array_address(pair: Address, index: i64) -> Address {
+    let program = Pubkey::new_from_array(program_id().to_bytes());
+    let pair = Pubkey::new_from_array(pair.to_bytes());
+    let index = index.to_le_bytes();
+    Address::new(
+        Pubkey::find_program_address(&[b"bin_array", pair.as_ref(), &index], &program)
+            .0
+            .to_bytes(),
+    )
+}
+
+#[must_use]
+pub fn bitmap_extension_address(pair: Address) -> Address {
+    let program = Pubkey::new_from_array(program_id().to_bytes());
+    let pair = Pubkey::new_from_array(pair.to_bytes());
+    Address::new(
+        Pubkey::find_program_address(&[b"bitmap", pair.as_ref()], &program)
+            .0
+            .to_bytes(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,8 +171,8 @@ pub fn parse_pair(account: &AccountSnapshot) -> Result<MeteoraPairSnapshot, Mete
         address: account.address,
         slot: account.slot,
         local_sequence: account.local_sequence,
-        token_x_mint: read_address(&account.data, TOKEN_X_OFFSET)?,
-        token_y_mint: read_address(&account.data, TOKEN_Y_OFFSET)?,
+        token_x_mint: read_address(&account.data, LB_PAIR_TOKEN_X_OFFSET)?,
+        token_y_mint: read_address(&account.data, LB_PAIR_TOKEN_Y_OFFSET)?,
         reserve_x: read_address(&account.data, RESERVE_X_OFFSET)?,
         reserve_y: read_address(&account.data, RESERVE_Y_OFFSET)?,
         oracle: read_address(&account.data, ORACLE_OFFSET)?,
@@ -301,5 +334,15 @@ mod tests {
         data[8..40].copy_from_slice(&[6; 32]);
         let parsed = parse_bitmap_extension(&account(data)).expect("fixture must parse");
         assert_eq!(parsed.lb_pair, Address::new([6; 32]));
+    }
+
+    #[test]
+    fn derives_distinct_pinned_pair_support_accounts() {
+        let pair = Address::new([7; 32]);
+        assert_ne!(bin_array_address(pair, -1), bin_array_address(pair, 0));
+        assert_ne!(bin_array_address(pair, 0), bitmap_extension_address(pair));
+        assert_eq!(bin_array_index(-1), -1);
+        assert_eq!(bin_array_index(69), 0);
+        assert_eq!(bin_array_index(70), 1);
     }
 }

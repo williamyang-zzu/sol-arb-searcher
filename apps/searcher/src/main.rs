@@ -13,6 +13,7 @@ use sol_arb_searcher::{
     ingestion::{ChainEvent, HeliusSlotSource, HeliusWssSource},
     pool_registry::{PoolRegistry, RegistryHealth},
     publisher::CandidatePublisher,
+    recovery::RecoveryBuffer,
     rpc::{ReconciliationSnapshot, RpcReconciler},
 };
 use tokio::sync::{mpsc, watch};
@@ -65,15 +66,22 @@ async fn main() -> Result<()> {
         slot_source.run(slot_sender).await;
     });
 
-    let reconciler = RpcReconciler::new(config.rpc_url.clone(), config.rpc_timeout)?;
+    let reconciler = RpcReconciler::new(
+        config.rpc_url.clone(),
+        config.snapshot_rpc_url.clone(),
+        config.rpc_timeout,
+        config.snapshot_rpc_timeout,
+    )?;
     let (sender, mut receiver) = mpsc::channel(config.event_channel_capacity);
     let source = HeliusWssSource::new(config.wss_url.clone());
     let ingestion_sender = sender.clone();
+    let (wss_ready_sender, mut wss_ready_receiver) = watch::channel(false);
     tokio::spawn(async move {
-        if let Err(error) = source.run(ingestion_sender).await {
+        if let Err(error) = source.run(ingestion_sender, wss_ready_sender).await {
             tracing::error!(error = %error, "chain ingestion stopped");
         }
     });
+    wait_for_wss_ready(&mut wss_ready_receiver).await?;
 
     let mut registry = PoolRegistry::default();
     let mut ranked = RankedCandidateSet::new(
@@ -86,10 +94,12 @@ async fn main() -> Result<()> {
             fees: config.score_fee_weight,
         },
     );
-    registry.set_health(RegistryHealth::Synced);
+    registry.set_health(RegistryHealth::Recovering);
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
     let mut recovery_generation = 0_u64;
     let mut recovery_active = true;
+    let mut recovery_needed = false;
+    let mut recovery_buffer = RecoveryBuffer::new(config.event_channel_capacity);
     spawn_recovery(
         reconciler.clone(),
         recovery_sender.clone(),
@@ -110,21 +120,74 @@ async fn main() -> Result<()> {
                 }
                 registry.observe_slot(*slot_receiver.borrow_and_update());
             }
-            recovery = recovery_receiver.recv(), if recovery_active => {
-                let Some((generation, snapshot)) = recovery else {
+            changed = wss_ready_receiver.changed() => {
+                if changed.is_err() {
                     break;
-                };
-                recovery_active = false;
-                if generation == recovery_generation {
-                    apply_reconciliation(&mut registry, snapshot, unix_ms()?);
-                    registry.set_health(RegistryHealth::Synced);
-                } else {
+                }
+                if *wss_ready_receiver.borrow_and_update()
+                    && recovery_needed
+                    && !recovery_active
+                {
                     spawn_recovery(
                         reconciler.clone(),
                         recovery_sender.clone(),
                         recovery_generation,
                     );
                     recovery_active = true;
+                    recovery_needed = false;
+                }
+            }
+            recovery = recovery_receiver.recv(), if recovery_active => {
+                let Some((generation, snapshot)) = recovery else {
+                    break;
+                };
+                recovery_active = false;
+                if generation == recovery_generation {
+                    if !*wss_ready_receiver.borrow() {
+                        recovery_needed = true;
+                        continue;
+                    }
+                    let recovery_diagnostics = snapshot.diagnostics;
+                    apply_reconciliation(&mut registry, snapshot, unix_ms()?);
+                    let buffered_updates = recovery_buffer.len();
+                    let (accounts, token_programs) = recovery_buffer.take();
+                    let event_time = unix_ms()?;
+                    for account in accounts {
+                        apply_account_update(
+                            &account,
+                            event_time,
+                            &mut registry,
+                            &mut ingestion_diagnostics,
+                            &reconciler,
+                            &sender,
+                        );
+                    }
+                    for (mint, program) in token_programs {
+                        registry.set_token_program(mint, program);
+                    }
+                    registry.set_health(RegistryHealth::Synced);
+                    recovery_needed = false;
+                    tracing::info!(
+                        context_slot = registry.latest_slot(),
+                        pump_pools = recovery_diagnostics.pump_pools,
+                        meteora_pairs = recovery_diagnostics.meteora_pairs,
+                        matched_mints = recovery_diagnostics.matched_mints,
+                        matched_pairs = recovery_diagnostics.matched_pairs,
+                        support_accounts_requested = recovery_diagnostics.support_accounts,
+                        buffered_updates,
+                        "searcher cold-start reconciliation completed"
+                    );
+                } else {
+                    recovery_needed = true;
+                    if *wss_ready_receiver.borrow() {
+                        spawn_recovery(
+                            reconciler.clone(),
+                            recovery_sender.clone(),
+                            recovery_generation,
+                        );
+                        recovery_active = true;
+                        recovery_needed = false;
+                    }
                     continue;
                 }
             }
@@ -133,65 +196,78 @@ async fn main() -> Result<()> {
                     break;
                 };
                 let event_time = unix_ms()?;
-                match event {
-                    ChainEvent::Account(account) if account.owner == pump::program_id() => {
-                        if let Ok(pool) = pump::parse_pool(&account) {
-                            ingestion_diagnostics.pump_pools =
-                                ingestion_diagnostics.pump_pools.saturating_add(1);
-                            let mint = pool.base_mint;
-                            registry.upsert_pump(pool, event_time);
-                            if !registry.has_token_program(mint) {
-                                let reconciler = reconciler.clone();
-                                let sender = sender.clone();
-                                tokio::spawn(async move {
-                                    let event = match reconciler.account_owner(mint).await {
-                                        Ok(Some(program)) => ChainEvent::TokenProgram { mint, program },
-                                        Ok(None) => ChainEvent::TokenProgramOwnerMissing,
-                                        Err(_) => ChainEvent::TokenProgramLookupFailed,
-                                    };
-                                    let _ = sender.send(event).await;
-                                });
-                            }
-                        } else if let Ok(global) = pump::parse_global_config(&account) {
-                            ingestion_diagnostics.pump_globals =
-                                ingestion_diagnostics.pump_globals.saturating_add(1);
-                            registry.set_pump_global(global);
-                        } else {
-                            ingestion_diagnostics.pump_unrecognized =
-                                ingestion_diagnostics.pump_unrecognized.saturating_add(1);
+                if recovery_active || recovery_needed {
+                    let buffered = match event {
+                        ChainEvent::Account(account) => recovery_buffer.insert_account(account),
+                        ChainEvent::TokenProgram { mint, program } => {
+                            recovery_buffer.insert_token_program(mint, program)
                         }
-                    }
-                    ChainEvent::Account(account) if account.owner == meteora::program_id() => {
-                        if let Ok(pair) = meteora::parse_pair(&account) {
-                            ingestion_diagnostics.meteora_pairs =
-                                ingestion_diagnostics.meteora_pairs.saturating_add(1);
-                            registry.upsert_meteora(pair, event_time);
-                        } else if let Ok(array) = meteora::parse_bin_array(&account) {
-                            ingestion_diagnostics.meteora_bin_arrays =
-                                ingestion_diagnostics.meteora_bin_arrays.saturating_add(1);
-                            registry.upsert_bin_array(array);
-                        } else if let Ok(bitmap) = meteora::parse_bitmap_extension(&account) {
-                            ingestion_diagnostics.meteora_bitmaps =
-                                ingestion_diagnostics.meteora_bitmaps.saturating_add(1);
-                            registry.upsert_bitmap_extension(bitmap);
-                        } else {
-                            ingestion_diagnostics.meteora_unrecognized =
-                                ingestion_diagnostics.meteora_unrecognized.saturating_add(1);
+                        ChainEvent::Activity { slot, signature, program } => {
+                            registry.observe_slot(slot);
+                            drop((signature, program));
+                            true
                         }
-                    }
-                    ChainEvent::GapDetected => {
-                        ingestion_diagnostics.gaps = ingestion_diagnostics.gaps.saturating_add(1);
+                        ChainEvent::GapDetected => {
+                            ingestion_diagnostics.gaps =
+                                ingestion_diagnostics.gaps.saturating_add(1);
+                            false
+                        }
+                        ChainEvent::TokenProgramLookupFailed => {
+                            ingestion_diagnostics.token_owner_lookup_failed = ingestion_diagnostics
+                                .token_owner_lookup_failed
+                                .saturating_add(1);
+                            true
+                        }
+                        ChainEvent::TokenProgramOwnerMissing => {
+                            ingestion_diagnostics.token_owner_missing = ingestion_diagnostics
+                                .token_owner_missing
+                                .saturating_add(1);
+                            true
+                        }
+                    };
+                    if !buffered {
                         recovery_generation = recovery_generation.saturating_add(1);
-                        registry.set_health(RegistryHealth::Degraded);
-                        publisher.clear();
+                        recovery_needed = true;
+                        recovery_buffer.clear();
                         registry.set_health(RegistryHealth::Recovering);
-                        if !recovery_active {
+                        publisher.clear();
+                        if !recovery_active && *wss_ready_receiver.borrow() {
                             spawn_recovery(
                                 reconciler.clone(),
                                 recovery_sender.clone(),
                                 recovery_generation,
                             );
                             recovery_active = true;
+                            recovery_needed = false;
+                        }
+                    }
+                    continue;
+                }
+                match event {
+                    ChainEvent::Account(account) => apply_account_update(
+                        &account,
+                        event_time,
+                        &mut registry,
+                        &mut ingestion_diagnostics,
+                        &reconciler,
+                        &sender,
+                    ),
+                    ChainEvent::GapDetected => {
+                        ingestion_diagnostics.gaps = ingestion_diagnostics.gaps.saturating_add(1);
+                        recovery_generation = recovery_generation.saturating_add(1);
+                        registry.set_health(RegistryHealth::Degraded);
+                        publisher.clear();
+                        registry.set_health(RegistryHealth::Recovering);
+                        recovery_buffer.clear();
+                        recovery_needed = true;
+                        if !recovery_active && *wss_ready_receiver.borrow() {
+                            spawn_recovery(
+                                reconciler.clone(),
+                                recovery_sender.clone(),
+                                recovery_generation,
+                            );
+                            recovery_active = true;
+                            recovery_needed = false;
                         }
                         continue;
                     }
@@ -220,7 +296,6 @@ async fn main() -> Result<()> {
                         // liveness/slot observations without transaction fetches here.
                         drop((signature, program));
                     }
-                    ChainEvent::Account(_) => {}
                 }
             }
         }
@@ -275,6 +350,7 @@ async fn main() -> Result<()> {
                     token_owner_lookup_failed = ingestion_diagnostics.token_owner_lookup_failed,
                     token_owner_missing = ingestion_diagnostics.token_owner_missing,
                     stream_gaps = ingestion_diagnostics.gaps,
+                    recovery_buffered_updates = recovery_buffer.len(),
                     "searcher candidate pipeline has no publishable candidate"
                 );
             }
@@ -286,6 +362,63 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn wait_for_wss_ready(receiver: &mut watch::Receiver<bool>) -> Result<()> {
+    while !*receiver.borrow_and_update() {
+        receiver
+            .changed()
+            .await
+            .context("WSS readiness channel closed before subscriptions were acknowledged")?;
+    }
+    Ok(())
+}
+
+fn apply_account_update(
+    account: &arb_protocol_adapters::AccountSnapshot,
+    event_time: u64,
+    registry: &mut PoolRegistry,
+    diagnostics: &mut IngestionDiagnostics,
+    reconciler: &RpcReconciler,
+    sender: &mpsc::Sender<ChainEvent>,
+) {
+    if account.owner == pump::program_id() {
+        if let Ok(pool) = pump::parse_pool(account) {
+            diagnostics.pump_pools = diagnostics.pump_pools.saturating_add(1);
+            let mint = pool.base_mint;
+            registry.upsert_pump(pool, event_time);
+            if !registry.has_token_program(mint) {
+                let reconciler = reconciler.clone();
+                let sender = sender.clone();
+                tokio::spawn(async move {
+                    let event = match reconciler.account_owner(mint).await {
+                        Ok(Some(program)) => ChainEvent::TokenProgram { mint, program },
+                        Ok(None) => ChainEvent::TokenProgramOwnerMissing,
+                        Err(_) => ChainEvent::TokenProgramLookupFailed,
+                    };
+                    let _ = sender.send(event).await;
+                });
+            }
+        } else if let Ok(global) = pump::parse_global_config(account) {
+            diagnostics.pump_globals = diagnostics.pump_globals.saturating_add(1);
+            registry.set_pump_global(global);
+        } else {
+            diagnostics.pump_unrecognized = diagnostics.pump_unrecognized.saturating_add(1);
+        }
+    } else if account.owner == meteora::program_id() {
+        if let Ok(pair) = meteora::parse_pair(account) {
+            diagnostics.meteora_pairs = diagnostics.meteora_pairs.saturating_add(1);
+            registry.upsert_meteora(pair, event_time);
+        } else if let Ok(array) = meteora::parse_bin_array(account) {
+            diagnostics.meteora_bin_arrays = diagnostics.meteora_bin_arrays.saturating_add(1);
+            registry.upsert_bin_array(array);
+        } else if let Ok(bitmap) = meteora::parse_bitmap_extension(account) {
+            diagnostics.meteora_bitmaps = diagnostics.meteora_bitmaps.saturating_add(1);
+            registry.upsert_bitmap_extension(bitmap);
+        } else {
+            diagnostics.meteora_unrecognized = diagnostics.meteora_unrecognized.saturating_add(1);
+        }
+    }
 }
 
 fn spawn_recovery(
@@ -318,27 +451,37 @@ fn apply_reconciliation(
     snapshot: ReconciliationSnapshot,
     now_ms: u64,
 ) {
-    registry.observe_slot(snapshot.context_slot);
-    for account in snapshot.accounts {
+    let ReconciliationSnapshot {
+        accounts,
+        mint_owners,
+        context_slot,
+        diagnostics: _,
+    } = snapshot;
+    let latest_slot = registry.latest_slot().max(context_slot);
+    let mut rebuilt = PoolRegistry::default();
+    rebuilt.set_health(RegistryHealth::Recovering);
+    rebuilt.observe_slot(latest_slot);
+    for account in accounts {
         if account.owner == pump::program_id() {
             if let Ok(pool) = pump::parse_pool(&account) {
-                registry.upsert_pump(pool, now_ms);
+                rebuilt.upsert_pump(pool, now_ms);
             } else if let Ok(global) = pump::parse_global_config(&account) {
-                registry.set_pump_global(global);
+                rebuilt.set_pump_global(global);
             }
         } else if account.owner == meteora::program_id() {
             if let Ok(pair) = meteora::parse_pair(&account) {
-                registry.upsert_meteora(pair, now_ms);
+                rebuilt.upsert_meteora(pair, now_ms);
             } else if let Ok(array) = meteora::parse_bin_array(&account) {
-                registry.upsert_bin_array(array);
+                rebuilt.upsert_bin_array(array);
             } else if let Ok(bitmap) = meteora::parse_bitmap_extension(&account) {
-                registry.upsert_bitmap_extension(bitmap);
+                rebuilt.upsert_bitmap_extension(bitmap);
             }
         }
     }
-    for (mint, program) in snapshot.mint_owners {
-        registry.set_token_program(mint, program);
+    for (mint, program) in mint_owners {
+        rebuilt.set_token_program(mint, program);
     }
+    *registry = rebuilt;
 }
 
 fn unix_ms() -> Result<u64> {

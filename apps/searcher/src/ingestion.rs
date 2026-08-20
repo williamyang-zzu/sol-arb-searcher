@@ -1,6 +1,7 @@
 //! Receives public-chain updates and normalizes their provenance.
 
 use std::{
+    collections::BTreeSet,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -109,12 +110,18 @@ impl HeliusWssSource {
     ///
     /// Returns an error only when the local normalized-event pipeline cannot
     /// continue; endpoint-bearing transport errors are redacted internally.
-    pub async fn run(&self, sender: mpsc::Sender<ChainEvent>) -> Result<()> {
+    pub async fn run(
+        &self,
+        sender: mpsc::Sender<ChainEvent>,
+        ready: watch::Sender<bool>,
+    ) -> Result<()> {
         let mut reconnect_delay = Duration::from_millis(250);
         loop {
-            match self.run_connection(&sender).await {
+            ready.send_replace(false);
+            match self.run_connection(&sender, &ready).await {
                 Ok(()) => return Ok(()),
                 Err(error) => {
+                    ready.send_replace(false);
                     tracing::warn!(error = %sanitize_error(&error), "WSS stream disconnected");
                     if sender.send(ChainEvent::GapDetected).await.is_err() {
                         return Ok(());
@@ -126,7 +133,11 @@ impl HeliusWssSource {
         }
     }
 
-    async fn run_connection(&self, sender: &mpsc::Sender<ChainEvent>) -> Result<()> {
+    async fn run_connection(
+        &self,
+        sender: &mpsc::Sender<ChainEvent>,
+        ready: &watch::Sender<bool>,
+    ) -> Result<()> {
         let (stream, _) = connect_async(&self.endpoint)
             .await
             .context("failed to connect to configured WSS endpoint")?;
@@ -134,9 +145,17 @@ impl HeliusWssSource {
         for request in subscription_requests() {
             sink.send(Message::Text(request.to_string().into())).await?;
         }
+        let mut acknowledgements = BTreeSet::new();
         while let Some(message) = source.next().await {
             match message? {
                 Message::Text(text) => {
+                    let value: Value = serde_json::from_str(&text)?;
+                    if let Some(id) = subscription_acknowledgement(&value) {
+                        acknowledgements.insert(id);
+                        if acknowledgements.len() == subscription_requests().len() {
+                            ready.send_replace(true);
+                        }
+                    }
                     if let Some(event) = self.parse_message(&text)? {
                         sender
                             .send(event)
@@ -223,6 +242,16 @@ impl HeliusWssSource {
     }
 }
 
+fn subscription_acknowledgement(message: &Value) -> Option<u64> {
+    if message.get("error").is_some() || !message.get("result").is_some_and(Value::is_u64) {
+        return None;
+    }
+    message
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|id| (1..=7).contains(id))
+}
+
 fn subscription_requests() -> Vec<Value> {
     let pump_discriminator = bs58::encode(pump::POOL_DISCRIMINATOR).into_string();
     let pump_global_discriminator = bs58::encode(pump::GLOBAL_CONFIG_DISCRIMINATOR).into_string();
@@ -231,11 +260,36 @@ fn subscription_requests() -> Vec<Value> {
     let meteora_bitmap_discriminator =
         bs58::encode(meteora::BITMAP_EXTENSION_DISCRIMINATOR).into_string();
     vec![
-        program_subscription(1, pump::program_id(), &pump_discriminator),
-        program_subscription(2, pump::program_id(), &pump_global_discriminator),
-        program_subscription(3, meteora::program_id(), &meteora_pair_discriminator),
-        program_subscription(4, meteora::program_id(), &meteora_bin_discriminator),
-        program_subscription(5, meteora::program_id(), &meteora_bitmap_discriminator),
+        program_subscription(
+            1,
+            pump::program_id(),
+            &pump_discriminator,
+            pump::POOL_PREFIX_LEN,
+        ),
+        program_subscription(
+            2,
+            pump::program_id(),
+            &pump_global_discriminator,
+            pump::GLOBAL_CONFIG_PREFIX_LEN,
+        ),
+        program_subscription(
+            3,
+            meteora::program_id(),
+            &meteora_pair_discriminator,
+            meteora::LB_PAIR_PREFIX_LEN,
+        ),
+        program_subscription(
+            4,
+            meteora::program_id(),
+            &meteora_bin_discriminator,
+            meteora::BIN_ARRAY_PREFIX_LEN,
+        ),
+        program_subscription(
+            5,
+            meteora::program_id(),
+            &meteora_bitmap_discriminator,
+            meteora::BITMAP_EXTENSION_PREFIX_LEN,
+        ),
         logs_subscription(6, pump::program_id()),
         logs_subscription(7, meteora::program_id()),
     ]
@@ -245,7 +299,12 @@ fn slot_subscription_request() -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"slotSubscribe"})
 }
 
-fn program_subscription(id: u64, program: Address, discriminator: &str) -> Value {
+fn program_subscription(
+    id: u64,
+    program: Address,
+    discriminator: &str,
+    prefix_len: usize,
+) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -253,6 +312,7 @@ fn program_subscription(id: u64, program: Address, discriminator: &str) -> Value
         "params": [program.to_string(), {
             "commitment": "processed",
             "encoding": "base64",
+            "dataSlice": {"offset": 0, "length": prefix_len},
             "filters": [{"memcmp": {"offset": 0, "bytes": discriminator}}]
         }]
     })
@@ -287,6 +347,18 @@ mod tests {
         assert_eq!(requests[0]["params"][0], pump::program_id().to_string());
         assert_eq!(requests[1]["params"][0], pump::program_id().to_string());
         assert_eq!(requests[2]["params"][0], meteora::program_id().to_string());
+        assert_eq!(
+            requests[0]["params"][1]["dataSlice"]["length"],
+            pump::POOL_PREFIX_LEN
+        );
+        assert_eq!(
+            requests[2]["params"][1]["dataSlice"]["length"],
+            meteora::LB_PAIR_PREFIX_LEN
+        );
+        assert_eq!(
+            requests[3]["params"][1]["dataSlice"]["length"],
+            meteora::BIN_ARRAY_PREFIX_LEN
+        );
         assert_eq!(slot_subscription_request()["method"], "slotSubscribe");
     }
 
@@ -306,5 +378,21 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "WSS subscription RPC error -32005");
         assert!(!error.to_string().contains("example.invalid"));
+    }
+
+    #[test]
+    fn accepts_only_expected_subscription_acknowledgements() {
+        assert_eq!(
+            subscription_acknowledgement(&json!({"jsonrpc":"2.0","result":99,"id":7})),
+            Some(7)
+        );
+        assert_eq!(
+            subscription_acknowledgement(&json!({"jsonrpc":"2.0","result":99,"id":8})),
+            None
+        );
+        assert_eq!(
+            subscription_acknowledgement(&json!({"jsonrpc":"2.0","error":{"code":-32005},"id":1})),
+            None
+        );
     }
 }

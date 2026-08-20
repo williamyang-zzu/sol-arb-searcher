@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 arb-contracts = { path = "../contracts" }
+solana-pubkey.workspace = true
 thiserror.workspace = true
 
 [lints]

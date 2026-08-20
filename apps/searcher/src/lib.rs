@@ -5,4 +5,5 @@ pub mod config;
 pub mod ingestion;
 pub mod pool_registry;
 pub mod publisher;
+pub mod recovery;
 pub mod rpc;

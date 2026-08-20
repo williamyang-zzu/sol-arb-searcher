@@ -9,8 +9,10 @@ use crate::AccountSnapshot;
 
 pub const POOL_DISCRIMINATOR: [u8; 8] = [241, 154, 109, 4, 17, 177, 109, 188];
 pub const GLOBAL_CONFIG_DISCRIMINATOR: [u8; 8] = [149, 8, 156, 202, 160, 252, 176, 217];
+pub const POOL_PREFIX_LEN: usize = 261;
+pub const GLOBAL_CONFIG_PREFIX_LEN: usize = 675;
 const BASE_MINT_OFFSET: usize = 43;
-const QUOTE_MINT_OFFSET: usize = 75;
+pub const POOL_QUOTE_MINT_OFFSET: usize = 75;
 const BASE_VAULT_OFFSET: usize = 139;
 const QUOTE_VAULT_OFFSET: usize = 171;
 const COIN_CREATOR_OFFSET: usize = 211;
@@ -90,7 +92,7 @@ pub fn parse_pool(account: &AccountSnapshot) -> Result<PumpPoolSnapshot, PumpDec
         slot: account.slot,
         local_sequence: account.local_sequence,
         base_mint: read_address(&account.data, BASE_MINT_OFFSET)?,
-        quote_mint: read_address(&account.data, QUOTE_MINT_OFFSET)?,
+        quote_mint: read_address(&account.data, POOL_QUOTE_MINT_OFFSET)?,
         base_vault: read_address(&account.data, BASE_VAULT_OFFSET)?,
         quote_vault: read_address(&account.data, QUOTE_VAULT_OFFSET)?,
         coin_creator: read_address(&account.data, COIN_CREATOR_OFFSET)?,
@@ -206,10 +208,10 @@ mod tests {
 
     #[test]
     fn parses_pinned_pool_prefix_and_cashback() {
-        let mut data = vec![0; VIRTUAL_QUOTE_RESERVES_OFFSET + 16];
+        let mut data = vec![0; POOL_PREFIX_LEN];
         data[..8].copy_from_slice(&POOL_DISCRIMINATOR);
         put_address(&mut data, BASE_MINT_OFFSET, 1);
-        put_address(&mut data, QUOTE_MINT_OFFSET, 2);
+        put_address(&mut data, POOL_QUOTE_MINT_OFFSET, 2);
         put_address(&mut data, BASE_VAULT_OFFSET, 3);
         put_address(&mut data, QUOTE_VAULT_OFFSET, 4);
         put_address(&mut data, COIN_CREATOR_OFFSET, 5);
