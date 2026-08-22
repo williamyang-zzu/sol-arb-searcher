@@ -283,6 +283,22 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   classification. The Memo is last, so a route that rolls back before it does
   not execute the Memo; intentional multi-path delivery remains idempotent.
 
+## ADR-024: Coalesce candidate freshness updates by readiness dependencies
+
+- Status: accepted
+- Decision: Executor Client verifies trader-side account readiness by target
+  mint, token program, and cashback-account requirement. Successive candidate
+  versions with the same readiness key reuse that result and immediately
+  replace the ready candidate. If a check spans multiple feed updates, its
+  result may release only the newest candidate with the same key.
+- Rationale: Searcher freshness versions can advance every slot, faster than an
+  RPC readiness check. Coupling readiness to the version can starve updates and
+  leave an expired candidate in the send loop even while the feed is healthy.
+- Consequence: a key change, feed clear, or disconnect clears the ready state
+  before revalidation. Candidate expiry validation remains mandatory; this
+  optimization never extends validity or treats a different account dependency
+  as ready.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

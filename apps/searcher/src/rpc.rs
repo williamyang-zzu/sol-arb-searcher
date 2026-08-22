@@ -365,7 +365,12 @@ impl RpcReconciler {
             .json(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
             .send()
             .await
-            .with_context(|| format!("{method} transport failed [endpoint redacted]"))?;
+            .map_err(|error| {
+                anyhow!(
+                    "{method} transport failed ({}) [endpoint redacted]",
+                    reqwest_error_class(&error)
+                )
+            })?;
         let status = response.status();
         if !status.is_success() {
             return Err(anyhow!("{method} returned HTTP {status}"));
@@ -384,6 +389,26 @@ impl RpcReconciler {
         body.get("result")
             .cloned()
             .ok_or_else(|| anyhow!("{method} response is missing result"))
+    }
+}
+
+fn reqwest_error_class(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_builder() {
+        "request-builder"
+    } else if error.is_redirect() {
+        "redirect"
+    } else if error.is_body() {
+        "request-body"
+    } else if error.is_decode() {
+        "response-decode"
+    } else if error.is_request() {
+        "request"
+    } else {
+        "unknown"
     }
 }
 

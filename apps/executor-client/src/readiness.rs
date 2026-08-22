@@ -6,6 +6,7 @@ use solana_pubkey::Pubkey;
 use tokio::sync::watch;
 
 use crate::broadcaster::RpcTransport;
+use crate::candidate_readiness::{latest_with_key, CandidateReadinessKey};
 
 /// Freezes the first candidate and checks its user token accounts without
 /// creating or modifying anything.
@@ -40,8 +41,10 @@ pub async fn run(
     trader: Pubkey,
     skip_account_checks: bool,
 ) {
+    let mut ready_key = None;
     while candidate_receiver.changed().await.is_ok() {
         let Some(candidate) = candidate_receiver.borrow().clone() else {
+            ready_key = None;
             ready_sender.send_replace(None);
             continue;
         };
@@ -49,15 +52,27 @@ pub async fn run(
             ready_sender.send_replace(Some(candidate));
             continue;
         }
+        let key = CandidateReadinessKey::from_candidate(&candidate);
+        if ready_key == Some(key) {
+            ready_sender.send_replace(Some(candidate));
+            continue;
+        }
+
+        ready_sender.send_replace(None);
         match candidate_accounts_exist(&transport, trader, &candidate).await {
             Ok(true) => {
-                ready_sender.send_replace(Some(candidate));
+                if let Some(latest) = latest_with_key(&candidate_receiver, key) {
+                    ready_key = Some(key);
+                    ready_sender.send_replace(Some(latest));
+                }
             }
             Ok(false) => {
+                ready_key = None;
                 ready_sender.send_replace(None);
                 tracing::warn!("candidate skipped because required token accounts are not ready");
             }
             Err(error) => {
+                ready_key = None;
                 ready_sender.send_replace(None);
                 tracing::warn!(error = %error, "candidate account-readiness check failed");
             }

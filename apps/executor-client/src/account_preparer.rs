@@ -19,6 +19,7 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     broadcaster::{RpcTransport, SignatureOutcome, TokenAccountSnapshot},
+    candidate_readiness::{latest_with_key, CandidateReadinessKey},
     signer::SigningKey,
     startup_retry,
     transaction_builder::build_and_sign_instructions,
@@ -543,27 +544,40 @@ pub async fn run<B: AtaBackend>(
     ready_sender: watch::Sender<Option<CandidateUpdate>>,
     mut preparer: AccountPreparer<B>,
 ) {
+    let mut ready_key = None;
     while candidate_receiver.changed().await.is_ok() {
         let Some(candidate) = candidate_receiver.borrow().clone() else {
+            ready_key = None;
             ready_sender.send_replace(None);
             continue;
         };
-        let identity = (candidate.candidate_id, candidate.candidate_version);
+        let key = CandidateReadinessKey::from_candidate(&candidate);
+        if ready_key == Some(key) {
+            ready_sender.send_replace(Some(candidate));
+            continue;
+        }
+
+        // Never leave a previously ready, different target available while its
+        // replacement is still being inspected or created.
+        ready_sender.send_replace(None);
         let now_ms = unix_ms();
         match preparer.prepare(&candidate, now_ms).await {
-            Ok(true)
-                if candidate_receiver.borrow().as_ref().is_some_and(|current| {
-                    (current.candidate_id, current.candidate_version) == identity
-                }) =>
-            {
-                ready_sender.send_replace(Some(candidate));
+            Ok(true) => {
+                // Candidate versions can advance every slot while RPC checks
+                // are in flight. Publish the newest version when it has the
+                // exact prerequisites that were just verified.
+                if let Some(latest) = latest_with_key(&candidate_receiver, key) {
+                    ready_key = Some(key);
+                    ready_sender.send_replace(Some(latest));
+                }
             }
-            Ok(true) => {}
             Ok(false) => {
+                ready_key = None;
                 ready_sender.send_replace(None);
                 tracing::warn!("candidate suppressed because a non-ATA prerequisite is missing");
             }
             Err(error) => {
+                ready_key = None;
                 ready_sender.send_replace(None);
                 tracing::warn!(error = %error, "candidate account preparation failed");
             }
@@ -647,7 +661,10 @@ fn unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
 
     use arb_contracts::{
         Address, CandidateKey, ExecutionProfileId, MarketExecutionContext, SnapshotRef,
@@ -661,6 +678,7 @@ mod tests {
         generic_accounts: HashSet<Pubkey>,
         created: Vec<Pubkey>,
         closed: Vec<Pubkey>,
+        token_account_reads: usize,
     }
 
     #[derive(Clone, Default)]
@@ -673,7 +691,9 @@ mod tests {
         }
 
         async fn token_account(&self, address: Pubkey) -> Result<Option<TokenAccountSnapshot>> {
-            Ok(self.0.lock().unwrap().accounts.get(&address).copied())
+            let mut state = self.0.lock().unwrap();
+            state.token_account_reads = state.token_account_reads.saturating_add(1);
+            Ok(state.accounts.get(&address).copied())
         }
 
         async fn create_idempotent(&self, spec: AtaSpec) -> Result<()> {
@@ -697,6 +717,48 @@ mod tests {
             state.closed.push(spec.address);
             state.accounts.remove(&spec.address);
             Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct GatedBackend {
+        inner: FakeBackend,
+        permits: Arc<tokio::sync::Semaphore>,
+        first_read: Arc<tokio::sync::Notify>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Default for GatedBackend {
+        fn default() -> Self {
+            Self {
+                inner: FakeBackend::default(),
+                permits: Arc::new(tokio::sync::Semaphore::new(0)),
+                first_read: Arc::new(tokio::sync::Notify::new()),
+                reads: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AtaBackend for GatedBackend {
+        async fn account_exists(&self, address: Pubkey) -> Result<bool> {
+            self.inner.account_exists(address).await
+        }
+
+        async fn token_account(&self, address: Pubkey) -> Result<Option<TokenAccountSnapshot>> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.first_read.notify_one();
+            }
+            self.permits.acquire().await.unwrap().forget();
+            self.inner.token_account(address).await
+        }
+
+        async fn create_idempotent(&self, spec: AtaSpec) -> Result<()> {
+            self.inner.create_idempotent(spec).await
+        }
+
+        async fn close(&self, spec: AtaSpec, destination: Pubkey) -> Result<()> {
+            self.inner.close(spec, destination).await
         }
     }
 
@@ -752,6 +814,77 @@ mod tests {
         assert!(preparer.prepare(&candidate, 2).await.unwrap());
         assert_eq!(preparer.target_count(), 1);
         assert_eq!(backend.0.lock().unwrap().created.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn in_flight_preparation_releases_the_latest_compatible_version() {
+        let backend = GatedBackend::default();
+        let trader = Pubkey::new_unique();
+        let preparer = AccountPreparer::new(backend.clone(), trader, 50, Duration::ZERO).unwrap();
+        let (candidate_sender, candidate_receiver) = watch::channel(None);
+        let (ready_sender, mut ready_receiver) = watch::channel(None);
+        let task = tokio::spawn(run(candidate_receiver, ready_sender, preparer));
+
+        let first = candidate(1, false);
+        let started = backend.first_read.notified();
+        candidate_sender.send_replace(Some(first.clone()));
+        tokio::time::timeout(Duration::from_secs(1), started)
+            .await
+            .unwrap();
+
+        let mut latest = first;
+        latest.candidate_version = 2;
+        latest.snapshot.source_slot = 101;
+        latest.snapshot.version = 2;
+        latest.valid_until_slot = 133;
+        candidate_sender.send_replace(Some(latest.clone()));
+
+        // A fresh candidate requires four token-account reads on its first
+        // preparation. No permits remain for a second full preparation.
+        backend.permits.add_permits(4);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                ready_receiver.changed().await.unwrap();
+                if ready_receiver.borrow().is_some() {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(ready_receiver.borrow().as_ref(), Some(&latest));
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 4);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn feed_clear_invalidates_the_fast_readiness_path() {
+        let backend = FakeBackend::default();
+        let trader = Pubkey::new_unique();
+        let preparer = AccountPreparer::new(backend.clone(), trader, 50, Duration::ZERO).unwrap();
+        let (candidate_sender, candidate_receiver) = watch::channel(None);
+        let (ready_sender, mut ready_receiver) = watch::channel(None);
+        let task = tokio::spawn(run(candidate_receiver, ready_sender, preparer));
+        let candidate = candidate(1, false);
+
+        candidate_sender.send_replace(Some(candidate.clone()));
+        while ready_receiver.borrow().is_none() {
+            ready_receiver.changed().await.unwrap();
+        }
+        let first_reads = backend.0.lock().unwrap().token_account_reads;
+
+        candidate_sender.send_replace(None);
+        while ready_receiver.borrow().is_some() {
+            ready_receiver.changed().await.unwrap();
+        }
+        candidate_sender.send_replace(Some(candidate));
+        while ready_receiver.borrow().is_none() {
+            ready_receiver.changed().await.unwrap();
+        }
+
+        assert!(backend.0.lock().unwrap().token_account_reads > first_reads);
+        task.abort();
     }
 
     #[test]
