@@ -2,9 +2,11 @@
 
 use arb_contracts::{CandidateUpdate, ExecutionMode};
 use arb_executor_program_client::{
+    accounts::ProgramIds,
     instruction::ExecutionArgs,
     transaction::{RouteBuildError, RouteRequest},
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_hash::Hash;
 use solana_instruction::Instruction;
@@ -28,6 +30,21 @@ pub struct BlockhashSnapshot {
 pub struct EnvelopeConfig {
     pub compute_unit_limit: u32,
     pub compute_unit_price_micro_lamports: u64,
+    pub submission_nonce: SubmissionNonce,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubmissionNonce(u128);
+
+impl SubmissionNonce {
+    #[must_use]
+    pub const fn new(value: u128) -> Self {
+        Self(value)
+    }
+
+    fn memo_bytes(self) -> Vec<u8> {
+        URL_SAFE_NO_PAD.encode(self.0.to_le_bytes()).into_bytes()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +84,11 @@ pub fn build_and_sign(
         ),
         ComputeBudgetInstruction::set_compute_unit_limit(envelope.compute_unit_limit),
         route_instruction,
+        Instruction::new_with_bytes(
+            ProgramIds::default().memo_program,
+            &envelope.submission_nonce.memo_bytes(),
+            Vec::new(),
+        ),
     ];
     build_and_sign_instructions(
         &instructions,
@@ -166,7 +188,12 @@ mod tests {
                 meteora_reserve_x: Address::new([11; 32]),
                 meteora_reserve_y: Address::new([12; 32]),
                 meteora_oracle: Address::new([13; 32]),
-                meteora_bin_arrays: vec![Address::new([14; 32]), Address::new([15; 32])],
+                meteora_bin_arrays: vec![
+                    Address::new([14; 32]),
+                    Address::new([15; 32]),
+                    Address::new([16; 32]),
+                    Address::new([17; 32]),
+                ],
             },
         }
     }
@@ -197,6 +224,7 @@ mod tests {
             EnvelopeConfig {
                 compute_unit_limit: 300_000,
                 compute_unit_price_micro_lamports: 300,
+                submission_nonce: SubmissionNonce::new(1),
             },
             &alt,
             &BlockhashSnapshot {
@@ -210,5 +238,64 @@ mod tests {
         .unwrap();
         assert!(prepared.wire_bytes.len() < 1_232);
         assert_eq!(prepared.blockhash_context_slot, 110);
+    }
+
+    #[test]
+    fn submission_nonce_makes_new_sends_unique_and_replays_idempotent() {
+        let candidate = candidate();
+        let signer = SigningKey::from_test_seed([42; 32]);
+        let ids = ProgramIds::default();
+        let addresses = ExecutorAccounts::derive(signer.pubkey(), &candidate, &ids)
+            .metas(&ids)
+            .into_iter()
+            .filter(|meta| !meta.is_signer)
+            .map(|meta| meta.pubkey)
+            .collect();
+        let alt = AddressLookupTableAccount {
+            key: Pubkey::new_from_array([99; 32]),
+            addresses,
+        };
+        let blockhash = BlockhashSnapshot {
+            blockhash: Hash::new_from_array([7; 32]),
+            context_slot: 110,
+            last_valid_block_height: 200,
+            fetched_at: Instant::now(),
+        };
+        let build = |nonce| {
+            build_and_sign(
+                candidate.clone(),
+                ExecutionMode::BestDirection,
+                ExecutionArgs {
+                    wsol_amount_in: 5_000_000,
+                    min_profit_lamports: 10_000,
+                },
+                EnvelopeConfig {
+                    compute_unit_limit: 300_000,
+                    compute_unit_price_micro_lamports: 300,
+                    submission_nonce: SubmissionNonce::new(nonce),
+                },
+                &alt,
+                &blockhash,
+                &signer,
+            )
+            .unwrap()
+        };
+
+        let first = build(7);
+        let replay = build(7);
+        let next = build(8);
+        let unique_signatures: std::collections::HashSet<_> =
+            (1..=120).map(|nonce| build(nonce).signature).collect();
+        assert_eq!(first.signature, replay.signature);
+        assert_eq!(first.wire_bytes, replay.wire_bytes);
+        assert_ne!(first.signature, next.signature);
+        assert_ne!(first.wire_bytes, next.wire_bytes);
+        assert_eq!(unique_signatures.len(), 120);
+
+        let transaction: VersionedTransaction = bincode::deserialize(&first.wire_bytes).unwrap();
+        let VersionedMessage::V0(message) = transaction.message else {
+            panic!("route transaction must remain a v0 message");
+        };
+        assert_eq!(message.instructions.len(), 4);
     }
 }

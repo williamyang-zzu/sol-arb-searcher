@@ -1,6 +1,11 @@
 //! Latency-sensitive transaction-submission process entry point.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result};
 use arb_executor_program_client::instruction::ExecutionArgs;
@@ -16,10 +21,11 @@ use sol_arb_executor_client::{
     signer::SigningKey,
     startup_retry,
     transaction_builder::{
-        build_and_sign, BlockhashSnapshot, EnvelopeConfig, PreparedTransaction,
+        build_and_sign, BlockhashSnapshot, EnvelopeConfig, PreparedTransaction, SubmissionNonce,
         TransactionBuildError,
     },
 };
+use solana_hash::Hash;
 use solana_message::AddressLookupTableAccount;
 use solana_signature::Signature;
 use tokio::{
@@ -31,6 +37,53 @@ use tokio::{
 const SMOKE_TERMINAL_TIMEOUT: Duration = Duration::from_secs(90);
 const SMOKE_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SIGNATURE_STATUS_BATCH_SIZE: usize = 256;
+
+struct SubmissionNonceSequence {
+    session_base: u128,
+    sequence: u64,
+}
+
+impl SubmissionNonceSequence {
+    fn new() -> Result<Self> {
+        let unix_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_nanos();
+        let session_base = (unix_nanos << 32) | u128::from(std::process::id());
+        Ok(Self {
+            session_base,
+            sequence: 0,
+        })
+    }
+
+    fn next(&mut self) -> Result<SubmissionNonce> {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .context("submission nonce sequence exhausted")?;
+        let value = self
+            .session_base
+            .checked_add(u128::from(self.sequence))
+            .context("submission nonce overflowed")?;
+        Ok(SubmissionNonce::new(value))
+    }
+}
+
+#[derive(Default)]
+struct RecentSignatureGuard {
+    blockhash: Option<Hash>,
+    signatures: HashSet<Signature>,
+}
+
+impl RecentSignatureGuard {
+    fn accept(&mut self, blockhash: Hash, signature: &Signature) -> bool {
+        if self.blockhash != Some(blockhash) {
+            self.blockhash = Some(blockhash);
+            self.signatures.clear();
+        }
+        self.signatures.insert(*signature)
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -122,6 +175,8 @@ async fn run_continuous(
 
     let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
     let mut scheduler = AbsoluteScheduler::new(config.interval);
+    let mut submission_nonces = SubmissionNonceSequence::new()?;
+    let mut signature_guard = RecentSignatureGuard::default();
     loop {
         scheduler.tick().await;
         let Some(candidate) = ready_receiver.borrow().clone() else {
@@ -143,6 +198,7 @@ async fn run_continuous(
             EnvelopeConfig {
                 compute_unit_limit: config.compute_unit_limit,
                 compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
+                submission_nonce: submission_nonces.next()?,
             },
             &lookup_table,
             &blockhash,
@@ -174,6 +230,10 @@ async fn run_continuous(
             tracing::warn!("broadcast skipped because the in-flight limit is full");
             continue;
         };
+        if !signature_guard.accept(blockhash.blockhash, &prepared.signature) {
+            tracing::error!("duplicate prepared signature rejected before broadcast");
+            continue;
+        }
         let transport = transport.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -279,6 +339,8 @@ async fn run_smoke(
     let mut broadcasts = JoinSet::new();
     let stop_at = Instant::now() + limits.duration;
     let mut attempted = 0_usize;
+    let mut submission_nonces = SubmissionNonceSequence::new()?;
+    let mut signature_guard = RecentSignatureGuard::default();
 
     while attempted < limits.max_broadcasts {
         if tokio::time::timeout_at(stop_at, scheduler.tick())
@@ -306,6 +368,7 @@ async fn run_smoke(
             EnvelopeConfig {
                 compute_unit_limit: config.compute_unit_limit,
                 compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
+                submission_nonce: submission_nonces.next()?,
             },
             &lookup_table,
             &blockhash,
@@ -326,6 +389,10 @@ async fn run_smoke(
             tracing::warn!("smoke broadcast skipped because the in-flight limit is full");
             continue;
         };
+        if !signature_guard.accept(blockhash.blockhash, &prepared.signature) {
+            tracing::error!("duplicate smoke signature rejected before broadcast");
+            continue;
+        }
         attempted = attempted.saturating_add(1);
         let transport = transport.clone();
         broadcasts.spawn(async move {
@@ -689,6 +756,7 @@ async fn run_one_shot(
         EnvelopeConfig {
             compute_unit_limit: config.compute_unit_limit,
             compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
+            submission_nonce: SubmissionNonceSequence::new()?.next()?,
         },
         lookup_table,
         &blockhash,
@@ -871,6 +939,23 @@ fn log_build_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submission_nonces_are_monotonic_within_one_sender_session() {
+        let mut sequence = SubmissionNonceSequence::new().unwrap();
+        assert_ne!(sequence.next().unwrap(), sequence.next().unwrap());
+    }
+
+    #[test]
+    fn signature_guard_rejects_only_same_blockhash_replays() {
+        let mut guard = RecentSignatureGuard::default();
+        let signature = Signature::default();
+        let first_hash = Hash::new_from_array([1; 32]);
+        let next_hash = Hash::new_from_array([2; 32]);
+        assert!(guard.accept(first_hash, &signature));
+        assert!(!guard.accept(first_hash, &signature));
+        assert!(guard.accept(next_hash, &signature));
+    }
 
     #[test]
     fn classifies_structured_failures_without_raw_error_text() {

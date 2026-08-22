@@ -267,6 +267,22 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   may use an explicitly configured snapshot RPC; failure remains fail-closed
   and never causes an implicit provider switch.
 
+## ADR-023: Separate new submissions from idempotent rebroadcasts
+
+- Status: accepted
+- Decision: every newly scheduled route transaction carries a process-session
+  monotonic submission nonce in a terminal Memo instruction. Rebroadcast paths
+  reuse the exact same serialized `PreparedTransaction`; they do not rebuild it.
+  A bounded same-blockhash guard rejects an accidentally repeated signature
+  before broadcast.
+- Rationale: Solana signatures are deterministic for a message. Candidate,
+  amount, compute budget, and recent blockhash can remain unchanged across
+  adjacent scheduler ticks, so rebuilding without an explicit nonce can create
+  the same signature and reduce the number of distinct on-chain attempts.
+- Consequence: the executor instruction remains at index 2 for stable error
+  classification. The Memo is last, so a route that rolls back before it does
+  not execute the Memo; intentional multi-path delivery remains idempotent.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

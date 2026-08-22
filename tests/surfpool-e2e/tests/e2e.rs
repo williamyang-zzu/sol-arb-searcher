@@ -18,7 +18,7 @@ use sol_arb_executor_client::{
     broadcaster::RpcTransport,
     intake::CandidateIntake,
     signer::SigningKey,
-    transaction_builder::{build_and_sign, EnvelopeConfig},
+    transaction_builder::{build_and_sign, EnvelopeConfig, SubmissionNonce},
 };
 use sol_arb_searcher::{
     candidate::{RankedCandidateSet, ScoreWeights},
@@ -105,6 +105,7 @@ async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
         EnvelopeConfig {
             compute_unit_limit: CU_LIMIT,
             compute_unit_price_micro_lamports: 300,
+            submission_nonce: SubmissionNonce::new(1),
         },
         &lookup_table,
         &blockhash,
@@ -278,6 +279,7 @@ async fn simulate_ready_candidate(
         EnvelopeConfig {
             compute_unit_limit: CU_LIMIT,
             compute_unit_price_micro_lamports: 300,
+            submission_nonce: SubmissionNonce::new(2),
         },
         &lookup_table,
         &blockhash,
