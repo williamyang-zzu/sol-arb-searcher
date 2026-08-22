@@ -86,10 +86,11 @@ impl RpcReconciler {
     ///
     /// Returns an error for transport, RPC, decoding, or relationship failures.
     pub async fn bootstrap(&self) -> Result<ReconciliationSnapshot> {
-        let fence_slot = self.slot().await?;
+        let fence_slot = self.snapshot_slot().await?;
         let global = pump_global_config_address();
-        let (global_slot, mut accounts) =
-            self.accounts(vec![global], None, Some(fence_slot)).await?;
+        let (global_slot, mut accounts) = self
+            .snapshot_accounts(vec![global], None, Some(fence_slot))
+            .await?;
         if accounts.len() != 1 || pump::parse_global_config(&accounts[0]).is_err() {
             return Err(anyhow!("Pump global config is missing or incompatible"));
         }
@@ -104,7 +105,7 @@ impl RpcReconciler {
                 &[(pump::POOL_QUOTE_MINT_OFFSET, wsol_address())],
             )
             .await
-            .context("Pump WSOL pool directory snapshot failed")?;
+            .map_err(|error| anyhow!("Pump WSOL pool directory snapshot failed: {error}"))?;
         let pump_pools = pump_accounts
             .iter()
             .map(pump::parse_pool)
@@ -114,7 +115,7 @@ impl RpcReconciler {
         let (meteora_slot, meteora_accounts) = self
             .meteora_wsol_accounts(fence_slot)
             .await
-            .context("Meteora WSOL directory snapshot failed")?;
+            .map_err(|error| anyhow!("Meteora WSOL directory snapshot failed: {error}"))?;
         let meteora_pairs = meteora_accounts
             .iter()
             .map(meteora::parse_pair)
@@ -123,11 +124,11 @@ impl RpcReconciler {
 
         let plan = build_bootstrap_plan(&pump_pools, &meteora_pairs);
         let (owner_slot, mint_owners) = self
-            .account_owners(plan.target_mints.clone(), Some(fence_slot))
+            .snapshot_account_owners(plan.target_mints.clone(), Some(fence_slot))
             .await?;
         let support_addresses = support_account_addresses(&plan);
         let (support_slot, support_accounts) = self
-            .accounts(
+            .snapshot_accounts(
                 support_addresses.clone(),
                 Some(meteora::BIN_ARRAY_PREFIX_LEN),
                 Some(fence_slot),
@@ -176,13 +177,43 @@ impl RpcReconciler {
         addresses: Vec<Address>,
         min_context_slot: Option<u64>,
     ) -> Result<(u64, Vec<(Address, Address)>)> {
+        self.account_owners_with(&self.client, &self.endpoint, addresses, min_context_slot)
+            .await
+    }
+
+    async fn snapshot_account_owners(
+        &self,
+        addresses: Vec<Address>,
+        min_context_slot: Option<u64>,
+    ) -> Result<(u64, Vec<(Address, Address)>)> {
+        self.account_owners_with(
+            &self.snapshot_client,
+            &self.snapshot_endpoint,
+            addresses,
+            min_context_slot,
+        )
+        .await
+    }
+
+    async fn account_owners_with(
+        &self,
+        client: &Client,
+        endpoint: &str,
+        addresses: Vec<Address>,
+        min_context_slot: Option<u64>,
+    ) -> Result<(u64, Vec<(Address, Address)>)> {
         let mut output = Vec::with_capacity(addresses.len());
         let mut context_slot = min_context_slot.unwrap_or_default();
         for chunk in addresses.chunks(TOKEN_OWNER_BATCH_SIZE) {
             let keys: Vec<_> = chunk.iter().map(ToString::to_string).collect();
             let config = account_read_config(Some(0), min_context_slot);
             let result = self
-                .call("getMultipleAccounts", json!([keys, config]))
+                .call_with_client(
+                    client,
+                    endpoint,
+                    "getMultipleAccounts",
+                    json!([keys, config]),
+                )
                 .await?;
             context_slot = context_slot.max(response_context_slot(&result)?);
             let values = result["value"]
@@ -201,8 +232,26 @@ impl RpcReconciler {
         Ok((context_slot, output))
     }
 
-    async fn accounts(
+    async fn snapshot_accounts(
         &self,
+        addresses: Vec<Address>,
+        prefix_len: Option<usize>,
+        min_context_slot: Option<u64>,
+    ) -> Result<(u64, Vec<AccountSnapshot>)> {
+        self.accounts_with(
+            &self.snapshot_client,
+            &self.snapshot_endpoint,
+            addresses,
+            prefix_len,
+            min_context_slot,
+        )
+        .await
+    }
+
+    async fn accounts_with(
+        &self,
+        client: &Client,
+        endpoint: &str,
         addresses: Vec<Address>,
         prefix_len: Option<usize>,
         min_context_slot: Option<u64>,
@@ -213,7 +262,12 @@ impl RpcReconciler {
             let keys: Vec<_> = chunk.iter().map(ToString::to_string).collect();
             let config = account_read_config(prefix_len, min_context_slot);
             let result = self
-                .call("getMultipleAccounts", json!([keys, config]))
+                .call_with_client(
+                    client,
+                    endpoint,
+                    "getMultipleAccounts",
+                    json!([keys, config]),
+                )
                 .await?;
             let slot = response_context_slot(&result)?;
             context_slot = context_slot.max(slot);
@@ -244,6 +298,7 @@ impl RpcReconciler {
     ) -> Result<(u64, Vec<AccountSnapshot>)> {
         let config = program_accounts_config(
             discriminator,
+            prefix_len,
             data_size,
             min_context_slot,
             additional_filters,
@@ -256,11 +311,7 @@ impl RpcReconciler {
                 json!([program.to_string(), config]),
             )
             .await?;
-        let (directory_slot, addresses) = parse_program_account_keys(&result)?;
-        let (account_slot, accounts) = self
-            .accounts(addresses, Some(prefix_len), Some(directory_slot))
-            .await?;
-        Ok((directory_slot.max(account_slot), accounts))
+        parse_program_accounts(&result)
     }
 
     async fn meteora_wsol_accounts(
@@ -289,16 +340,16 @@ impl RpcReconciler {
         Ok((context_slot, snapshots))
     }
 
-    async fn slot(&self) -> Result<u64> {
-        self.call("getSlot", json!([{"commitment": "processed"}]))
-            .await?
-            .as_u64()
-            .ok_or_else(|| anyhow!("getSlot response is not a slot"))
-    }
-
-    async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
-        self.call_with_client(&self.client, &self.endpoint, method, params)
-            .await
+    async fn snapshot_slot(&self) -> Result<u64> {
+        self.call_with_client(
+            &self.snapshot_client,
+            &self.snapshot_endpoint,
+            "getSlot",
+            json!([{"commitment": "processed"}]),
+        )
+        .await?
+        .as_u64()
+        .ok_or_else(|| anyhow!("getSlot response is not a slot"))
     }
 
     async fn call_with_client(
@@ -411,11 +462,12 @@ fn account_read_config(prefix_len: Option<usize>, min_context_slot: Option<u64>)
 
 fn program_accounts_config(
     discriminator: [u8; 8],
+    prefix_len: usize,
     data_size: Option<usize>,
     min_context_slot: u64,
     additional_filters: &[(usize, Address)],
 ) -> Value {
-    let mut config = account_read_config(Some(0), Some(min_context_slot));
+    let mut config = account_read_config(Some(prefix_len), Some(min_context_slot));
     config["withContext"] = json!(true);
     let mut filters = vec![json!({
         "memcmp": {"offset": 0, "bytes": bs58::encode(discriminator).into_string()}
@@ -435,20 +487,20 @@ fn wsol_address() -> Address {
         .expect("hard-coded WSOL mint must be valid")
 }
 
-fn parse_program_account_keys(result: &Value) -> Result<(u64, Vec<Address>)> {
+fn parse_program_accounts(result: &Value) -> Result<(u64, Vec<AccountSnapshot>)> {
     let slot = response_context_slot(result)?;
     let values = result["value"]
         .as_array()
         .ok_or_else(|| anyhow!("getProgramAccounts result is missing values"))?;
-    let mut addresses = Vec::with_capacity(values.len());
+    let mut accounts = Vec::with_capacity(values.len());
     for value in values {
         let address = value["pubkey"]
             .as_str()
             .ok_or_else(|| anyhow!("getProgramAccounts entry is missing pubkey"))?
             .parse()?;
-        addresses.push(address);
+        accounts.push(parse_account(address, &value["account"], slot)?);
     }
-    Ok((slot, addresses))
+    Ok((slot, accounts))
 }
 
 fn response_context_slot(result: &Value) -> Result<u64> {
@@ -512,13 +564,14 @@ mod tests {
     fn program_account_filter_is_pinned_and_context_fenced() {
         let config = program_accounts_config(
             pump::POOL_DISCRIMINATOR,
+            pump::POOL_PREFIX_LEN,
             Some(pump::POOL_PREFIX_LEN),
             99,
             &[(pump::POOL_QUOTE_MINT_OFFSET, wsol_address())],
         );
         assert_eq!(config["withContext"], true);
         assert_eq!(config["minContextSlot"], 99);
-        assert_eq!(config["dataSlice"]["length"], 0);
+        assert_eq!(config["dataSlice"]["length"], pump::POOL_PREFIX_LEN);
         assert_eq!(config["filters"][0]["memcmp"]["offset"], 0);
         assert_eq!(
             config["filters"][0]["memcmp"]["bytes"],
