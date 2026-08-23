@@ -18,8 +18,7 @@ use yellowstone_grpc_proto::prelude::{
     subscribe_update::UpdateOneof, CommitmentLevel, SlotStatus, SubscribeRequest,
     SubscribeRequestAccountsDataSlice, SubscribeRequestFilterAccounts,
     SubscribeRequestFilterAccountsFilter, SubscribeRequestFilterAccountsFilterMemcmp,
-    SubscribeRequestFilterSlots, SubscribeRequestFilterTransactions, SubscribeRequestPing,
-    SubscribeUpdateAccount, SubscribeUpdateTransaction,
+    SubscribeRequestFilterSlots, SubscribeRequestPing, SubscribeUpdateAccount,
 };
 
 use crate::ingestion::{
@@ -70,14 +69,25 @@ impl YellowstoneSource {
     ) -> Result<()> {
         let mut client = self.connect().await?;
         let mut replay_decision = if let Some(resume) = resume {
-            match (
+            if let (Ok(info), Ok(current)) = (
                 client.subscribe_replay_info().await,
                 client.get_slot(Some(CommitmentLevel::Processed)).await,
             ) {
-                (Ok(info), Ok(current)) => {
-                    decide_replay(resume, info.first_available, current.slot)
-                }
-                _ => ReplayDecision::Snapshot,
+                let decision = decide_replay(resume, info.first_available, current.slot);
+                tracing::info!(
+                    checkpoint_slot = resume.checkpoint_slot,
+                    current_slot = current.slot,
+                    replay_first_available = info.first_available,
+                    decision = ?decision,
+                    "Yellowstone replay eligibility evaluated"
+                );
+                decision
+            } else {
+                tracing::warn!(
+                    checkpoint_slot = resume.checkpoint_slot,
+                    "Yellowstone replay capability lookup unavailable; snapshot fallback selected"
+                );
+                ReplayDecision::Snapshot
             }
         } else {
             ReplayDecision::Snapshot
@@ -156,11 +166,9 @@ impl YellowstoneSource {
                         .context("Yellowstone stream status failure")?;
                     match update.update_oneof {
                         Some(UpdateOneof::Account(account)) => {
-                            try_emit(events, ChainEvent::Account(normalize_account(account)?))?;
-                        }
-                        Some(UpdateOneof::Transaction(transaction)) => {
-                            for event in normalize_transaction(&update.filters, &transaction)? {
-                                try_emit(events, event)?;
+                            let account = normalize_account(account)?;
+                            if supported_account_envelope(&account) {
+                                try_emit(events, ChainEvent::Account(account))?;
                             }
                         }
                         Some(UpdateOneof::Slot(slot)) => {
@@ -197,6 +205,8 @@ impl YellowstoneSource {
                                 .await
                                 .context("Yellowstone ping response failed")?;
                         }
+                        // Program-wide transaction feeds are intentionally not part of the
+                        // state queue until a route-aware, independently bounded consumer exists.
                         Some(_) | None => {}
                     }
                 }
@@ -358,10 +368,7 @@ fn subscription_request(plan: &SubscriptionPlan, from_slot: Option<u64>) -> Subs
                 interslot_updates: Some(false),
             },
         )]),
-        transactions: HashMap::from([
-            transaction_subscription("pump_activity", pump::program_id()),
-            transaction_subscription("meteora_activity", meteora::program_id()),
-        ]),
+        transactions: HashMap::new(),
         transactions_status: HashMap::new(),
         blocks: HashMap::new(),
         blocks_meta: HashMap::new(),
@@ -408,23 +415,6 @@ fn account_subscription(
     )
 }
 
-fn transaction_subscription(
-    name: &str,
-    program: Address,
-) -> (String, SubscribeRequestFilterTransactions) {
-    (
-        name.to_owned(),
-        SubscribeRequestFilterTransactions {
-            vote: Some(false),
-            failed: Some(false),
-            signature: None,
-            account_include: vec![program.to_string()],
-            account_exclude: Vec::new(),
-            account_required: Vec::new(),
-        },
-    )
-}
-
 #[allow(clippy::zero_sized_map_values)] // Generated protobuf maps use empty message values.
 fn ping_request() -> SubscribeRequest {
     SubscribeRequest {
@@ -455,9 +445,10 @@ pub(crate) fn normalize_account(update: SubscribeUpdateAccount) -> Result<Accoun
     })
 }
 
+#[cfg(test)]
 fn normalize_transaction(
     filters: &[String],
-    update: &SubscribeUpdateTransaction,
+    update: &yellowstone_grpc_proto::prelude::SubscribeUpdateTransaction,
 ) -> Result<Vec<ChainEvent>> {
     let info = update
         .transaction
@@ -509,6 +500,20 @@ fn try_emit(sender: &mpsc::Sender<ChainEvent>, event: ChainEvent) -> Result<()> 
     })
 }
 
+fn supported_account_envelope(account: &AccountSnapshot) -> bool {
+    let discriminator = account.data.get(..8);
+    if account.owner == pump::program_id() {
+        discriminator == Some(pump::POOL_DISCRIMINATOR.as_slice())
+            || discriminator == Some(pump::GLOBAL_CONFIG_DISCRIMINATOR.as_slice())
+    } else if account.owner == meteora::program_id() {
+        discriminator == Some(meteora::LB_PAIR_DISCRIMINATOR.as_slice())
+            || discriminator == Some(meteora::BIN_ARRAY_DISCRIMINATOR.as_slice())
+            || discriminator == Some(meteora::BITMAP_EXTENSION_DISCRIMINATOR.as_slice())
+    } else {
+        false
+    }
+}
+
 fn classify_error(error: &anyhow::Error) -> &'static str {
     match error.root_cause().to_string().as_str() {
         "normalized event queue overflow" => "queue_overflow",
@@ -533,14 +538,15 @@ fn continuity_failure_for_error(error: &anyhow::Error) -> ContinuityFailure {
 mod tests {
     use super::*;
     use yellowstone_grpc_proto::prelude::{
-        Message, SubscribeUpdateAccountInfo, SubscribeUpdateTransactionInfo, Transaction,
+        Message, SubscribeUpdateAccountInfo, SubscribeUpdateTransaction,
+        SubscribeUpdateTransactionInfo, Transaction,
     };
 
     #[test]
     fn builds_pinned_static_subscription() {
         let request = subscription_request(&SubscriptionPlan::bootstrap(0), None);
         assert_eq!(request.accounts.len(), 5);
-        assert_eq!(request.transactions.len(), 2);
+        assert!(request.transactions.is_empty());
         assert_eq!(request.slots.len(), 1);
         assert_eq!(
             request.accounts_data_slice[0].length,
@@ -586,6 +592,23 @@ mod tests {
         assert_eq!(normalized.slot, 42);
         assert_eq!(normalized.local_sequence, 77);
         assert_eq!(normalized.owner, pump::program_id());
+    }
+
+    #[test]
+    fn drops_provider_overdelivery_outside_pinned_account_schemas() {
+        let recognized = AccountSnapshot {
+            address: Address::new([1; 32]),
+            owner: pump::program_id(),
+            slot: 42,
+            local_sequence: 1,
+            data: pump::POOL_DISCRIMINATOR.to_vec(),
+        };
+        let unrelated = AccountSnapshot {
+            data: [9_u8; 8].to_vec(),
+            ..recognized.clone()
+        };
+        assert!(supported_account_envelope(&recognized));
+        assert!(!supported_account_envelope(&unrelated));
     }
 
     #[test]

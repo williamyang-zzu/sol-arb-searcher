@@ -301,7 +301,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-025: Use Yellowstone gRPC as the primary real-time chain data plane
 
-- Status: accepted for staged implementation
+- Status: accepted; program-wide transaction-feed clauses superseded by ADR-028
 - Decision: use an external Yellowstone gRPC provider as Searcher's primary
   transaction, account, and slot stream. Keep HTTP RPC for filtered cold-start
   snapshots, point-in-time enrichment/calibration, simulation, submission, and
@@ -353,7 +353,9 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   updates dirty only affected target mints and are coalesced before evaluation;
   unrelated ranked routes are preserved. Global/freshness changes and bounded
   dirty-set overflow use a full rebuild. WSS remains an explicit rollback and
-  ignores Yellowstone-specific subscription plans.
+  ignores Yellowstone-specific subscription plans. Program-wide transaction
+  delivery remains disabled until it has a route-aware, independently bounded
+  consumer; current activity observations come from authoritative pool writes.
 
 ## ADR-027: Resume only from a compatible public-state checkpoint and complete replay range
 
@@ -378,6 +380,28 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   rejected, or dependency-changing replay falls back to subscription-first
   fenced reconciliation. Runtime dead slots, disconnects, and queue overflow
   also use the full recovery path.
+
+## ADR-028: Keep the accepted Yellowstone state lane bounded and route-specific
+
+- Status: accepted
+- Decision: production Searcher subscribes to authoritative protocol account
+  writes and a coalesced slot clock. Program-wide transaction delivery is
+  disabled until it has a route-aware, independently bounded consumer. Reject
+  provider account overdelivery unless owner and discriminator match a pinned
+  schema. Use a 16,384-entry bounded state queue, compressed binary public-state
+  checkpoints with bounded decompression, and non-blocking checkpoint version
+  snapshots. Bounded replay uses discriminator filters and changes to exact
+  support-address filters only after synchronization.
+- Rationale: G4 observed that a program-wide transaction stream produced no
+  route-specific ranking input but could saturate the state queue. It also
+  exposed event-loop stalls from deep-copying and JSON/Base64-encoding the full
+  Meteora directory, and showed that the selected provider supports replay and
+  large exact filters separately but not reliably as one combined request.
+- Consequence: continuity failures remain fail-closed, but normal checkpoint
+  persistence and measured cold-start bursts no longer starve state ingestion.
+  The checkpoint schema is version 2 and old JSON checkpoints are rejected and
+  rebuilt safely. Reintroducing transaction discovery requires a separate
+  capacity/load acceptance gate and cannot share the authoritative state queue.
 
 ## Decision update rule
 

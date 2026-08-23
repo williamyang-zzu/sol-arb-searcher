@@ -58,12 +58,14 @@ enum DirtyImpact {
 struct AccountImpact {
     candidates: DirtyImpact,
     support_set_may_change: bool,
+    checkpoint_eligible: bool,
 }
 
 impl AccountImpact {
     const NONE: Self = Self {
         candidates: DirtyImpact::None,
         support_set_may_change: false,
+        checkpoint_eligible: false,
     };
 }
 
@@ -118,7 +120,10 @@ async fn main() -> Result<()> {
     let checkpoint_store = CheckpointStore::new(config.checkpoint_path.clone());
     let loaded_checkpoint = match checkpoint_store.load().await {
         CheckpointLoad::Absent => None,
-        CheckpointLoad::Ready(checkpoint) => Some(checkpoint),
+        CheckpointLoad::Ready(checkpoint) => {
+            tracing::info!(checkpoint_slot = checkpoint.slot, "checkpoint validated");
+            Some(checkpoint)
+        }
         CheckpointLoad::Rejected(reason) => {
             tracing::warn!(reason = ?reason, "checkpoint rejected; full reconciliation required");
             None
@@ -183,6 +188,10 @@ async fn main() -> Result<()> {
         "chain ingestion selected"
     );
     let (slot_sender, mut slot_receiver) = watch::channel(0_u64);
+    // Replay deliberately starts with the small discriminator-filter set. The
+    // selected provider supports from_slot and exact-address filters separately,
+    // but not their large combined request. Exact support filters replace this
+    // plan immediately after snapshot or replay synchronization.
     let (subscription_sender, subscription_receiver) =
         watch::channel(SubscriptionPlan::bootstrap(0));
     let ingestion_sender = sender.clone();
@@ -230,9 +239,11 @@ async fn main() -> Result<()> {
         let checkpoint = loaded_checkpoint
             .as_ref()
             .context("replay mode requires a validated checkpoint")?;
-        apply_reconciliation(
+        apply_public_state(
             &mut registry,
-            checkpoint.reconciliation_snapshot(),
+            &checkpoint.accounts,
+            &checkpoint.mint_owners,
+            checkpoint.slot,
             unix_ms()?,
         );
         registry.set_health(RegistryHealth::Recovering);
@@ -301,18 +312,18 @@ async fn main() -> Result<()> {
                     }
                     let recovery_diagnostics = snapshot.diagnostics;
                     let snapshot_support_accounts = snapshot.support_accounts.clone();
+                    apply_reconciliation(&mut registry, &snapshot, unix_ms()?);
                     if !checkpoint
-                        .replace(CheckpointData::from_reconciliation(&snapshot))
+                        .replace(CheckpointData::from_reconciliation(snapshot))
                         .await
                     {
                         tracing::warn!("checkpoint writer stopped accepting replacement state");
                     }
-                    apply_reconciliation(&mut registry, snapshot, unix_ms()?);
                     let buffered_updates = recovery_buffer.len();
                     let (accounts, token_programs) = recovery_buffer.take();
                     let event_time = unix_ms()?;
                     for account in accounts {
-                        let _ = apply_account_update(
+                        let impact = apply_account_update(
                             &account,
                             event_time,
                             &mut registry,
@@ -320,7 +331,7 @@ async fn main() -> Result<()> {
                             &reconciler,
                             &sender,
                         );
-                        if !checkpoint.account(account).await {
+                        if impact.checkpoint_eligible && !checkpoint.account(account).await {
                             tracing::warn!("checkpoint writer stopped accepting account state");
                         }
                     }
@@ -487,7 +498,7 @@ async fn main() -> Result<()> {
                             }
                             continue;
                         }
-                        if !checkpoint.account(account).await {
+                        if impact.checkpoint_eligible && !checkpoint.account(account).await {
                             tracing::warn!("checkpoint writer stopped accepting account state");
                         }
                     }
@@ -723,6 +734,7 @@ fn apply_account_update(
             return AccountImpact {
                 candidates: DirtyImpact::Target(mint),
                 support_set_may_change: true,
+                checkpoint_eligible: true,
             };
         }
         if let Ok(global) = pump::parse_global_config(account) {
@@ -731,6 +743,7 @@ fn apply_account_update(
             return AccountImpact {
                 candidates: DirtyImpact::All,
                 support_set_may_change: false,
+                checkpoint_eligible: true,
             };
         }
         diagnostics.pump_unrecognized = diagnostics.pump_unrecognized.saturating_add(1);
@@ -744,6 +757,7 @@ fn apply_account_update(
                     .target_mint_for_meteora_pair(pair_address)
                     .map_or(DirtyImpact::None, DirtyImpact::Target),
                 support_set_may_change: true,
+                checkpoint_eligible: true,
             };
         }
         if let Ok(array) = meteora::parse_bin_array(account) {
@@ -755,6 +769,7 @@ fn apply_account_update(
                     .target_mint_for_meteora_pair(pair)
                     .map_or(DirtyImpact::None, DirtyImpact::Target),
                 support_set_may_change: false,
+                checkpoint_eligible: true,
             };
         }
         if let Ok(bitmap) = meteora::parse_bitmap_extension(account) {
@@ -766,6 +781,7 @@ fn apply_account_update(
                     .target_mint_for_meteora_pair(pair)
                     .map_or(DirtyImpact::None, DirtyImpact::Target),
                 support_set_may_change: false,
+                checkpoint_eligible: true,
             };
         }
         diagnostics.meteora_unrecognized = diagnostics.meteora_unrecognized.saturating_add(1);
@@ -808,39 +824,48 @@ fn spawn_recovery(
 
 fn apply_reconciliation(
     registry: &mut PoolRegistry,
-    snapshot: ReconciliationSnapshot,
+    snapshot: &ReconciliationSnapshot,
     now_ms: u64,
 ) {
-    let ReconciliationSnapshot {
-        accounts,
-        mint_owners,
-        support_accounts: _,
-        context_slot,
-        diagnostics: _,
-    } = snapshot;
+    apply_public_state(
+        registry,
+        &snapshot.accounts,
+        &snapshot.mint_owners,
+        snapshot.context_slot,
+        now_ms,
+    );
+}
+
+fn apply_public_state(
+    registry: &mut PoolRegistry,
+    accounts: &[arb_protocol_adapters::AccountSnapshot],
+    mint_owners: &[(Address, Address)],
+    context_slot: u64,
+    now_ms: u64,
+) {
     let latest_slot = registry.latest_slot().max(context_slot);
     let mut rebuilt = PoolRegistry::default();
     rebuilt.set_health(RegistryHealth::Recovering);
     rebuilt.observe_slot(latest_slot);
     for account in accounts {
         if account.owner == pump::program_id() {
-            if let Ok(pool) = pump::parse_pool(&account) {
+            if let Ok(pool) = pump::parse_pool(account) {
                 rebuilt.upsert_pump(pool, now_ms);
-            } else if let Ok(global) = pump::parse_global_config(&account) {
+            } else if let Ok(global) = pump::parse_global_config(account) {
                 rebuilt.set_pump_global(global);
             }
         } else if account.owner == meteora::program_id() {
-            if let Ok(pair) = meteora::parse_pair(&account) {
+            if let Ok(pair) = meteora::parse_pair(account) {
                 rebuilt.upsert_meteora(pair, now_ms);
-            } else if let Ok(array) = meteora::parse_bin_array(&account) {
+            } else if let Ok(array) = meteora::parse_bin_array(account) {
                 rebuilt.upsert_bin_array(array);
-            } else if let Ok(bitmap) = meteora::parse_bitmap_extension(&account) {
+            } else if let Ok(bitmap) = meteora::parse_bitmap_extension(account) {
                 rebuilt.upsert_bitmap_extension(bitmap);
             }
         }
     }
     for (mint, program) in mint_owners {
-        rebuilt.set_token_program(mint, program);
+        rebuilt.set_token_program(*mint, *program);
     }
     *registry = rebuilt;
 }

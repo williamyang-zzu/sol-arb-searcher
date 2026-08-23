@@ -2048,6 +2048,7 @@ dependencies = [
  "arb-protocol-adapters",
  "async-trait",
  "base64",
+ "bincode",
  "bs58",
  "dotenvy",
  "futures-util",
@@ -2063,6 +2064,7 @@ dependencies = [
  "tracing-subscriber",
  "yellowstone-grpc-client",
  "yellowstone-grpc-proto",
+ "zstd",
 ]
 
 [[package]]

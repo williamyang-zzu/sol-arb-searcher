@@ -99,7 +99,7 @@ impl SearcherConfig {
         {
             bail!("candidate feed must bind to loopback unless remote mode is explicitly enabled");
         }
-        let event_channel_capacity = parse("SEARCHER_EVENT_CHANNEL_CAPACITY", "4096")?;
+        let event_channel_capacity = parse("SEARCHER_EVENT_CHANNEL_CAPACITY", "16384")?;
         if event_channel_capacity < 64 {
             bail!("SEARCHER_EVENT_CHANNEL_CAPACITY must be at least 64");
         }
@@ -114,7 +114,7 @@ impl SearcherConfig {
             Duration::from_millis(parse("SEARCHER_SNAPSHOT_RPC_TIMEOUT_MS", "60000")?);
         let checkpoint_path = PathBuf::from(
             env::var("SEARCHER_CHECKPOINT_PATH")
-                .unwrap_or_else(|_| "target/searcher-checkpoint.json".to_owned()),
+                .unwrap_or_else(|_| "target/searcher-checkpoint.bin".to_owned()),
         );
         let checkpoint_interval =
             Duration::from_secs(parse("SEARCHER_CHECKPOINT_INTERVAL_SECS", "10")?);

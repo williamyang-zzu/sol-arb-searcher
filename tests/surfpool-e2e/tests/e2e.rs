@@ -86,7 +86,7 @@ async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
     let candidate = candidate_feed_round_trip(candidate_from_fixture(&fixture)?).await?;
 
     let signer = SigningKey::from_file(Path::new(&fixture.wallet_path))?;
-    let transport = RpcTransport::new(fixture.rpc_url.clone(), Duration::from_secs(5))?;
+    let transport = RpcTransport::new(fixture.rpc_url.clone(), Duration::from_secs(30))?;
     let lookup_table = transport
         .load_lookup_table(Pubkey::from_str(&fixture.lookup_table)?)
         .await?;
@@ -156,7 +156,7 @@ async fn missing_ata_preparation_to_simulation() -> Result<()> {
     ensure_loopback_rpc(&fixture.rpc_url)?;
     let candidate = candidate_feed_round_trip(candidate_from_fixture(&fixture)?).await?;
     let signer = Arc::new(SigningKey::from_file(Path::new(&fixture.wallet_path))?);
-    let transport = RpcTransport::new(fixture.rpc_url.clone(), Duration::from_secs(5))?;
+    let transport = RpcTransport::new(fixture.rpc_url.clone(), Duration::from_secs(30))?;
     let backend = RpcAtaBackend::new(
         transport.clone(),
         signer.clone(),

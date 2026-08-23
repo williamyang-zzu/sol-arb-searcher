@@ -48,6 +48,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 yellowstone-grpc-client = "=6.1.0"
 yellowstone-grpc-proto = { version = "=6.1.0", default-features = false, features = ["tonic"] }
+zstd = "0.13"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

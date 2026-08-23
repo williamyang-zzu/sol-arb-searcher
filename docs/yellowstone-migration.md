@@ -7,8 +7,9 @@ ranking rules and execution strategy.
 
 ## Target boundary
 
-- External Yellowstone gRPC is the primary real-time source for transaction,
-  account, and slot updates.
+- External Yellowstone gRPC is the primary real-time source for account and
+  slot updates. Program-wide transactions remain disabled until a route-aware,
+  independently bounded consumer exists.
 - HTTP RPC remains the source for filtered directory snapshots, bounded
   enrichment/calibration reads, simulation/submission, and status queries.
 - The Searcher-to-Executor candidate feed is an independent internal gRPC API.
@@ -23,8 +24,8 @@ ranking rules and execution strategy.
    must not perform RPC calls, disk I/O, candidate ranking, or signing.
 2. Every queue is bounded. Overflow is a continuity failure, not permission to
    drop an arbitrary update and continue publishing.
-3. Account state is ordered by `(slot, write_version)`. Transaction updates are
-   activity/discovery evidence, not the authoritative pool snapshot.
+3. Account state is ordered by `(slot, write_version)` and is authoritative for
+   the current pool snapshot. Transaction discovery is a separate deferred lane.
 4. Slot updates drive freshness and continuity. Dead slots and unexplained
    gaps invalidate publishable state until recovery completes.
 5. Startup opens and buffers the stream before taking an RPC snapshot. The
@@ -72,9 +73,12 @@ Implementation evidence (2026-08-23): `RealtimeSource` now provides the
 provider-neutral boundary. Yellowstone is the default selected transport and
 WSS remains available only through `SEARCHER_INGESTION_TRANSPORT=wss`.
 Yellowstone normalizes account `write_version` into the existing source-order
-field, coalesces slot progress separately from the event queue, emits activity
-directly from streamed transaction envelopes, uses keepalives, redacts provider
-failures, and treats bounded-queue overflow as a gap requiring recovery.
+field, coalesces slot progress separately from the event queue, uses keepalives,
+redacts provider failures, and treats bounded-queue overflow as a gap requiring
+recovery. Program-wide transaction delivery is not placed on the state queue:
+the current ranker derives activity from authoritative pool-account writes, and
+a future transaction discovery lane must have its own route-aware bounded
+consumer before it can be enabled.
 
 The Searcher package passed strict clippy plus 23 library tests and 3 probe
 tests. A bounded read-only run observed advancing slots and live account writes
@@ -84,8 +88,8 @@ wiring only; it is not G4 end-to-end or production acceptance.
 
 ### G2 — authoritative state and incremental work
 
-Use transaction filters for activity/discovery and targeted account filters for
-pool/support state. Dynamic filter changes must be versioned and observable.
+Use targeted account filters for pool/support state. Any future transaction
+discovery lane must be route-aware, independently bounded, and observable.
 Move expensive work out of the stream task and avoid rescanning the full pool
 directory for each event; only affected routes become dirty.
 
@@ -127,8 +131,9 @@ Exit criterion: tests cover clean restart, stale checkpoint, replay unavailable,
 dead slot, stream disconnect, queue overflow, and snapshot fence violation.
 
 Implementation evidence (2026-08-23): Searcher now writes a versioned public-
-state checkpoint from a dedicated bounded background task. Files are size-
-bounded, atomically replaced, private-permission on Unix, and validated against
+state checkpoint from a dedicated bounded background task. Files are bounded
+before and after decompression, zstd-compressed binary, atomically replaced,
+private-permission on Unix, and validated against
 the pinned protocol-lock fingerprint, canonical account ordering, supported
 token owners, recognized account layouts, and a self-consistent Meteora
 dependency set. The writer is ineligible while recovery is active and commits
@@ -138,7 +143,10 @@ On a clean Yellowstone restart, the provider's current slot and first replayable
 slot are checked before subscription. Replay starts with a configurable overlap
 before the checkpoint slot and is accepted only when the complete bounded gap
 is available. Candidate publication remains disabled until replay passes its
-live-stream boundary. If the dependency set changed, the replay is discarded
+live-stream boundary. The bounded replay uses discriminator-level account
+filters because the selected provider accepts `from_slot` and large exact-
+address filter sets separately but not as one combined request; synchronized
+state switches immediately to exact support filters. If the dependency set changed, the replay is discarded
 and subscription-first full reconciliation rebuilds missing support accounts.
 Absent, malformed, incompatible, future, stale, replay-unavailable, or replay-
 rejected checkpoints all take the same safe snapshot fallback. Runtime dead
@@ -161,6 +169,35 @@ Exit criterion: no unexplained parity differences, no secret-bearing output,
 and explicit operator evidence that the selected provider meets the measured
 filter/replay limits. Any live send remains a separate, explicitly authorized
 workflow.
+
+Implementation evidence (2026-08-23): G4 is accepted for the read-only data
+plane. Strict Rust checks passed, and all four controlled Surfpool scenarios
+completed with real PumpSwap/Meteora layouts at 172,281--216,098 CU, below the
+300,000 CU ceiling. A historical fixture with no current DLMM BinArrays failed
+closed and was replaced only with another previously validated public fixture;
+Surfpool profitability remained a deterministic local mutation, not a mainnet
+claim.
+
+The selected Yellowstone provider reported replay metadata, accepted dynamic
+filter replacement and `from_slot`, and returned an event inside the requested
+historical interval. A full cold start reconciled 406--408 Pump/WSOL pools and
+113,472 Meteora/WSOL pairs into 846 joined routes, 672 executable candidates,
+102 fee-filtered candidates, and 570 fresh candidates with no continuity gap.
+A checkpoint at slot 441144690 resumed from slot 441144658, replayed through
+441145073 in about 3.5 seconds, switched to 3,648 exact support addresses, and
+persisted the next synchronized checkpoint. WSS rollback produced the same
+joined, executable, fee-filtered, and fresh counts; its larger raw Pump count
+was explained by its broader non-WSOL program subscription.
+
+Operational testing also fixed three bounded-pipeline defects before
+acceptance: checkpoint state now uses a compressed binary format with bounded
+decompression and non-blocking version snapshots; provider account
+overdelivery is rejected at the pinned-discriminator boundary; and the default
+event queue is 16,384 to absorb the measured registry-apply burst. The provider
+supports replay and large exact filters separately, so bounded replay uses five
+discriminator filters and switches to exact addresses after synchronization.
+No endpoint, credential, account address, transaction signature, wallet path,
+or private ranking parameter was stored in this evidence.
 
 ## Probe command
 

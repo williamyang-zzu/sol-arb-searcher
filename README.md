@@ -38,7 +38,7 @@ deferred choices, and minimum verification requirements.
 
 ## Runtime flow
 
-1. `sol-arb-searcher` opens Yellowstone gRPC account, transaction, and slot
+1. `sol-arb-searcher` opens Yellowstone gRPC account and slot
    streams before taking discriminator-filtered Pump Pool and Meteora Pair
    directory snapshots. It joins directories by mint, fetches only matched
    routes' token owners and active BinArray/Bitmap support accounts, replays
@@ -47,7 +47,9 @@ deferred choices, and minimum verification requirements.
    resume through a provider-covered bounded `from_slot` interval; every unsafe
    or incomplete case falls back to the fenced full snapshot. WSS remains an
    explicit rollback transport. `SEARCHER_SNAPSHOT_RPC_URL` may isolate
-   directory reads from ordinary RPC with no silent provider fallback.
+   directory reads from ordinary RPC with no silent provider fallback. A
+   program-wide transaction feed is deliberately disabled until it has a
+   route-aware, independently bounded consumer.
 2. It joins WSOL markets by target mint, keeps only supported token Programs,
    derives relevant DLMM Bin Arrays, maintains a non-destructive ranked set,
    and exposes the current best candidate over internal gRPC.

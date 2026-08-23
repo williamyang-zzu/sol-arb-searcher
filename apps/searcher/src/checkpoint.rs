@@ -2,7 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{Cursor, Read},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -14,11 +16,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-use crate::rpc::{ReconciliationDiagnostics, ReconciliationSnapshot};
+use crate::rpc::ReconciliationSnapshot;
 
-const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+const CHECKPOINT_SCHEMA_VERSION: u32 = 2;
 const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CHECKPOINT_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CHECKPOINT_ACCOUNTS: usize = 200_000;
+const CHECKPOINT_COMPRESSION_LEVEL: i32 = 3;
 
 #[derive(Clone)]
 pub struct CheckpointData {
@@ -30,23 +34,12 @@ pub struct CheckpointData {
 
 impl CheckpointData {
     #[must_use]
-    pub fn from_reconciliation(snapshot: &ReconciliationSnapshot) -> Self {
+    pub fn from_reconciliation(snapshot: ReconciliationSnapshot) -> Self {
         Self {
             slot: snapshot.context_slot,
-            accounts: snapshot.accounts.clone(),
-            mint_owners: snapshot.mint_owners.clone(),
-            support_accounts: snapshot.support_accounts.clone(),
-        }
-    }
-
-    #[must_use]
-    pub fn reconciliation_snapshot(&self) -> ReconciliationSnapshot {
-        ReconciliationSnapshot {
-            accounts: self.accounts.clone(),
-            mint_owners: self.mint_owners.clone(),
-            support_accounts: self.support_accounts.clone(),
-            context_slot: self.slot,
-            diagnostics: ReconciliationDiagnostics::default(),
+            accounts: snapshot.accounts,
+            mint_owners: snapshot.mint_owners,
+            support_accounts: snapshot.support_accounts,
         }
     }
 }
@@ -92,9 +85,10 @@ impl CheckpointStore {
         let Ok(bytes) = tokio::fs::read(&self.path).await else {
             return CheckpointLoad::Rejected(CheckpointRejection::Io);
         };
-        let checkpoint: PersistedCheckpoint = match serde_json::from_slice(&bytes) {
-            Ok(checkpoint) => checkpoint,
-            Err(_) => return CheckpointLoad::Rejected(CheckpointRejection::Malformed),
+        let Ok(Ok(checkpoint)) =
+            tokio::task::spawn_blocking(move || decode_checkpoint(&bytes)).await
+        else {
+            return CheckpointLoad::Rejected(CheckpointRejection::Malformed);
         };
         match checkpoint.into_data() {
             Ok(data) => CheckpointLoad::Ready(data),
@@ -102,12 +96,13 @@ impl CheckpointStore {
         }
     }
 
+    #[cfg(test)]
     async fn save(&self, data: &CheckpointData) -> Result<()> {
+        validate_checkpoint_data(data)?;
         let checkpoint = PersistedCheckpoint::from_data(data)?;
-        let bytes = serde_json::to_vec(&checkpoint).context("checkpoint serialization failed")?;
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CHECKPOINT_BYTES {
-            anyhow::bail!("checkpoint exceeds the bounded file size");
-        }
+        let bytes = tokio::task::spawn_blocking(move || encode_checkpoint(&checkpoint))
+            .await
+            .context("checkpoint encoder task failed")??;
         if let Some(parent) = self.path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -128,6 +123,69 @@ impl CheckpointStore {
             .await
             .context("checkpoint atomic replacement failed")
     }
+
+    async fn save_shared(&self, data: CheckpointWriteData) -> Result<()> {
+        let bytes = tokio::task::spawn_blocking(move || {
+            let data = CheckpointData {
+                slot: data.slot,
+                accounts: data
+                    .accounts
+                    .into_iter()
+                    .map(|account| (*account).clone())
+                    .collect(),
+                mint_owners: data.mint_owners,
+                support_accounts: data.support_accounts,
+            };
+            validate_checkpoint_data(&data)?;
+            let checkpoint = PersistedCheckpoint::from_data(&data)?;
+            encode_checkpoint(&checkpoint)
+        })
+        .await
+        .context("checkpoint encoder task failed")??;
+        if let Some(parent) = self.path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .context("checkpoint directory creation failed")?;
+        }
+        let temporary = temporary_path(&self.path);
+        tokio::fs::write(&temporary, bytes)
+            .await
+            .context("checkpoint temporary write failed")?;
+        #[cfg(unix)]
+        tokio::fs::set_permissions(
+            &temporary,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .await
+        .context("checkpoint permission update failed")?;
+        tokio::fs::rename(&temporary, &self.path)
+            .await
+            .context("checkpoint atomic replacement failed")
+    }
+}
+
+fn validate_checkpoint_data(data: &CheckpointData) -> Result<()> {
+    if data.slot == 0 || data.accounts.is_empty() || data.accounts.len() > MAX_CHECKPOINT_ACCOUNTS {
+        anyhow::bail!("checkpoint state is outside its bounded shape");
+    }
+    if data
+        .accounts
+        .iter()
+        .any(|account| account.slot > data.slot || !recognized_account(account))
+        || data
+            .mint_owners
+            .iter()
+            .any(|(_, owner)| token::classify_owner(*owner).is_err())
+    {
+        anyhow::bail!("checkpoint state contains an unsupported public account");
+    }
+    let mut support_accounts = data.support_accounts.clone();
+    support_accounts.sort_unstable();
+    support_accounts.dedup();
+    if expected_support_accounts(&data.accounts) != support_accounts {
+        anyhow::bail!("checkpoint dependency set is not self-consistent");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -183,11 +241,11 @@ impl PersistedCheckpoint {
         {
             return Err(CheckpointRejection::InvalidState);
         }
-        let accounts = self
+        let accounts: Vec<AccountSnapshot> = self
             .accounts
             .into_iter()
             .map(PersistedAccount::into_snapshot)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect();
         if accounts
             .iter()
             .any(|account| account.slot > self.slot || !recognized_account(account))
@@ -217,7 +275,7 @@ struct PersistedAccount {
     owner: Address,
     slot: u64,
     local_sequence: u64,
-    data_base64: String,
+    data: Vec<u8>,
 }
 
 impl From<AccountSnapshot> for PersistedAccount {
@@ -227,23 +285,49 @@ impl From<AccountSnapshot> for PersistedAccount {
             owner: account.owner,
             slot: account.slot,
             local_sequence: account.local_sequence,
-            data_base64: STANDARD.encode(account.data),
+            data: account.data,
         }
     }
 }
 
 impl PersistedAccount {
-    fn into_snapshot(self) -> std::result::Result<AccountSnapshot, CheckpointRejection> {
-        Ok(AccountSnapshot {
+    fn into_snapshot(self) -> AccountSnapshot {
+        AccountSnapshot {
             address: self.address,
             owner: self.owner,
             slot: self.slot,
             local_sequence: self.local_sequence,
-            data: STANDARD
-                .decode(self.data_base64)
-                .map_err(|_| CheckpointRejection::Malformed)?,
-        })
+            data: self.data,
+        }
     }
+}
+
+fn encode_checkpoint(checkpoint: &PersistedCheckpoint) -> Result<Vec<u8>> {
+    let uncompressed = bincode::serialize(checkpoint).context("checkpoint serialization failed")?;
+    if u64::try_from(uncompressed.len()).unwrap_or(u64::MAX) > MAX_CHECKPOINT_UNCOMPRESSED_BYTES {
+        anyhow::bail!("checkpoint exceeds the bounded uncompressed size");
+    }
+    let compressed =
+        zstd::stream::encode_all(Cursor::new(uncompressed), CHECKPOINT_COMPRESSION_LEVEL)
+            .context("checkpoint compression failed")?;
+    if u64::try_from(compressed.len()).unwrap_or(u64::MAX) > MAX_CHECKPOINT_BYTES {
+        anyhow::bail!("checkpoint exceeds the bounded file size");
+    }
+    Ok(compressed)
+}
+
+fn decode_checkpoint(bytes: &[u8]) -> Result<PersistedCheckpoint> {
+    let decoder = zstd::stream::read::Decoder::new(Cursor::new(bytes))
+        .context("checkpoint decompression failed")?;
+    let mut bounded = decoder.take(MAX_CHECKPOINT_UNCOMPRESSED_BYTES.saturating_add(1));
+    let mut uncompressed = Vec::new();
+    bounded
+        .read_to_end(&mut uncompressed)
+        .context("checkpoint decompression failed")?;
+    if u64::try_from(uncompressed.len()).unwrap_or(u64::MAX) > MAX_CHECKPOINT_UNCOMPRESSED_BYTES {
+        anyhow::bail!("checkpoint exceeds the bounded uncompressed size");
+    }
+    bincode::deserialize(&uncompressed).context("checkpoint deserialization failed")
 }
 
 fn recognized_account(account: &AccountSnapshot) -> bool {
@@ -396,7 +480,7 @@ impl CheckpointHandle {
 }
 
 struct CheckpointAccumulator {
-    accounts: BTreeMap<Address, AccountSnapshot>,
+    accounts: BTreeMap<Address, Arc<AccountSnapshot>>,
     mint_owners: BTreeMap<Address, Address>,
     support_accounts: Vec<Address>,
     slot: u64,
@@ -424,7 +508,7 @@ impl CheckpointAccumulator {
         self.accounts = data
             .accounts
             .into_iter()
-            .map(|account| (account.address, account))
+            .map(|account| (account.address, Arc::new(account)))
             .collect();
         self.mint_owners = data.mint_owners.into_iter().collect();
         self.support_accounts = data.support_accounts;
@@ -439,12 +523,12 @@ impl CheckpointAccumulator {
         });
         if replace {
             self.slot = self.slot.max(account.slot);
-            self.accounts.insert(account.address, account);
+            self.accounts.insert(account.address, Arc::new(account));
             self.dirty = true;
         }
     }
 
-    fn data(&self) -> CheckpointData {
+    fn write_data(&self) -> CheckpointWriteData {
         let support: std::collections::BTreeSet<_> =
             self.support_accounts.iter().copied().collect();
         let accounts = self
@@ -459,7 +543,7 @@ impl CheckpointAccumulator {
             })
             .cloned()
             .collect();
-        CheckpointData {
+        CheckpointWriteData {
             slot: self.slot,
             accounts,
             mint_owners: self
@@ -472,6 +556,13 @@ impl CheckpointAccumulator {
     }
 }
 
+struct CheckpointWriteData {
+    slot: u64,
+    accounts: Vec<Arc<AccountSnapshot>>,
+    mint_owners: Vec<(Address, Address)>,
+    support_accounts: Vec<Address>,
+}
+
 async fn run_writer(
     store: CheckpointStore,
     interval_duration: Duration,
@@ -481,16 +572,40 @@ async fn run_writer(
     let mut state = CheckpointAccumulator::new(initial);
     let mut tick = tokio::time::interval(interval_duration);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (save_result_sender, mut save_result_receiver) = mpsc::channel(1);
+    let mut save_in_flight = false;
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if state.eligible && state.dirty {
-                    let data = state.data();
-                    if store.save(&data).await.is_ok() {
-                        state.dirty = false;
-                    } else {
-                        tracing::warn!("checkpoint persistence failed");
+                if state.eligible && state.dirty && !save_in_flight {
+                    let data = state.write_data();
+                    state.dirty = false;
+                    save_in_flight = true;
+                    let checkpoint_slot = data.slot;
+                    let store = store.clone();
+                    let save_result_sender = save_result_sender.clone();
+                    tokio::spawn(async move {
+                        let result = store
+                            .save_shared(data)
+                            .await
+                            .map(|()| checkpoint_slot)
+                            .map_err(|error| checkpoint_error_class(&error));
+                        let _ = save_result_sender.send(result).await;
+                    });
+                }
+            }
+            result = save_result_receiver.recv(), if save_in_flight => {
+                save_in_flight = false;
+                match result {
+                    Some(Ok(checkpoint_slot)) => tracing::info!(
+                        checkpoint_slot,
+                        "checkpoint persisted"
+                    ),
+                    Some(Err(error_class)) => {
+                        state.dirty = true;
+                        tracing::warn!(error_class, "checkpoint persistence failed");
                     }
+                    None => {}
                 }
             }
             command = receiver.recv() => {
@@ -521,6 +636,21 @@ async fn run_writer(
     }
 }
 
+fn checkpoint_error_class(error: &anyhow::Error) -> &'static str {
+    let cause = error.root_cause().to_string();
+    if cause.contains("bounded") {
+        "size_limit"
+    } else if cause.contains("self-consistent") || cause.contains("unsupported public account") {
+        "state_validation"
+    } else if cause.contains("serialization") || cause.contains("compression") {
+        "encoding"
+    } else if cause.contains("write") || cause.contains("permission") || cause.contains("rename") {
+        "filesystem"
+    } else {
+        "unknown"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,7 +678,7 @@ mod tests {
 
     fn test_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "sol-arb-searcher-{name}-{}-{}.json",
+            "sol-arb-searcher-{name}-{}-{}.bin",
             std::process::id(),
             unix_ms().unwrap()
         ))
@@ -574,7 +704,7 @@ mod tests {
         let store = CheckpointStore::new(path.clone());
         let mut persisted = PersistedCheckpoint::from_data(&data()).unwrap();
         persisted.schema_version = CHECKPOINT_SCHEMA_VERSION + 1;
-        tokio::fs::write(&path, serde_json::to_vec(&persisted).unwrap())
+        tokio::fs::write(&path, encode_checkpoint(&persisted).unwrap())
             .await
             .unwrap();
         assert!(matches!(
@@ -590,7 +720,7 @@ mod tests {
         let store = CheckpointStore::new(path.clone());
         let mut persisted = PersistedCheckpoint::from_data(&data()).unwrap();
         persisted.protocol_fingerprint = "incompatible".to_owned();
-        tokio::fs::write(&path, serde_json::to_vec(&persisted).unwrap())
+        tokio::fs::write(&path, encode_checkpoint(&persisted).unwrap())
             .await
             .unwrap();
         assert!(matches!(
@@ -607,8 +737,16 @@ mod tests {
         let handle =
             CheckpointHandle::spawn(store.clone(), Duration::from_millis(1), 64, Some(data()));
         assert!(handle.synced(42, Vec::new()).await);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(matches!(store.load().await, CheckpointLoad::Ready(_)));
+        let loaded = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if matches!(store.load().await, CheckpointLoad::Ready(_)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(loaded.is_ok());
         drop(handle);
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -619,13 +757,25 @@ mod tests {
         let store = CheckpointStore::new(path.clone());
         let mut persisted = PersistedCheckpoint::from_data(&data()).unwrap();
         persisted.support_accounts = vec![Address::new([9; 32])];
-        tokio::fs::write(&path, serde_json::to_vec(&persisted).unwrap())
+        tokio::fs::write(&path, encode_checkpoint(&persisted).unwrap())
             .await
             .unwrap();
         assert!(matches!(
             store.load().await,
             CheckpointLoad::Rejected(CheckpointRejection::InvalidState)
         ));
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn inconsistent_state_never_replaces_a_valid_checkpoint() {
+        let path = test_path("preserve-valid");
+        let store = CheckpointStore::new(path.clone());
+        store.save(&data()).await.unwrap();
+        let mut inconsistent = data();
+        inconsistent.support_accounts = vec![Address::new([9; 32])];
+        assert!(store.save(&inconsistent).await.is_err());
+        assert!(matches!(store.load().await, CheckpointLoad::Ready(_)));
         let _ = tokio::fs::remove_file(path).await;
     }
 

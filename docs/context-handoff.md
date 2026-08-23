@@ -172,12 +172,10 @@ Live sending remains disabled by default.
 The independent outcome monitor remains a subsequent implementation gate.
 Automatic ATA preparation is available as a separately authorized Executor
 Client control plane with a persistent, bounded target-account cache; it
-remains disabled by default. The repository-owned, fail-closed Surfpool
-E2E harness is implemented, but its four real-protocol scenarios still require
-an explicitly selected public market, hash-matched Executor artifact, and
-caller-provided remote account datasource before they can be accepted as
-executed regression evidence. Any mainnet smoke test remains separately
-authorized.
+remains disabled by default. The repository-owned, fail-closed Surfpool E2E
+harness is implemented and its four real-protocol scenarios have executed
+successfully against a currently viable public-state fixture and a hash-matched
+Executor artifact. Any mainnet smoke test remains separately authorized.
 
 ADR-025 accepts a staged migration of the external real-time data plane from
 WSS to Yellowstone gRPC while retaining HTTP RPC for complete snapshots and
@@ -193,7 +191,10 @@ closed into a new recovery rather than publishing partial state. G3 is also
 complete: a versioned public-state checkpoint enables bounded `from_slot`
 replay only when the provider covers the full interval; incompatible, stale,
 incomplete, or discontinuous recovery falls back to a fenced full snapshot.
-G4 operational parity remains unfinished, so this checkpoint is not a
-production acceptance. Detailed gates and evidence are in
+G4 read-only operational parity is complete: deterministic tests, four
+controlled Surfpool paths, Yellowstone cold start, bounded replay, checkpoint
+persistence, capability probing, and WSS rollback parity all passed. This is a
+data-plane acceptance, not a security audit, profitability claim, or authority
+to send a mainnet transaction. Detailed gates and evidence are in
 `docs/yellowstone-migration.md`. No credential is stored in repository
 artifacts.
