@@ -1,6 +1,9 @@
 //! Market-data process entry point.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result};
 use arb_candidate_feed::{
@@ -9,12 +12,13 @@ use arb_candidate_feed::{
 use arb_protocol_adapters::{meteora, pump};
 use sol_arb_searcher::{
     candidate::{RankedCandidateSet, ScoreWeights},
-    config::SearcherConfig,
-    ingestion::{ChainEvent, HeliusSlotSource, HeliusWssSource},
+    config::{IngestionTransport, SearcherConfig},
+    ingestion::{ChainEvent, RealtimeSource, WssRealtimeSource},
     pool_registry::{PoolRegistry, RegistryHealth},
     publisher::CandidatePublisher,
     recovery::RecoveryBuffer,
     rpc::{ReconciliationSnapshot, RpcReconciler},
+    yellowstone::YellowstoneSource,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
@@ -60,12 +64,6 @@ async fn main() -> Result<()> {
             tracing::error!(error = %error, "candidate feed stopped");
         }
     });
-    let (slot_sender, mut slot_receiver) = watch::channel(0_u64);
-    let slot_source = HeliusSlotSource::new(config.wss_url.clone());
-    tokio::spawn(async move {
-        slot_source.run(slot_sender).await;
-    });
-
     let reconciler = RpcReconciler::new(
         config.rpc_url.clone(),
         config.snapshot_rpc_url.clone(),
@@ -73,15 +71,41 @@ async fn main() -> Result<()> {
         config.snapshot_rpc_timeout,
     )?;
     let (sender, mut receiver) = mpsc::channel(config.event_channel_capacity);
-    let source = HeliusWssSource::new(config.wss_url.clone());
+    let source: Arc<dyn RealtimeSource> = match config.ingestion_transport {
+        IngestionTransport::Yellowstone => Arc::new(YellowstoneSource::new(
+            config
+                .grpc_url
+                .as_deref()
+                .context("Yellowstone ingestion endpoint is missing")?,
+            config
+                .grpc_x_token
+                .as_ref()
+                .map(|token| token.expose().to_owned()),
+            config.grpc_connect_timeout,
+        )?),
+        IngestionTransport::Wss => Arc::new(WssRealtimeSource::new(
+            config
+                .wss_url
+                .clone()
+                .context("WSS ingestion endpoint is missing")?,
+        )),
+    };
+    tracing::info!(
+        transport = source.transport_name(),
+        "chain ingestion selected"
+    );
+    let (slot_sender, mut slot_receiver) = watch::channel(0_u64);
     let ingestion_sender = sender.clone();
-    let (wss_ready_sender, mut wss_ready_receiver) = watch::channel(false);
+    let (source_ready_sender, mut source_ready_receiver) = watch::channel(false);
     tokio::spawn(async move {
-        if let Err(error) = source.run(ingestion_sender, wss_ready_sender).await {
+        if let Err(error) = source
+            .run(ingestion_sender, slot_sender, source_ready_sender)
+            .await
+        {
             tracing::error!(error = %error, "chain ingestion stopped");
         }
     });
-    wait_for_wss_ready(&mut wss_ready_receiver).await?;
+    wait_for_source_ready(&mut source_ready_receiver).await?;
 
     let mut registry = PoolRegistry::default();
     let mut ranked = RankedCandidateSet::new(
@@ -120,11 +144,11 @@ async fn main() -> Result<()> {
                 }
                 registry.observe_slot(*slot_receiver.borrow_and_update());
             }
-            changed = wss_ready_receiver.changed() => {
+            changed = source_ready_receiver.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                if *wss_ready_receiver.borrow_and_update()
+                if *source_ready_receiver.borrow_and_update()
                     && recovery_needed
                     && !recovery_active
                 {
@@ -143,7 +167,7 @@ async fn main() -> Result<()> {
                 };
                 recovery_active = false;
                 if generation == recovery_generation {
-                    if !*wss_ready_receiver.borrow() {
+                    if !*source_ready_receiver.borrow() {
                         recovery_needed = true;
                         continue;
                     }
@@ -179,7 +203,7 @@ async fn main() -> Result<()> {
                     );
                 } else {
                     recovery_needed = true;
-                    if *wss_ready_receiver.borrow() {
+                    if *source_ready_receiver.borrow() {
                         spawn_recovery(
                             reconciler.clone(),
                             recovery_sender.clone(),
@@ -231,7 +255,7 @@ async fn main() -> Result<()> {
                         recovery_buffer.clear();
                         registry.set_health(RegistryHealth::Recovering);
                         publisher.clear();
-                        if !recovery_active && *wss_ready_receiver.borrow() {
+                        if !recovery_active && *source_ready_receiver.borrow() {
                             spawn_recovery(
                                 reconciler.clone(),
                                 recovery_sender.clone(),
@@ -260,7 +284,7 @@ async fn main() -> Result<()> {
                         registry.set_health(RegistryHealth::Recovering);
                         recovery_buffer.clear();
                         recovery_needed = true;
-                        if !recovery_active && *wss_ready_receiver.borrow() {
+                        if !recovery_active && *source_ready_receiver.borrow() {
                             spawn_recovery(
                                 reconciler.clone(),
                                 recovery_sender.clone(),
@@ -339,13 +363,13 @@ async fn main() -> Result<()> {
                     fee_filtered = ranking_diagnostics.fee_filtered,
                     eligible_candidates = ranking_diagnostics.eligible_candidates,
                     fresh_candidates,
-                    wss_pump_pool_updates = ingestion_diagnostics.pump_pools,
-                    wss_pump_global_updates = ingestion_diagnostics.pump_globals,
-                    wss_pump_unrecognized = ingestion_diagnostics.pump_unrecognized,
-                    wss_meteora_pair_updates = ingestion_diagnostics.meteora_pairs,
-                    wss_meteora_bin_array_updates = ingestion_diagnostics.meteora_bin_arrays,
-                    wss_meteora_bitmap_updates = ingestion_diagnostics.meteora_bitmaps,
-                    wss_meteora_unrecognized = ingestion_diagnostics.meteora_unrecognized,
+                    stream_pump_pool_updates = ingestion_diagnostics.pump_pools,
+                    stream_pump_global_updates = ingestion_diagnostics.pump_globals,
+                    stream_pump_unrecognized = ingestion_diagnostics.pump_unrecognized,
+                    stream_meteora_pair_updates = ingestion_diagnostics.meteora_pairs,
+                    stream_meteora_bin_array_updates = ingestion_diagnostics.meteora_bin_arrays,
+                    stream_meteora_bitmap_updates = ingestion_diagnostics.meteora_bitmaps,
+                    stream_meteora_unrecognized = ingestion_diagnostics.meteora_unrecognized,
                     token_owner_updates = ingestion_diagnostics.token_programs,
                     token_owner_lookup_failed = ingestion_diagnostics.token_owner_lookup_failed,
                     token_owner_missing = ingestion_diagnostics.token_owner_missing,
@@ -364,12 +388,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_wss_ready(receiver: &mut watch::Receiver<bool>) -> Result<()> {
+async fn wait_for_source_ready(receiver: &mut watch::Receiver<bool>) -> Result<()> {
     while !*receiver.borrow_and_update() {
         receiver
             .changed()
             .await
-            .context("WSS readiness channel closed before subscriptions were acknowledged")?;
+            .context("ingestion readiness channel closed before the source became ready")?;
     }
     Ok(())
 }

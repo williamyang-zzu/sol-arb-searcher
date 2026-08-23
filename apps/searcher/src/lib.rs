@@ -7,3 +7,4 @@ pub mod pool_registry;
 pub mod publisher;
 pub mod recovery;
 pub mod rpc;
+pub mod yellowstone;

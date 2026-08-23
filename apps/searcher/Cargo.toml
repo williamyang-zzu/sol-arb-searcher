@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 arb-contracts = { path = "../../crates/contracts" }
 arb-candidate-feed = { path = "../../crates/candidate-feed" }
 arb-protocol-adapters = { path = "../../crates/protocol-adapters" }
@@ -23,6 +24,8 @@ tokio-tungstenite.workspace = true
 tonic.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+yellowstone-grpc-client.workspace = true
+yellowstone-grpc-proto.workspace = true
 
 [lints]
 workspace = true

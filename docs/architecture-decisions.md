@@ -248,7 +248,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-022: Reconcile a complete pool directory behind a subscription-first fence
 
-- Status: accepted
+- Status: superseded by ADR-025
 - Decision: Searcher must confirm its account/log subscriptions before an RPC
   cold-start or gap-recovery snapshot begins. Reconciliation enumerates Pump
   Pool and Meteora Pair accounts with pinned discriminator filters, joins them
@@ -298,6 +298,42 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   before revalidation. Candidate expiry validation remains mandatory; this
   optimization never extends validity or treats a different account dependency
   as ready.
+
+## ADR-025: Use Yellowstone gRPC as the primary real-time chain data plane
+
+- Status: accepted for staged implementation
+- Decision: use an external Yellowstone gRPC provider as Searcher's primary
+  transaction, account, and slot stream. Keep HTTP RPC for filtered cold-start
+  snapshots, point-in-time enrichment/calibration, simulation, submission, and
+  status reads. The internal Searcher-to-Executor candidate feed remains a
+  separate gRPC contract. WSS is retained only as an explicitly selected
+  migration rollback transport; there is no silent or active-active failover.
+- Rationale: transaction updates already include transaction/meta data, account
+  updates carry authoritative write versions, and slot updates provide a common
+  freshness/continuity clock. This removes per-transaction RPC hydration and
+  avoids using WSS logs as the primary state source without conflating real-time
+  delivery with complete historical directory construction.
+- Consequence: provider support for filters, dynamic subscription replacement,
+  unary slot reads, and replay must be measured before production wiring. The
+  gRPC reader performs no RPC, persistence, decoding-heavy ranking, or signing;
+  it writes normalized messages into bounded queues. Queue overflow, stream
+  discontinuity, dead slots, or an unavailable required replay range mark the
+  registry non-publishable and trigger fail-closed recovery.
+
+  Startup and gap recovery use a subscription-first fence: open the external
+  stream and record a fence slot, buffer updates, obtain a filtered HTTP RPC
+  snapshot whose context is at least that fence, then replay buffered account
+  writes ordered by `(slot, write_version)`. A persistent checkpoint may later
+  resume with `from_slot`; a full snapshot is still required when the checkpoint
+  is absent/incompatible, the provider cannot replay the required range, or a
+  continuity gap is detected. Transaction filters are used for activity and
+  discovery hints; account updates remain authoritative for pool state.
+
+  Migration is capability-gated and proceeds through an isolated read-only
+  probe, normalized ingestion parity, recovery/checkpoint tests, controlled
+  snapshot parity, and read-only mainnet observation before WSS can be disabled.
+  The operational stages and exit criteria are recorded in
+  `docs/yellowstone-migration.md`.
 
 ## Decision update rule
 

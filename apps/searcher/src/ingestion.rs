@@ -9,6 +9,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use arb_contracts::Address;
 use arb_protocol_adapters::{meteora, pump, AccountSnapshot};
+use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -33,6 +34,55 @@ pub enum ChainEvent {
     GapDetected,
     TokenProgramLookupFailed,
     TokenProgramOwnerMissing,
+}
+
+#[async_trait]
+pub trait RealtimeSource: Send + Sync {
+    /// Runs the selected real-time source until the downstream pipeline closes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the source supervisor cannot continue.
+    async fn run(
+        &self,
+        events: mpsc::Sender<ChainEvent>,
+        slots: watch::Sender<u64>,
+        ready: watch::Sender<bool>,
+    ) -> Result<()>;
+
+    fn transport_name(&self) -> &'static str;
+}
+
+pub struct WssRealtimeSource {
+    endpoint: String,
+}
+
+impl WssRealtimeSource {
+    #[must_use]
+    pub fn new(endpoint: String) -> Self {
+        Self { endpoint }
+    }
+}
+
+#[async_trait]
+impl RealtimeSource for WssRealtimeSource {
+    async fn run(
+        &self,
+        events: mpsc::Sender<ChainEvent>,
+        slots: watch::Sender<u64>,
+        ready: watch::Sender<bool>,
+    ) -> Result<()> {
+        let event_source = HeliusWssSource::new(self.endpoint.clone());
+        let slot_source = HeliusSlotSource::new(self.endpoint.clone());
+        tokio::select! {
+            result = event_source.run(events, ready) => result,
+            () = slot_source.run(slots) => Err(anyhow!("WSS slot source stopped unexpectedly")),
+        }
+    }
+
+    fn transport_name(&self) -> &'static str {
+        "wss"
+    }
 }
 
 pub struct HeliusWssSource {

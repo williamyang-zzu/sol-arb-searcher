@@ -1,0 +1,452 @@
+//! Yellowstone gRPC implementation of the public real-time ingestion boundary.
+
+use std::{collections::HashMap, time::Duration};
+
+use anyhow::{anyhow, bail, Context, Result};
+use arb_contracts::Address;
+use arb_protocol_adapters::{meteora, pump, AccountSnapshot};
+use async_trait::async_trait;
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    sync::{mpsc, watch},
+    time::{interval, sleep, MissedTickBehavior},
+};
+use yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcClient};
+use yellowstone_grpc_proto::prelude::{
+    subscribe_request_filter_accounts_filter::Filter as AccountFilter,
+    subscribe_request_filter_accounts_filter_memcmp::Data as MemcmpData,
+    subscribe_update::UpdateOneof, CommitmentLevel, SlotStatus, SubscribeRequest,
+    SubscribeRequestAccountsDataSlice, SubscribeRequestFilterAccounts,
+    SubscribeRequestFilterAccountsFilter, SubscribeRequestFilterAccountsFilterMemcmp,
+    SubscribeRequestFilterSlots, SubscribeRequestFilterTransactions, SubscribeRequestPing,
+    SubscribeUpdateAccount, SubscribeUpdateTransaction,
+};
+
+use crate::ingestion::{ChainEvent, RealtimeSource};
+
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_ACCOUNT_PREFIX_LEN: u64 = pump::GLOBAL_CONFIG_PREFIX_LEN as u64;
+
+pub struct YellowstoneSource {
+    endpoint: String,
+    x_token: Option<String>,
+    connect_timeout: Duration,
+}
+
+impl YellowstoneSource {
+    /// Creates a source without logging or exposing provider configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint is empty or uses an unsupported URL
+    /// scheme.
+    pub fn new(endpoint: &str, x_token: Option<String>, connect_timeout: Duration) -> Result<Self> {
+        Ok(Self {
+            endpoint: normalize_endpoint(endpoint)?,
+            x_token,
+            connect_timeout,
+        })
+    }
+
+    async fn run_connection(
+        &self,
+        events: &mpsc::Sender<ChainEvent>,
+        slots: &watch::Sender<u64>,
+        ready: &watch::Sender<bool>,
+    ) -> Result<()> {
+        let mut client = self.connect().await?;
+        let (mut request_sink, mut stream) = client
+            .subscribe_with_request(Some(subscription_request(None)))
+            .await
+            .context("Yellowstone subscription rejected")?;
+        ready.send_replace(true);
+
+        let mut keepalive = interval(KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                _ = keepalive.tick() => {
+                    request_sink
+                        .send(ping_request())
+                        .await
+                        .context("Yellowstone keepalive send failed")?;
+                }
+                update = stream.next() => {
+                    let update = update
+                        .ok_or_else(|| anyhow!("Yellowstone stream ended"))?
+                        .context("Yellowstone stream status failure")?;
+                    match update.update_oneof {
+                        Some(UpdateOneof::Account(account)) => {
+                            try_emit(events, ChainEvent::Account(normalize_account(account)?))?;
+                        }
+                        Some(UpdateOneof::Transaction(transaction)) => {
+                            for event in normalize_transaction(&update.filters, &transaction)? {
+                                try_emit(events, event)?;
+                            }
+                        }
+                        Some(UpdateOneof::Slot(slot)) => {
+                            if slot.status == SlotStatus::SlotDead as i32 {
+                                try_emit(events, ChainEvent::GapDetected)?;
+                            } else {
+                                slots.send_if_modified(|current| {
+                                    if slot.slot > *current {
+                                        *current = slot.slot;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            }
+                        }
+                        Some(UpdateOneof::Ping(_)) => {
+                            request_sink
+                                .send(ping_request())
+                                .await
+                                .context("Yellowstone ping response failed")?;
+                        }
+                        Some(_) | None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn connect(
+        &self,
+    ) -> Result<yellowstone_grpc_client::GeyserGrpcClient<impl tonic::service::Interceptor>> {
+        GeyserGrpcClient::build_from_shared(self.endpoint.clone())
+            .context("invalid configured Yellowstone endpoint")?
+            .x_token(self.x_token.clone())
+            .context("invalid configured Yellowstone authorization token")?
+            .connect_timeout(self.connect_timeout)
+            .timeout(self.connect_timeout)
+            .tcp_nodelay(true)
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_while_idle(true)
+            .tls_config(ClientTlsConfig::new().with_native_roots())
+            .context("failed to configure Yellowstone TLS")?
+            .connect()
+            .await
+            .context("failed to connect to configured Yellowstone endpoint")
+    }
+}
+
+#[async_trait]
+impl RealtimeSource for YellowstoneSource {
+    async fn run(
+        &self,
+        events: mpsc::Sender<ChainEvent>,
+        slots: watch::Sender<u64>,
+        ready: watch::Sender<bool>,
+    ) -> Result<()> {
+        let mut reconnect_delay = Duration::from_millis(250);
+        loop {
+            ready.send_replace(false);
+            if let Err(error) = self.run_connection(&events, &slots, &ready).await {
+                ready.send_replace(false);
+                tracing::warn!(
+                    error_class = classify_error(&error),
+                    "Yellowstone stream disconnected"
+                );
+                if events.send(ChainEvent::GapDetected).await.is_err() {
+                    return Ok(());
+                }
+            }
+            sleep(reconnect_delay).await;
+            reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(8));
+        }
+    }
+
+    fn transport_name(&self) -> &'static str {
+        "yellowstone"
+    }
+}
+
+fn normalize_endpoint(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("Yellowstone endpoint must not be empty");
+    }
+    if value.starts_with("https://") || value.starts_with("http://") {
+        return Ok(value.to_owned());
+    }
+    if value.contains("://") {
+        bail!("Yellowstone endpoint uses an unsupported URL scheme");
+    }
+    Ok(format!("https://{value}"))
+}
+
+#[allow(clippy::zero_sized_map_values)] // Generated protobuf maps use empty message values.
+fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
+    SubscribeRequest {
+        accounts: HashMap::from([
+            account_subscription("pump_pool", pump::program_id(), pump::POOL_DISCRIMINATOR),
+            account_subscription(
+                "pump_global",
+                pump::program_id(),
+                pump::GLOBAL_CONFIG_DISCRIMINATOR,
+            ),
+            account_subscription(
+                "meteora_pair",
+                meteora::program_id(),
+                meteora::LB_PAIR_DISCRIMINATOR,
+            ),
+            account_subscription(
+                "meteora_bin_array",
+                meteora::program_id(),
+                meteora::BIN_ARRAY_DISCRIMINATOR,
+            ),
+            account_subscription(
+                "meteora_bitmap",
+                meteora::program_id(),
+                meteora::BITMAP_EXTENSION_DISCRIMINATOR,
+            ),
+        ]),
+        slots: HashMap::from([(
+            "slots".to_owned(),
+            SubscribeRequestFilterSlots {
+                filter_by_commitment: Some(false),
+                interslot_updates: Some(false),
+            },
+        )]),
+        transactions: HashMap::from([
+            transaction_subscription("pump_activity", pump::program_id()),
+            transaction_subscription("meteora_activity", meteora::program_id()),
+        ]),
+        transactions_status: HashMap::new(),
+        blocks: HashMap::new(),
+        blocks_meta: HashMap::new(),
+        entry: HashMap::new(),
+        commitment: Some(CommitmentLevel::Processed as i32),
+        accounts_data_slice: vec![SubscribeRequestAccountsDataSlice {
+            offset: 0,
+            length: MAX_ACCOUNT_PREFIX_LEN,
+        }],
+        ping: None,
+        from_slot,
+    }
+}
+
+fn account_subscription(
+    name: &str,
+    owner: Address,
+    discriminator: [u8; 8],
+) -> (String, SubscribeRequestFilterAccounts) {
+    (
+        name.to_owned(),
+        SubscribeRequestFilterAccounts {
+            account: Vec::new(),
+            owner: vec![owner.to_string()],
+            filters: vec![SubscribeRequestFilterAccountsFilter {
+                filter: Some(AccountFilter::Memcmp(
+                    SubscribeRequestFilterAccountsFilterMemcmp {
+                        offset: 0,
+                        data: Some(MemcmpData::Bytes(discriminator.to_vec())),
+                    },
+                )),
+            }],
+            nonempty_txn_signature: None,
+        },
+    )
+}
+
+fn transaction_subscription(
+    name: &str,
+    program: Address,
+) -> (String, SubscribeRequestFilterTransactions) {
+    (
+        name.to_owned(),
+        SubscribeRequestFilterTransactions {
+            vote: Some(false),
+            failed: Some(false),
+            signature: None,
+            account_include: vec![program.to_string()],
+            account_exclude: Vec::new(),
+            account_required: Vec::new(),
+        },
+    )
+}
+
+#[allow(clippy::zero_sized_map_values)] // Generated protobuf maps use empty message values.
+fn ping_request() -> SubscribeRequest {
+    SubscribeRequest {
+        accounts: HashMap::new(),
+        slots: HashMap::new(),
+        transactions: HashMap::new(),
+        transactions_status: HashMap::new(),
+        blocks: HashMap::new(),
+        blocks_meta: HashMap::new(),
+        entry: HashMap::new(),
+        commitment: None,
+        accounts_data_slice: Vec::new(),
+        ping: Some(SubscribeRequestPing { id: 1 }),
+        from_slot: None,
+    }
+}
+
+fn normalize_account(update: SubscribeUpdateAccount) -> Result<AccountSnapshot> {
+    let account = update
+        .account
+        .ok_or_else(|| anyhow!("Yellowstone account update is missing account data"))?;
+    Ok(AccountSnapshot {
+        address: parse_address(&account.pubkey, "account pubkey")?,
+        owner: parse_address(&account.owner, "account owner")?,
+        slot: update.slot,
+        local_sequence: account.write_version,
+        data: account.data,
+    })
+}
+
+fn normalize_transaction(
+    filters: &[String],
+    update: &SubscribeUpdateTransaction,
+) -> Result<Vec<ChainEvent>> {
+    let info = update
+        .transaction
+        .as_ref()
+        .ok_or_else(|| anyhow!("Yellowstone transaction update is missing transaction data"))?;
+    let signature = bs58::encode(&info.signature).into_string();
+    let message = info
+        .transaction
+        .as_ref()
+        .and_then(|transaction| transaction.message.as_ref());
+    let has_program = |program: Address, filter: &str| {
+        filters.iter().any(|value| value == filter)
+            || message.is_some_and(|message| {
+                message
+                    .account_keys
+                    .iter()
+                    .any(|key| key.as_slice() == program.to_bytes())
+            })
+    };
+    let mut events = Vec::with_capacity(2);
+    if has_program(pump::program_id(), "pump_activity") {
+        events.push(ChainEvent::Activity {
+            slot: update.slot,
+            signature: signature.clone(),
+            program: pump::program_id(),
+        });
+    }
+    if has_program(meteora::program_id(), "meteora_activity") {
+        events.push(ChainEvent::Activity {
+            slot: update.slot,
+            signature,
+            program: meteora::program_id(),
+        });
+    }
+    Ok(events)
+}
+
+fn parse_address(bytes: &[u8], field: &str) -> Result<Address> {
+    let value: [u8; 32] = bytes
+        .try_into()
+        .with_context(|| format!("Yellowstone {field} must contain 32 bytes"))?;
+    Ok(Address::new(value))
+}
+
+fn try_emit(sender: &mpsc::Sender<ChainEvent>, event: ChainEvent) -> Result<()> {
+    sender.try_send(event).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => anyhow!("normalized event queue overflow"),
+        mpsc::error::TrySendError::Closed(_) => anyhow!("normalized event receiver closed"),
+    })
+}
+
+fn classify_error(error: &anyhow::Error) -> &'static str {
+    match error.root_cause().to_string().as_str() {
+        "normalized event queue overflow" => "queue_overflow",
+        "normalized event receiver closed" => "receiver_closed",
+        _ => "transport_or_protocol",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yellowstone_grpc_proto::prelude::{
+        Message, SubscribeUpdateAccountInfo, SubscribeUpdateTransactionInfo, Transaction,
+    };
+
+    #[test]
+    fn builds_pinned_static_subscription() {
+        let request = subscription_request(None);
+        assert_eq!(request.accounts.len(), 5);
+        assert_eq!(request.transactions.len(), 2);
+        assert_eq!(request.slots.len(), 1);
+        assert_eq!(
+            request.accounts_data_slice[0].length,
+            MAX_ACCOUNT_PREFIX_LEN
+        );
+        assert!(request.accounts.contains_key("pump_pool"));
+        assert!(request.accounts.contains_key("meteora_pair"));
+    }
+
+    #[test]
+    fn normalizes_account_write_version_as_source_sequence() {
+        let update = SubscribeUpdateAccount {
+            account: Some(SubscribeUpdateAccountInfo {
+                pubkey: vec![1; 32],
+                lamports: 0,
+                owner: pump::program_id().to_bytes().to_vec(),
+                executable: false,
+                rent_epoch: 0,
+                data: pump::POOL_DISCRIMINATOR.to_vec(),
+                write_version: 77,
+                txn_signature: None,
+            }),
+            slot: 42,
+            is_startup: false,
+        };
+        let normalized = normalize_account(update).unwrap();
+        assert_eq!(normalized.slot, 42);
+        assert_eq!(normalized.local_sequence, 77);
+        assert_eq!(normalized.owner, pump::program_id());
+    }
+
+    #[test]
+    fn detects_activity_from_transaction_message_without_filter_labels() {
+        let update = SubscribeUpdateTransaction {
+            transaction: Some(SubscribeUpdateTransactionInfo {
+                signature: vec![9; 64],
+                is_vote: false,
+                transaction: Some(Transaction {
+                    signatures: Vec::new(),
+                    message: Some(Message {
+                        header: None,
+                        account_keys: vec![meteora::program_id().to_bytes().to_vec()],
+                        recent_blockhash: Vec::new(),
+                        instructions: Vec::new(),
+                        versioned: false,
+                        address_table_lookups: Vec::new(),
+                    }),
+                }),
+                meta: None,
+                index: 0,
+            }),
+            slot: 99,
+        };
+        let events = normalize_transaction(&[], &update).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            ChainEvent::Activity { slot: 99, program, .. } if *program == meteora::program_id()
+        ));
+    }
+
+    #[test]
+    fn queue_overflow_is_fail_closed() {
+        let (sender, _receiver) = mpsc::channel(1);
+        sender.try_send(ChainEvent::GapDetected).unwrap();
+        let error = try_emit(&sender, ChainEvent::GapDetected).unwrap_err();
+        assert_eq!(classify_error(&error), "queue_overflow");
+    }
+
+    #[test]
+    fn endpoint_normalization_accepts_host_port_without_exposing_it() {
+        assert_eq!(
+            normalize_endpoint("grpc.example:443").unwrap(),
+            "https://grpc.example:443"
+        );
+        assert!(normalize_endpoint("ftp://grpc.example").is_err());
+    }
+}

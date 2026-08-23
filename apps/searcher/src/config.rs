@@ -1,13 +1,51 @@
-use std::{env, net::SocketAddr, str::FromStr, time::Duration};
+use std::{env, fmt, net::SocketAddr, str::FromStr, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use arb_contracts::ExecutionProfileId;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IngestionTransport {
+    Yellowstone,
+    Wss,
+}
+
+impl FromStr for IngestionTransport {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "yellowstone" => Ok(Self::Yellowstone),
+            "wss" => Ok(Self::Wss),
+            _ => bail!("SEARCHER_INGESTION_TRANSPORT must be yellowstone or wss"),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SecretString(String);
+
+impl SecretString {
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[redacted]")
+    }
+}
+
+#[derive(Clone)]
 pub struct SearcherConfig {
     pub rpc_url: String,
     pub snapshot_rpc_url: String,
-    pub wss_url: String,
+    pub ingestion_transport: IngestionTransport,
+    pub grpc_url: Option<String>,
+    pub grpc_x_token: Option<SecretString>,
+    pub grpc_connect_timeout: Duration,
+    pub wss_url: Option<String>,
     pub feed_bind: SocketAddr,
     pub profile_id: ExecutionProfileId,
     pub event_channel_capacity: usize,
@@ -34,7 +72,21 @@ impl SearcherConfig {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| rpc_url.clone());
-        let wss_url = required("SEARCHER_WSS_URL")?;
+        let ingestion_transport = IngestionTransport::from_str(
+            &env::var("SEARCHER_INGESTION_TRANSPORT").unwrap_or_else(|_| "yellowstone".to_owned()),
+        )?;
+        let grpc_url = optional("SEARCHER_GRPC_URL");
+        let grpc_x_token = optional("SEARCHER_GRPC_X_TOKEN").map(SecretString);
+        let wss_url = optional("SEARCHER_WSS_URL");
+        match ingestion_transport {
+            IngestionTransport::Yellowstone if grpc_url.is_none() => {
+                bail!("SEARCHER_GRPC_URL is required for Yellowstone ingestion");
+            }
+            IngestionTransport::Wss if wss_url.is_none() => {
+                bail!("SEARCHER_WSS_URL is required for WSS ingestion");
+            }
+            _ => {}
+        }
         let feed_bind: SocketAddr = parse("CANDIDATE_FEED_BIND", "127.0.0.1:50051")?;
         if !feed_bind.ip().is_loopback()
             && env::var("CANDIDATE_FEED_ALLOW_REMOTE").as_deref() != Ok("true")
@@ -48,9 +100,15 @@ impl SearcherConfig {
         let candidate_ttl_slots = parse("SEARCHER_CANDIDATE_TTL_SLOTS", "32")?;
         let activity_window = Duration::from_secs(parse("SEARCHER_ACTIVITY_WINDOW_SECS", "120")?);
         let rpc_timeout = Duration::from_millis(parse("SEARCHER_RPC_TIMEOUT_MS", "15000")?);
+        let grpc_connect_timeout =
+            Duration::from_millis(parse("SEARCHER_GRPC_CONNECT_TIMEOUT_MS", "10000")?);
         let snapshot_rpc_timeout =
             Duration::from_millis(parse("SEARCHER_SNAPSHOT_RPC_TIMEOUT_MS", "60000")?);
-        if candidate_ttl_slots == 0 || activity_window.is_zero() || rpc_timeout.is_zero() {
+        if candidate_ttl_slots == 0
+            || activity_window.is_zero()
+            || rpc_timeout.is_zero()
+            || grpc_connect_timeout.is_zero()
+        {
             bail!("searcher TTL and timing intervals must be greater than zero");
         }
         if snapshot_rpc_timeout < rpc_timeout || snapshot_rpc_timeout > Duration::from_secs(300) {
@@ -68,6 +126,10 @@ impl SearcherConfig {
         Ok(Self {
             rpc_url,
             snapshot_rpc_url,
+            ingestion_transport,
+            grpc_url,
+            grpc_x_token,
+            grpc_connect_timeout,
             wss_url,
             feed_bind,
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),
@@ -96,6 +158,13 @@ where
 
 fn required(name: &'static str) -> Result<String> {
     env::var(name).with_context(|| format!("missing required environment variable {name}"))
+}
+
+fn optional(name: &'static str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn parse<T>(name: &'static str, default: &'static str) -> Result<T>

@@ -178,3 +178,16 @@ an explicitly selected public market, hash-matched Executor artifact, and
 caller-provided remote account datasource before they can be accepted as
 executed regression evidence. Any mainnet smoke test remains separately
 authorized.
+
+ADR-025 accepts a staged migration of the external real-time data plane from
+WSS to Yellowstone gRPC while retaining HTTP RPC for complete snapshots and
+bounded enrichment. The provider-neutral runtime source and Yellowstone G1
+implementation now exist; Yellowstone is selected by default and WSS is an
+explicit rollback setting. PublicNode capability probing confirmed the three
+required streams, dynamic subscription replacement, and `from_slot` replay;
+its standard health service is optional and unavailable. G2 dynamic support-
+account subscriptions, incremental dirty-route evaluation, and G3 checkpoint/
+recovery semantics remain unfinished, so this checkpoint is not a production
+acceptance. Detailed gates and evidence are in
+`docs/yellowstone-migration.md`. No credential is stored in repository
+artifacts.
