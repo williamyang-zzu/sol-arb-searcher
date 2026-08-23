@@ -14,8 +14,11 @@ use arb_contracts::Address;
 use arb_protocol_adapters::{meteora, pump};
 use sol_arb_searcher::{
     candidate::{RankedCandidateSet, ScoreWeights},
+    checkpoint::{CheckpointData, CheckpointHandle, CheckpointLoad, CheckpointStore},
     config::{IngestionTransport, SearcherConfig},
-    ingestion::{ChainEvent, RealtimeSource, SubscriptionPlan, WssRealtimeSource},
+    ingestion::{
+        ChainEvent, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan, WssRealtimeSource,
+    },
     pool_registry::{PoolRegistry, RegistryHealth},
     publisher::CandidatePublisher,
     recovery::RecoveryBuffer,
@@ -112,6 +115,30 @@ async fn main() -> Result<()> {
         .compact()
         .init();
     let config = SearcherConfig::from_env()?;
+    let checkpoint_store = CheckpointStore::new(config.checkpoint_path.clone());
+    let loaded_checkpoint = match checkpoint_store.load().await {
+        CheckpointLoad::Absent => None,
+        CheckpointLoad::Ready(checkpoint) => Some(checkpoint),
+        CheckpointLoad::Rejected(reason) => {
+            tracing::warn!(reason = ?reason, "checkpoint rejected; full reconciliation required");
+            None
+        }
+    };
+    let resume_request = if config.ingestion_transport == IngestionTransport::Yellowstone {
+        loaded_checkpoint.as_ref().map(|checkpoint| ResumeRequest {
+            checkpoint_slot: checkpoint.slot,
+            overlap_slots: config.replay_overlap_slots,
+            max_replay_slots: config.max_replay_slots,
+        })
+    } else {
+        None
+    };
+    let checkpoint = CheckpointHandle::spawn(
+        checkpoint_store,
+        config.checkpoint_interval,
+        config.event_channel_capacity,
+        loaded_checkpoint.clone(),
+    );
     let epoch = unix_ms()?.max(1);
     let (mut publisher, receiver) = CandidatePublisher::new(epoch);
     let feed_service = CandidateFeedService::new(receiver, config.profile_id);
@@ -160,6 +187,7 @@ async fn main() -> Result<()> {
         watch::channel(SubscriptionPlan::bootstrap(0));
     let ingestion_sender = sender.clone();
     let (source_ready_sender, mut source_ready_receiver) = watch::channel(false);
+    let (startup_mode_sender, startup_mode_receiver) = watch::channel(StartupMode::Pending);
     tokio::spawn(async move {
         if let Err(error) = source
             .run(
@@ -167,6 +195,8 @@ async fn main() -> Result<()> {
                 slot_sender,
                 source_ready_sender,
                 subscription_receiver,
+                startup_mode_sender,
+                resume_request,
             )
             .await
         {
@@ -174,6 +204,7 @@ async fn main() -> Result<()> {
         }
     });
     wait_for_source_ready(&mut source_ready_receiver).await?;
+    let startup_mode = *startup_mode_receiver.borrow();
 
     let mut registry = PoolRegistry::default();
     let mut ranked = RankedCandidateSet::new(
@@ -186,17 +217,37 @@ async fn main() -> Result<()> {
             fees: config.score_fee_weight,
         },
     );
-    registry.set_health(RegistryHealth::Recovering);
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
     let mut recovery_generation = 0_u64;
-    let mut recovery_active = true;
+    let mut replay_active = matches!(startup_mode, StartupMode::Replay { .. });
+    let mut replay_checkpoint_support = loaded_checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.support_accounts.clone());
+    let mut recovery_active = !replay_active;
     let mut recovery_needed = false;
     let mut recovery_buffer = RecoveryBuffer::new(config.event_channel_capacity);
-    spawn_recovery(
-        reconciler.clone(),
-        recovery_sender.clone(),
-        recovery_generation,
-    );
+    if replay_active {
+        let checkpoint = loaded_checkpoint
+            .as_ref()
+            .context("replay mode requires a validated checkpoint")?;
+        apply_reconciliation(
+            &mut registry,
+            checkpoint.reconciliation_snapshot(),
+            unix_ms()?,
+        );
+        registry.set_health(RegistryHealth::Recovering);
+        tracing::info!(
+            checkpoint_slot = checkpoint.slot,
+            "checkpoint restored; bounded replay recovery started"
+        );
+    } else {
+        registry.set_health(RegistryHealth::Recovering);
+        spawn_recovery(
+            reconciler.clone(),
+            recovery_sender.clone(),
+            recovery_generation,
+        );
+    }
     let mut ingestion_diagnostics = IngestionDiagnostics::default();
     let mut diagnostics_tick = tokio::time::interval(DIAGNOSTICS_INTERVAL);
     diagnostics_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -250,6 +301,12 @@ async fn main() -> Result<()> {
                     }
                     let recovery_diagnostics = snapshot.diagnostics;
                     let snapshot_support_accounts = snapshot.support_accounts.clone();
+                    if !checkpoint
+                        .replace(CheckpointData::from_reconciliation(&snapshot))
+                        .await
+                    {
+                        tracing::warn!("checkpoint writer stopped accepting replacement state");
+                    }
                     apply_reconciliation(&mut registry, snapshot, unix_ms()?);
                     let buffered_updates = recovery_buffer.len();
                     let (accounts, token_programs) = recovery_buffer.take();
@@ -263,15 +320,22 @@ async fn main() -> Result<()> {
                             &reconciler,
                             &sender,
                         );
+                        if !checkpoint.account(account).await {
+                            tracing::warn!("checkpoint writer stopped accepting account state");
+                        }
                     }
                     for (mint, program) in token_programs {
                         registry.set_token_program(mint, program);
+                        if !checkpoint.token_program(mint, program).await {
+                            tracing::warn!("checkpoint writer stopped accepting token state");
+                        }
                     }
                     let current_support_accounts = registry.support_account_addresses();
                     if config.ingestion_transport == IngestionTransport::Yellowstone
                         && current_support_accounts != snapshot_support_accounts
                     {
                         recovery_generation = recovery_generation.saturating_add(1);
+                        let _ = checkpoint.recovering().await;
                         subscription_sender.send_replace(SubscriptionPlan::bootstrap(
                             recovery_generation,
                         ));
@@ -295,8 +359,14 @@ async fn main() -> Result<()> {
                     dirty_candidates.merge(DirtyImpact::All);
                     subscription_sender.send_replace(SubscriptionPlan::targeted(
                         recovery_generation,
-                        current_support_accounts,
+                        current_support_accounts.clone(),
                     ));
+                    if !checkpoint
+                        .synced(registry.latest_slot(), current_support_accounts)
+                        .await
+                    {
+                        tracing::warn!("checkpoint writer stopped before synchronized state");
+                    }
                     tracing::info!(
                         context_slot = registry.latest_slot(),
                         pump_pools = recovery_diagnostics.pump_pools,
@@ -337,7 +407,8 @@ async fn main() -> Result<()> {
                             drop((signature, program));
                             true
                         }
-                        ChainEvent::GapDetected => {
+                        ChainEvent::ReplayComplete { .. } => true,
+                        ChainEvent::GapDetected(_) => {
                             ingestion_diagnostics.gaps =
                                 ingestion_diagnostics.gaps.saturating_add(1);
                             false
@@ -357,6 +428,7 @@ async fn main() -> Result<()> {
                     };
                     if !buffered {
                         recovery_generation = recovery_generation.saturating_add(1);
+                        let _ = checkpoint.recovering().await;
                         subscription_sender.send_replace(SubscriptionPlan::bootstrap(
                             recovery_generation,
                         ));
@@ -387,14 +459,16 @@ async fn main() -> Result<()> {
                             &sender,
                         );
                         dirty_candidates.merge(impact.candidates);
-                        if impact.support_set_may_change
+                        let support_recovery_required = impact.support_set_may_change
+                            && !replay_active
                             && config.ingestion_transport == IngestionTransport::Yellowstone
                             && !targeted_subscription_matches(
                                 &subscription_sender,
                                 &registry.support_account_addresses(),
-                            )
-                        {
+                            );
+                        if support_recovery_required {
                             recovery_generation = recovery_generation.saturating_add(1);
+                            let _ = checkpoint.recovering().await;
                             subscription_sender.send_replace(SubscriptionPlan::bootstrap(
                                 recovery_generation,
                             ));
@@ -413,10 +487,73 @@ async fn main() -> Result<()> {
                             }
                             continue;
                         }
+                        if !checkpoint.account(account).await {
+                            tracing::warn!("checkpoint writer stopped accepting account state");
+                        }
                     }
-                    ChainEvent::GapDetected => {
+                    ChainEvent::ReplayComplete { target_slot } => {
+                        if !replay_active {
+                            continue;
+                        }
+                        registry.observe_slot(target_slot);
+                        let current_support_accounts = registry.support_account_addresses();
+                        let support_is_complete = replay_checkpoint_support
+                            .as_ref()
+                            .is_some_and(|checkpoint_support| {
+                                checkpoint_support == &current_support_accounts
+                            });
+                        if !support_is_complete {
+                            replay_active = false;
+                            replay_checkpoint_support = None;
+                            recovery_generation = recovery_generation.saturating_add(1);
+                            let _ = checkpoint.recovering().await;
+                            subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                                recovery_generation,
+                            ));
+                            registry.set_health(RegistryHealth::Recovering);
+                            publisher.clear();
+                            recovery_buffer.clear();
+                            recovery_needed = true;
+                            if !recovery_active && *source_ready_receiver.borrow() {
+                                spawn_recovery(
+                                    reconciler.clone(),
+                                    recovery_sender.clone(),
+                                    recovery_generation,
+                                );
+                                recovery_active = true;
+                                recovery_needed = false;
+                            }
+                            tracing::warn!(
+                                "replayed dependency set changed; full reconciliation required"
+                            );
+                            continue;
+                        }
+                        replay_active = false;
+                        replay_checkpoint_support = None;
+                        registry.set_health(RegistryHealth::Synced);
+                        dirty_candidates.merge(DirtyImpact::All);
+                        subscription_sender.send_replace(SubscriptionPlan::targeted(
+                            recovery_generation,
+                            current_support_accounts.clone(),
+                        ));
+                        if !checkpoint
+                            .synced(registry.latest_slot(), current_support_accounts)
+                            .await
+                        {
+                            tracing::warn!("checkpoint writer stopped before replay commit");
+                        }
+                        tracing::info!(
+                            replay_target_slot = target_slot,
+                            context_slot = registry.latest_slot(),
+                            "bounded checkpoint replay completed"
+                        );
+                    }
+                    ChainEvent::GapDetected(_) => {
                         ingestion_diagnostics.gaps = ingestion_diagnostics.gaps.saturating_add(1);
+                        replay_active = false;
+                        replay_checkpoint_support = None;
                         recovery_generation = recovery_generation.saturating_add(1);
+                        let _ = checkpoint.recovering().await;
                         subscription_sender.send_replace(SubscriptionPlan::bootstrap(
                             recovery_generation,
                         ));
@@ -440,6 +577,9 @@ async fn main() -> Result<()> {
                         ingestion_diagnostics.token_programs =
                             ingestion_diagnostics.token_programs.saturating_add(1);
                         registry.set_token_program(mint, program);
+                        if !checkpoint.token_program(mint, program).await {
+                            tracing::warn!("checkpoint writer stopped accepting token state");
+                        }
                         dirty_candidates.merge(DirtyImpact::Target(mint));
                     }
                     ChainEvent::TokenProgramLookupFailed => {

@@ -115,13 +115,41 @@ recovery remains G3.
 
 ### G3 — checkpoint and recovery
 
-Persist only public continuity metadata needed to resume safely. Validate the
-checkpoint schema/protocol versions, compare it with provider replay range, and
-use `from_slot` only when the entire missing interval is available. Otherwise
-perform subscription-first snapshot reconciliation.
+Persist only the public continuity state needed to resume safely: normalized
+protocol-account prefixes, token-program owners, the exact support dependency
+set, and a committed slot. Validate the checkpoint schema/protocol versions,
+compare it with provider replay range, and use `from_slot` only when the entire
+missing interval is available. Otherwise perform subscription-first snapshot
+reconciliation. Private ranking inputs and execution state never enter the
+checkpoint.
 
 Exit criterion: tests cover clean restart, stale checkpoint, replay unavailable,
 dead slot, stream disconnect, queue overflow, and snapshot fence violation.
+
+Implementation evidence (2026-08-23): Searcher now writes a versioned public-
+state checkpoint from a dedicated bounded background task. Files are size-
+bounded, atomically replaced, private-permission on Unix, and validated against
+the pinned protocol-lock fingerprint, canonical account ordering, supported
+token owners, recognized account layouts, and a self-consistent Meteora
+dependency set. The writer is ineligible while recovery is active and commits
+only after the registry crosses a synchronized boundary.
+
+On a clean Yellowstone restart, the provider's current slot and first replayable
+slot are checked before subscription. Replay starts with a configurable overlap
+before the checkpoint slot and is accepted only when the complete bounded gap
+is available. Candidate publication remains disabled until replay passes its
+live-stream boundary. If the dependency set changed, the replay is discarded
+and subscription-first full reconciliation rebuilds missing support accounts.
+Absent, malformed, incompatible, future, stale, replay-unavailable, or replay-
+rejected checkpoints all take the same safe snapshot fallback. Runtime dead
+slots, disconnects, and queue overflow also clear publication and use full
+reconciliation.
+
+Deterministic tests cover checkpoint round-trip and background commit, schema
+and protocol rejection, dependency inconsistency, bounded replay eligibility,
+future/stale/unavailable replay, dead-slot/disconnect/overflow classification,
+and explicit RPC context-fence rejection. G3 is accepted; provider/state parity
+and operational observation remain G4.
 
 ### G4 — parity and operational acceptance
 

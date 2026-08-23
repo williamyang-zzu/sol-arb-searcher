@@ -355,6 +355,30 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   dirty-set overflow use a full rebuild. WSS remains an explicit rollback and
   ignores Yellowstone-specific subscription plans.
 
+## ADR-027: Resume only from a compatible public-state checkpoint and complete replay range
+
+- Status: accepted
+- Decision: persist a versioned checkpoint containing only normalized public
+  protocol account state, supported token-program owners, the exact Meteora
+  support dependency set, and a committed continuity slot. Validate its schema,
+  pinned-protocol fingerprint, canonical ordering, decoded account ownership,
+  size bound, and dependency self-consistency before use. On Yellowstone startup,
+  request replay from an overlap before the checkpoint slot only when the
+  provider's advertised range covers the entire bounded interval through its
+  current slot.
+- Rationale: a slot alone cannot reconstruct pools that existed before restart
+  and did not change during the replay interval. Persisting public decoded input
+  state makes replay sufficient while excluding private ranking and execution
+  policy. An overlap tolerates delayed same-slot writes; a complete advertised
+  range prevents optimistic recovery across an unknown hole.
+- Consequence: the checkpoint writer is a bounded background task, is disabled
+  during recovery, and atomically replaces a private-permission local file only
+  after synchronization. Publication stays cleared until replay reaches the
+  live boundary. Missing, malformed, incompatible, future, stale, unsupported,
+  rejected, or dependency-changing replay falls back to subscription-first
+  fenced reconciliation. Runtime dead slots, disconnects, and queue overflow
+  also use the full recovery path.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

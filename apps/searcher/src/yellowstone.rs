@@ -22,11 +22,20 @@ use yellowstone_grpc_proto::prelude::{
     SubscribeUpdateAccount, SubscribeUpdateTransaction,
 };
 
-use crate::ingestion::{ChainEvent, RealtimeSource, SubscriptionPlan};
+use crate::ingestion::{
+    ChainEvent, ContinuityFailure, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan,
+};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_ACCOUNT_PREFIX_LEN: u64 = pump::GLOBAL_CONFIG_PREFIX_LEN as u64;
 const SUPPORT_ACCOUNTS_PER_FILTER: usize = 100;
+const REPLAY_SETTLE_SLOTS: u64 = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplayDecision {
+    Snapshot,
+    Replay { from_slot: u64, target_slot: u64 },
+}
 
 pub struct YellowstoneSource {
     endpoint: String,
@@ -49,20 +58,72 @@ impl YellowstoneSource {
         })
     }
 
+    #[allow(clippy::too_many_lines)] // Keep one connection's replay and stream state transitions together.
     async fn run_connection(
         &self,
         events: &mpsc::Sender<ChainEvent>,
         slots: &watch::Sender<u64>,
         ready: &watch::Sender<bool>,
         subscriptions: &mut watch::Receiver<SubscriptionPlan>,
+        startup_mode: &watch::Sender<StartupMode>,
+        resume: Option<ResumeRequest>,
     ) -> Result<()> {
         let mut client = self.connect().await?;
+        let mut replay_decision = if let Some(resume) = resume {
+            match (
+                client.subscribe_replay_info().await,
+                client.get_slot(Some(CommitmentLevel::Processed)).await,
+            ) {
+                (Ok(info), Ok(current)) => {
+                    decide_replay(resume, info.first_available, current.slot)
+                }
+                _ => ReplayDecision::Snapshot,
+            }
+        } else {
+            ReplayDecision::Snapshot
+        };
         let initial_plan = subscriptions.borrow_and_update().clone();
-        let (mut request_sink, mut stream) = client
-            .subscribe_with_request(Some(subscription_request(&initial_plan, None)))
-            .await
-            .context("Yellowstone subscription rejected")?;
+        let requested_from_slot = match replay_decision {
+            ReplayDecision::Snapshot => None,
+            ReplayDecision::Replay { from_slot, .. } => Some(from_slot),
+        };
+        let subscription = client
+            .subscribe_with_request(Some(subscription_request(
+                &initial_plan,
+                requested_from_slot,
+            )))
+            .await;
+        let (mut request_sink, mut stream) = match subscription {
+            Ok(subscription) => subscription,
+            Err(_) if matches!(replay_decision, ReplayDecision::Replay { .. }) => {
+                replay_decision = ReplayDecision::Snapshot;
+                let mut fallback_client = self.connect().await?;
+                fallback_client
+                    .subscribe_with_request(Some(subscription_request(&initial_plan, None)))
+                    .await
+                    .context("Yellowstone snapshot-mode subscription rejected")?
+            }
+            Err(error) => return Err(error).context("Yellowstone subscription rejected"),
+        };
+        startup_mode.send_replace(match replay_decision {
+            ReplayDecision::Snapshot => StartupMode::Snapshot,
+            ReplayDecision::Replay {
+                from_slot,
+                target_slot,
+            } => StartupMode::Replay {
+                checkpoint_slot: resume
+                    .expect("replay decision requires a resume request")
+                    .checkpoint_slot,
+                from_slot,
+                target_slot,
+            },
+        });
         ready.send_replace(true);
+
+        let mut replay_target = match replay_decision {
+            ReplayDecision::Replay { target_slot, .. } => Some(target_slot),
+            ReplayDecision::Snapshot => None,
+        };
 
         let mut keepalive = interval(KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -103,8 +164,11 @@ impl YellowstoneSource {
                             }
                         }
                         Some(UpdateOneof::Slot(slot)) => {
-                            if slot.status == SlotStatus::SlotDead as i32 {
-                                try_emit(events, ChainEvent::GapDetected)?;
+                            if let Some(failure) = slot_continuity_failure(slot.status) {
+                                try_emit(
+                                    events,
+                                    ChainEvent::GapDetected(failure),
+                                )?;
                             } else {
                                 slots.send_if_modified(|current| {
                                     if slot.slot > *current {
@@ -114,6 +178,17 @@ impl YellowstoneSource {
                                         false
                                     }
                                 });
+                                if replay_target.is_some_and(|target| {
+                                    slot.slot >= target.saturating_add(REPLAY_SETTLE_SLOTS)
+                                }) {
+                                    let target_slot = replay_target
+                                        .take()
+                                        .expect("checked replay target must be present");
+                                    try_emit(
+                                        events,
+                                        ChainEvent::ReplayComplete { target_slot },
+                                    )?;
+                                }
                             }
                         }
                         Some(UpdateOneof::Ping(_)) => {
@@ -157,20 +232,34 @@ impl RealtimeSource for YellowstoneSource {
         slots: watch::Sender<u64>,
         ready: watch::Sender<bool>,
         mut subscriptions: watch::Receiver<SubscriptionPlan>,
+        startup_mode: watch::Sender<StartupMode>,
+        mut resume: Option<ResumeRequest>,
     ) -> Result<()> {
         let mut reconnect_delay = Duration::from_millis(250);
         loop {
             ready.send_replace(false);
+            startup_mode.send_replace(StartupMode::Pending);
             if let Err(error) = self
-                .run_connection(&events, &slots, &ready, &mut subscriptions)
+                .run_connection(
+                    &events,
+                    &slots,
+                    &ready,
+                    &mut subscriptions,
+                    &startup_mode,
+                    resume,
+                )
                 .await
             {
+                if *startup_mode.borrow() != StartupMode::Pending {
+                    resume = None;
+                }
                 ready.send_replace(false);
                 tracing::warn!(
                     error_class = classify_error(&error),
                     "Yellowstone stream disconnected"
                 );
-                if events.send(ChainEvent::GapDetected).await.is_err() {
+                let failure = continuity_failure_for_error(&error);
+                if events.send(ChainEvent::GapDetected(failure)).await.is_err() {
                     return Ok(());
                 }
             }
@@ -181,6 +270,28 @@ impl RealtimeSource for YellowstoneSource {
 
     fn transport_name(&self) -> &'static str {
         "yellowstone"
+    }
+}
+
+fn decide_replay(
+    request: ResumeRequest,
+    first_available: Option<u64>,
+    current_slot: u64,
+) -> ReplayDecision {
+    let from_slot = request
+        .checkpoint_slot
+        .saturating_sub(request.overlap_slots);
+    let gap = current_slot.saturating_sub(request.checkpoint_slot);
+    if current_slot < request.checkpoint_slot
+        || gap > request.max_replay_slots
+        || first_available.is_none_or(|first| first > from_slot)
+    {
+        ReplayDecision::Snapshot
+    } else {
+        ReplayDecision::Replay {
+            from_slot,
+            target_slot: current_slot,
+        }
     }
 }
 
@@ -406,6 +517,18 @@ fn classify_error(error: &anyhow::Error) -> &'static str {
     }
 }
 
+fn slot_continuity_failure(status: i32) -> Option<ContinuityFailure> {
+    (status == SlotStatus::SlotDead as i32).then_some(ContinuityFailure::DeadSlot)
+}
+
+fn continuity_failure_for_error(error: &anyhow::Error) -> ContinuityFailure {
+    if classify_error(error) == "queue_overflow" {
+        ContinuityFailure::QueueOverflow
+    } else {
+        ContinuityFailure::StreamDisconnected
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,9 +621,35 @@ mod tests {
     #[test]
     fn queue_overflow_is_fail_closed() {
         let (sender, _receiver) = mpsc::channel(1);
-        sender.try_send(ChainEvent::GapDetected).unwrap();
-        let error = try_emit(&sender, ChainEvent::GapDetected).unwrap_err();
+        sender
+            .try_send(ChainEvent::GapDetected(ContinuityFailure::DeadSlot))
+            .unwrap();
+        let error = try_emit(
+            &sender,
+            ChainEvent::GapDetected(ContinuityFailure::QueueOverflow),
+        )
+        .unwrap_err();
         assert_eq!(classify_error(&error), "queue_overflow");
+        assert_eq!(
+            continuity_failure_for_error(&error),
+            ContinuityFailure::QueueOverflow
+        );
+    }
+
+    #[test]
+    fn dead_slots_and_disconnects_require_continuity_recovery() {
+        assert_eq!(
+            slot_continuity_failure(SlotStatus::SlotDead as i32),
+            Some(ContinuityFailure::DeadSlot)
+        );
+        assert_eq!(
+            slot_continuity_failure(SlotStatus::SlotProcessed as i32),
+            None
+        );
+        assert_eq!(
+            continuity_failure_for_error(&anyhow!("stream ended")),
+            ContinuityFailure::StreamDisconnected
+        );
     }
 
     #[test]
@@ -510,5 +659,37 @@ mod tests {
             "https://grpc.example:443"
         );
         assert!(normalize_endpoint("ftp://grpc.example").is_err());
+    }
+
+    #[test]
+    fn replay_requires_the_entire_bounded_interval() {
+        let request = ResumeRequest {
+            checkpoint_slot: 1_000,
+            overlap_slots: 32,
+            max_replay_slots: 500,
+        };
+        assert_eq!(
+            decide_replay(request, Some(900), 1_100),
+            ReplayDecision::Replay {
+                from_slot: 968,
+                target_slot: 1_100,
+            }
+        );
+        assert_eq!(
+            decide_replay(request, Some(969), 1_100),
+            ReplayDecision::Snapshot
+        );
+        assert_eq!(
+            decide_replay(request, Some(900), 1_501),
+            ReplayDecision::Snapshot
+        );
+        assert_eq!(
+            decide_replay(request, None, 1_100),
+            ReplayDecision::Snapshot
+        );
+        assert_eq!(
+            decide_replay(request, Some(900), 999),
+            ReplayDecision::Snapshot
+        );
     }
 }

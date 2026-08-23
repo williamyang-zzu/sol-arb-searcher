@@ -1,4 +1,4 @@
-use std::{env, fmt, net::SocketAddr, str::FromStr, time::Duration};
+use std::{env, fmt, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use arb_contracts::ExecutionProfileId;
@@ -58,6 +58,10 @@ pub struct SearcherConfig {
     pub score_fee_weight: i128,
     pub rpc_timeout: Duration,
     pub snapshot_rpc_timeout: Duration,
+    pub checkpoint_path: PathBuf,
+    pub checkpoint_interval: Duration,
+    pub replay_overlap_slots: u64,
+    pub max_replay_slots: u64,
 }
 
 impl SearcherConfig {
@@ -67,6 +71,7 @@ impl SearcherConfig {
     ///
     /// Returns an error when a required value is missing, malformed, unsafe,
     /// or violates a feed/timing/ranking invariant.
+    #[allow(clippy::too_many_lines)] // Keep cross-field startup validation in one auditable path.
     pub fn from_env() -> Result<Self> {
         let rpc_url = required("SEARCHER_RPC_URL")?;
         let snapshot_rpc_url = env::var("SEARCHER_SNAPSHOT_RPC_URL")
@@ -107,11 +112,20 @@ impl SearcherConfig {
             Duration::from_millis(parse("SEARCHER_GRPC_CONNECT_TIMEOUT_MS", "10000")?);
         let snapshot_rpc_timeout =
             Duration::from_millis(parse("SEARCHER_SNAPSHOT_RPC_TIMEOUT_MS", "60000")?);
+        let checkpoint_path = PathBuf::from(
+            env::var("SEARCHER_CHECKPOINT_PATH")
+                .unwrap_or_else(|_| "target/searcher-checkpoint.json".to_owned()),
+        );
+        let checkpoint_interval =
+            Duration::from_secs(parse("SEARCHER_CHECKPOINT_INTERVAL_SECS", "10")?);
+        let replay_overlap_slots = parse("SEARCHER_REPLAY_OVERLAP_SLOTS", "32")?;
+        let max_replay_slots = parse("SEARCHER_MAX_REPLAY_SLOTS", "4096")?;
         if candidate_ttl_slots == 0
             || activity_window.is_zero()
             || rpc_timeout.is_zero()
             || grpc_connect_timeout.is_zero()
             || evaluation_interval.is_zero()
+            || checkpoint_interval.is_zero()
         {
             bail!("searcher TTL and timing intervals must be greater than zero");
         }
@@ -120,6 +134,18 @@ impl SearcherConfig {
         }
         if evaluation_interval > Duration::from_secs(1) {
             bail!("SEARCHER_EVALUATION_INTERVAL_MS must not exceed 1000");
+        }
+        if checkpoint_path.as_os_str().is_empty() {
+            bail!("SEARCHER_CHECKPOINT_PATH must not be empty");
+        }
+        if checkpoint_interval > Duration::from_secs(300) {
+            bail!("SEARCHER_CHECKPOINT_INTERVAL_SECS must not exceed 300");
+        }
+        if replay_overlap_slots == 0
+            || max_replay_slots < replay_overlap_slots
+            || max_replay_slots > 100_000
+        {
+            bail!("searcher replay slots must be non-zero, ordered, and bounded");
         }
         let score_activity_weight = required_parse("SEARCHER_SCORE_ACTIVITY_WEIGHT")?;
         let score_movement_weight = required_parse("SEARCHER_SCORE_MOVEMENT_WEIGHT")?;
@@ -150,6 +176,10 @@ impl SearcherConfig {
             score_fee_weight,
             rpc_timeout,
             snapshot_rpc_timeout,
+            checkpoint_path,
+            checkpoint_interval,
+            replay_overlap_slots,
+            max_replay_slots,
         })
     }
 }

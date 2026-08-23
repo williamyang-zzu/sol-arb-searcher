@@ -189,8 +189,11 @@ its standard health service is optional and unavailable. G2 is complete:
 subscription-first recovery now narrows broad Meteora support coverage to a
 snapshot-derived, versioned exact-account set, and bounded/coalesced dirty-mint
 evaluation preserves unrelated ranked routes. Dependency-set changes fail
-closed into a new recovery rather than publishing partial state. G3 checkpoint/
-replay semantics and G4 operational parity remain unfinished, so this
-checkpoint is not a production acceptance. Detailed gates and evidence are in
+closed into a new recovery rather than publishing partial state. G3 is also
+complete: a versioned public-state checkpoint enables bounded `from_slot`
+replay only when the provider covers the full interval; incompatible, stale,
+incomplete, or discontinuous recovery falls back to a fenced full snapshot.
+G4 operational parity remains unfinished, so this checkpoint is not a
+production acceptance. Detailed gates and evidence are in
 `docs/yellowstone-migration.md`. No credential is stored in repository
 artifacts.

@@ -219,7 +219,9 @@ impl RpcReconciler {
                     json!([keys, config]),
                 )
                 .await?;
-            context_slot = context_slot.max(response_context_slot(&result)?);
+            let slot = response_context_slot(&result)?;
+            validate_context_fence(slot, min_context_slot)?;
+            context_slot = context_slot.max(slot);
             let values = result["value"]
                 .as_array()
                 .ok_or_else(|| anyhow!("getMultipleAccounts result is missing values"))?;
@@ -274,6 +276,7 @@ impl RpcReconciler {
                 )
                 .await?;
             let slot = response_context_slot(&result)?;
+            validate_context_fence(slot, min_context_slot)?;
             context_slot = context_slot.max(slot);
             let values = result["value"]
                 .as_array()
@@ -315,7 +318,9 @@ impl RpcReconciler {
                 json!([program.to_string(), config]),
             )
             .await?;
-        parse_program_accounts(&result)
+        let (slot, accounts) = parse_program_accounts(&result)?;
+        validate_context_fence(slot, Some(min_context_slot))?;
+        Ok((slot, accounts))
     }
 
     async fn meteora_wsol_accounts(
@@ -538,6 +543,13 @@ fn response_context_slot(result: &Value) -> Result<u64> {
         .ok_or_else(|| anyhow!("RPC response context slot is missing"))
 }
 
+fn validate_context_fence(actual: u64, minimum: Option<u64>) -> Result<()> {
+    if minimum.is_some_and(|minimum| actual < minimum) {
+        anyhow::bail!("RPC snapshot context violated the requested fence");
+    }
+    Ok(())
+}
+
 fn pump_global_config_address() -> Address {
     let program = Pubkey::new_from_array(pump::program_id().to_bytes());
     let key = Pubkey::find_program_address(&[b"global_config"], &program).0;
@@ -615,6 +627,13 @@ mod tests {
             config["filters"][2]["memcmp"]["bytes"],
             wsol_address().to_string()
         );
+    }
+
+    #[test]
+    fn rejects_snapshot_context_below_the_requested_fence() {
+        assert!(validate_context_fence(99, Some(100)).is_err());
+        assert!(validate_context_fence(100, Some(100)).is_ok());
+        assert!(validate_context_fence(1, None).is_ok());
     }
 
     #[test]

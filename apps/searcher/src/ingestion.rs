@@ -31,9 +31,19 @@ pub enum ChainEvent {
         signature: String,
         program: Address,
     },
-    GapDetected,
+    ReplayComplete {
+        target_slot: u64,
+    },
+    GapDetected(ContinuityFailure),
     TokenProgramLookupFailed,
     TokenProgramOwnerMissing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContinuityFailure {
+    DeadSlot,
+    StreamDisconnected,
+    QueueOverflow,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,6 +51,25 @@ pub struct SubscriptionPlan {
     pub generation: u64,
     pub broad_support_accounts: bool,
     pub support_accounts: Vec<Address>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResumeRequest {
+    pub checkpoint_slot: u64,
+    pub overlap_slots: u64,
+    pub max_replay_slots: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StartupMode {
+    #[default]
+    Pending,
+    Snapshot,
+    Replay {
+        checkpoint_slot: u64,
+        from_slot: u64,
+        target_slot: u64,
+    },
 }
 
 impl SubscriptionPlan {
@@ -78,6 +107,8 @@ pub trait RealtimeSource: Send + Sync {
         slots: watch::Sender<u64>,
         ready: watch::Sender<bool>,
         subscriptions: watch::Receiver<SubscriptionPlan>,
+        startup_mode: watch::Sender<StartupMode>,
+        resume: Option<ResumeRequest>,
     ) -> Result<()>;
 
     fn transport_name(&self) -> &'static str;
@@ -102,9 +133,12 @@ impl RealtimeSource for WssRealtimeSource {
         slots: watch::Sender<u64>,
         ready: watch::Sender<bool>,
         _subscriptions: watch::Receiver<SubscriptionPlan>,
+        startup_mode: watch::Sender<StartupMode>,
+        _resume: Option<ResumeRequest>,
     ) -> Result<()> {
         let event_source = HeliusWssSource::new(self.endpoint.clone());
         let slot_source = HeliusSlotSource::new(self.endpoint.clone());
+        startup_mode.send_replace(StartupMode::Snapshot);
         tokio::select! {
             result = event_source.run(events, ready) => result,
             () = slot_source.run(slots) => Err(anyhow!("WSS slot source stopped unexpectedly")),
@@ -204,7 +238,13 @@ impl HeliusWssSource {
                 Err(error) => {
                     ready.send_replace(false);
                     tracing::warn!(error = %sanitize_error(&error), "WSS stream disconnected");
-                    if sender.send(ChainEvent::GapDetected).await.is_err() {
+                    if sender
+                        .send(ChainEvent::GapDetected(
+                            ContinuityFailure::StreamDisconnected,
+                        ))
+                        .await
+                        .is_err()
+                    {
                         return Ok(());
                     }
                     sleep(reconnect_delay).await;

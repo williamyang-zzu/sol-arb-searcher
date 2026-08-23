@@ -38,14 +38,16 @@ deferred choices, and minimum verification requirements.
 
 ## Runtime flow
 
-1. `sol-arb-searcher` opens and confirms WSS subscriptions first, then takes
-   discriminator-filtered Pump Pool and Meteora Pair directory snapshots. It
-   joins the directories by mint, fetches only matched routes' token owners and
-   active BinArray/Bitmap support accounts, merges coalesced WSS updates by
-   slot, and publishes nothing until the registry is synchronized. An explicit
-   `SEARCHER_SNAPSHOT_RPC_URL` may isolate directory reads from the ordinary
-   RPC; when omitted or empty, `SEARCHER_RPC_URL` is reused, with no silent
-   fallback.
+1. `sol-arb-searcher` opens Yellowstone gRPC account, transaction, and slot
+   streams before taking discriminator-filtered Pump Pool and Meteora Pair
+   directory snapshots. It joins directories by mint, fetches only matched
+   routes' token owners and active BinArray/Bitmap support accounts, replays
+   coalesced updates by `(slot, write_version)`, and publishes nothing until the
+   registry is synchronized. A compatible public-state checkpoint may instead
+   resume through a provider-covered bounded `from_slot` interval; every unsafe
+   or incomplete case falls back to the fenced full snapshot. WSS remains an
+   explicit rollback transport. `SEARCHER_SNAPSHOT_RPC_URL` may isolate
+   directory reads from ordinary RPC with no silent provider fallback.
 2. It joins WSOL markets by target mint, keeps only supported token Programs,
    derives relevant DLMM Bin Arrays, maintains a non-destructive ranked set,
    and exposes the current best candidate over internal gRPC.
