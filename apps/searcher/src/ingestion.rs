@@ -36,6 +36,35 @@ pub enum ChainEvent {
     TokenProgramOwnerMissing,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionPlan {
+    pub generation: u64,
+    pub broad_support_accounts: bool,
+    pub support_accounts: Vec<Address>,
+}
+
+impl SubscriptionPlan {
+    #[must_use]
+    pub fn bootstrap(generation: u64) -> Self {
+        Self {
+            generation,
+            broad_support_accounts: true,
+            support_accounts: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn targeted(generation: u64, mut support_accounts: Vec<Address>) -> Self {
+        support_accounts.sort_unstable();
+        support_accounts.dedup();
+        Self {
+            generation,
+            broad_support_accounts: false,
+            support_accounts,
+        }
+    }
+}
+
 #[async_trait]
 pub trait RealtimeSource: Send + Sync {
     /// Runs the selected real-time source until the downstream pipeline closes.
@@ -48,6 +77,7 @@ pub trait RealtimeSource: Send + Sync {
         events: mpsc::Sender<ChainEvent>,
         slots: watch::Sender<u64>,
         ready: watch::Sender<bool>,
+        subscriptions: watch::Receiver<SubscriptionPlan>,
     ) -> Result<()>;
 
     fn transport_name(&self) -> &'static str;
@@ -71,6 +101,7 @@ impl RealtimeSource for WssRealtimeSource {
         events: mpsc::Sender<ChainEvent>,
         slots: watch::Sender<u64>,
         ready: watch::Sender<bool>,
+        _subscriptions: watch::Receiver<SubscriptionPlan>,
     ) -> Result<()> {
         let event_source = HeliusWssSource::new(self.endpoint.clone());
         let slot_source = HeliusSlotSource::new(self.endpoint.clone());
@@ -389,6 +420,7 @@ fn sanitize_error(error: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yellowstone_grpc_proto::prelude::{SubscribeUpdateAccount, SubscribeUpdateAccountInfo};
 
     #[test]
     fn subscription_filters_are_pinned() {
@@ -444,5 +476,47 @@ mod tests {
             subscription_acknowledgement(&json!({"jsonrpc":"2.0","error":{"code":-32005},"id":1})),
             None
         );
+    }
+
+    #[test]
+    fn wss_and_yellowstone_account_fixtures_normalize_identically() {
+        let address = Address::new([1; 32]);
+        let owner = pump::program_id();
+        let data = pump::POOL_DISCRIMINATOR.to_vec();
+        let encoded = STANDARD.encode(&data);
+        let source = HeliusWssSource::new("wss://example.invalid".to_owned());
+        let message = json!({
+            "method": "programNotification",
+            "params": {"result": {
+                "context": {"slot": 42},
+                "value": {
+                    "pubkey": address.to_string(),
+                    "account": {
+                        "owner": owner.to_string(),
+                        "data": [encoded, "base64"]
+                    }
+                }
+            }}
+        });
+        let Some(ChainEvent::Account(wss)) = source.parse_message(&message.to_string()).unwrap()
+        else {
+            panic!("fixture must normalize to an account");
+        };
+        let yellowstone = crate::yellowstone::normalize_account(SubscribeUpdateAccount {
+            account: Some(SubscribeUpdateAccountInfo {
+                pubkey: address.to_bytes().to_vec(),
+                lamports: 0,
+                owner: owner.to_bytes().to_vec(),
+                executable: false,
+                rent_epoch: 0,
+                data,
+                write_version: 1,
+                txn_signature: None,
+            }),
+            slot: 42,
+            is_startup: false,
+        })
+        .unwrap();
+        assert_eq!(wss, yellowstone);
     }
 }

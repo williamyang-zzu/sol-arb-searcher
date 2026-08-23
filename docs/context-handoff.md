@@ -185,9 +185,12 @@ bounded enrichment. The provider-neutral runtime source and Yellowstone G1
 implementation now exist; Yellowstone is selected by default and WSS is an
 explicit rollback setting. PublicNode capability probing confirmed the three
 required streams, dynamic subscription replacement, and `from_slot` replay;
-its standard health service is optional and unavailable. G2 dynamic support-
-account subscriptions, incremental dirty-route evaluation, and G3 checkpoint/
-recovery semantics remain unfinished, so this checkpoint is not a production
-acceptance. Detailed gates and evidence are in
+its standard health service is optional and unavailable. G2 is complete:
+subscription-first recovery now narrows broad Meteora support coverage to a
+snapshot-derived, versioned exact-account set, and bounded/coalesced dirty-mint
+evaluation preserves unrelated ranked routes. Dependency-set changes fail
+closed into a new recovery rather than publishing partial state. G3 checkpoint/
+replay semantics and G4 operational parity remain unfinished, so this
+checkpoint is not a production acceptance. Detailed gates and evidence are in
 `docs/yellowstone-migration.md`. No credential is stored in repository
 artifacts.

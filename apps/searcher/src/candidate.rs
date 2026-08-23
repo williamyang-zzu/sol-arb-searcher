@@ -1,6 +1,6 @@
 //! Produces eligible execution requests without exposing private ranking policy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use arb_contracts::{CandidateId, CandidateUpdate, ExecutionProfileId, SnapshotRef};
 
@@ -32,6 +32,7 @@ pub struct RankingDiagnostics {
     pub eligible_candidates: usize,
 }
 
+#[derive(Clone)]
 struct RankedEntry {
     context: CandidateContext,
     priority: Priority,
@@ -92,6 +93,60 @@ impl RankedCandidateSet {
             );
         }
         self.entries = next;
+        RankingDiagnostics {
+            input_candidates,
+            fee_filtered,
+            eligible_candidates: self.entries.len(),
+        }
+    }
+
+    /// Replaces candidates for dirty target mints while preserving unrelated routes.
+    pub fn replace_targets(
+        &mut self,
+        targets: &BTreeSet<arb_contracts::Address>,
+        candidates: Vec<CandidateContext>,
+    ) -> RankingDiagnostics {
+        let input_candidates = candidates.len();
+        let mut previous = HashMap::new();
+        self.entries.retain(|id, entry| {
+            if targets.contains(&entry.context.key.target_mint) {
+                previous.insert(*id, entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let mut fee_filtered = 0_usize;
+        for context in candidates {
+            let total_fee = context.pump_fee_bps.saturating_add(context.meteora_fee_bps);
+            if total_fee > self.max_total_fee_bps {
+                fee_filtered = fee_filtered.saturating_add(1);
+                continue;
+            }
+            let id = context.key.id();
+            let priority = score(&context, self.weights);
+            let version = previous
+                .get(&id)
+                .filter(|entry| {
+                    entry.priority == priority && entry.context.source_slot == context.source_slot
+                })
+                .map_or_else(
+                    || {
+                        let version = self.next_version;
+                        self.next_version = self.next_version.saturating_add(1);
+                        version
+                    },
+                    |entry| entry.version,
+                );
+            self.entries.insert(
+                id,
+                RankedEntry {
+                    context,
+                    priority,
+                    version,
+                },
+            );
+        }
         RankingDiagnostics {
             input_candidates,
             fee_filtered,
@@ -237,5 +292,27 @@ mod tests {
         set.replace(vec![candidate(1, 5, 20)]);
         assert!(set.best(10, 133).is_none());
         assert_eq!(set.fresh_count(133), 0);
+    }
+
+    #[test]
+    fn targeted_replace_preserves_unrelated_routes_and_removes_stale_target() {
+        let mut set = RankedCandidateSet::new(
+            ExecutionProfileId(1),
+            32,
+            500,
+            ScoreWeights {
+                activity: 10,
+                movement: 2,
+                fees: 1,
+            },
+        );
+        set.replace(vec![candidate(1, 5, 20), candidate(30, 7, 20)]);
+        let targets = BTreeSet::from([Address::new([1; 32])]);
+        let diagnostics = set.replace_targets(&targets, Vec::new());
+        assert_eq!(diagnostics.eligible_candidates, 1);
+        assert_eq!(
+            set.best(10, 100).unwrap().key.target_mint,
+            Address::new([30; 32])
+        );
     }
 }

@@ -335,6 +335,26 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   The operational stages and exit criteria are recorded in
   `docs/yellowstone-migration.md`.
 
+## ADR-026: Narrow support subscriptions only from authoritative joined state
+
+- Status: accepted
+- Decision: open Yellowstone with broad discriminator filters for the small
+  account prefixes needed during reconciliation, then replace Meteora support
+  filters with a canonical, chunked exact-address set derived from the rebuilt
+  Pump/WSOL-to-Meteora/WSOL registry. Subscription plans carry a generation.
+  A dependency-set change that is not covered by the current exact filter
+  clears publication and restarts subscription-first recovery.
+- Rationale: transaction activity is not authoritative pool state, and a cold
+  stream does not enumerate accounts that already exist. Broad coverage closes
+  the snapshot race; exact filters reduce steady-state bandwidth. Restarting
+  recovery on dependency expansion is deliberately conservative and prevents
+  a pair update from being joined with missing bin-array or bitmap state.
+- Consequence: expensive candidate work stays outside the gRPC reader. Account
+  updates dirty only affected target mints and are coalesced before evaluation;
+  unrelated ranked routes are preserved. Global/freshness changes and bounded
+  dirty-set overflow use a full rebuild. WSS remains an explicit rollback and
+  ignores Yellowstone-specific subscription plans.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

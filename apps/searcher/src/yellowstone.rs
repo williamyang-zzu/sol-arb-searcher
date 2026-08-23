@@ -22,10 +22,11 @@ use yellowstone_grpc_proto::prelude::{
     SubscribeUpdateAccount, SubscribeUpdateTransaction,
 };
 
-use crate::ingestion::{ChainEvent, RealtimeSource};
+use crate::ingestion::{ChainEvent, RealtimeSource, SubscriptionPlan};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_ACCOUNT_PREFIX_LEN: u64 = pump::GLOBAL_CONFIG_PREFIX_LEN as u64;
+const SUPPORT_ACCOUNTS_PER_FILTER: usize = 100;
 
 pub struct YellowstoneSource {
     endpoint: String,
@@ -53,10 +54,12 @@ impl YellowstoneSource {
         events: &mpsc::Sender<ChainEvent>,
         slots: &watch::Sender<u64>,
         ready: &watch::Sender<bool>,
+        subscriptions: &mut watch::Receiver<SubscriptionPlan>,
     ) -> Result<()> {
         let mut client = self.connect().await?;
+        let initial_plan = subscriptions.borrow_and_update().clone();
         let (mut request_sink, mut stream) = client
-            .subscribe_with_request(Some(subscription_request(None)))
+            .subscribe_with_request(Some(subscription_request(&initial_plan, None)))
             .await
             .context("Yellowstone subscription rejected")?;
         ready.send_replace(true);
@@ -66,6 +69,20 @@ impl YellowstoneSource {
         keepalive.tick().await;
         loop {
             tokio::select! {
+                changed = subscriptions.changed() => {
+                    changed.context("Yellowstone subscription plan channel closed")?;
+                    let plan = subscriptions.borrow_and_update().clone();
+                    request_sink
+                        .send(subscription_request(&plan, None))
+                        .await
+                        .context("Yellowstone subscription replacement failed")?;
+                    tracing::info!(
+                        generation = plan.generation,
+                        support_accounts = plan.support_accounts.len(),
+                        broad_support_accounts = plan.broad_support_accounts,
+                        "Yellowstone account subscription replaced"
+                    );
+                }
                 _ = keepalive.tick() => {
                     request_sink
                         .send(ping_request())
@@ -139,11 +156,15 @@ impl RealtimeSource for YellowstoneSource {
         events: mpsc::Sender<ChainEvent>,
         slots: watch::Sender<u64>,
         ready: watch::Sender<bool>,
+        mut subscriptions: watch::Receiver<SubscriptionPlan>,
     ) -> Result<()> {
         let mut reconnect_delay = Duration::from_millis(250);
         loop {
             ready.send_replace(false);
-            if let Err(error) = self.run_connection(&events, &slots, &ready).await {
+            if let Err(error) = self
+                .run_connection(&events, &slots, &ready, &mut subscriptions)
+                .await
+            {
                 ready.send_replace(false);
                 tracing::warn!(
                     error_class = classify_error(&error),
@@ -178,20 +199,22 @@ fn normalize_endpoint(value: &str) -> Result<String> {
 }
 
 #[allow(clippy::zero_sized_map_values)] // Generated protobuf maps use empty message values.
-fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
-    SubscribeRequest {
-        accounts: HashMap::from([
-            account_subscription("pump_pool", pump::program_id(), pump::POOL_DISCRIMINATOR),
-            account_subscription(
-                "pump_global",
-                pump::program_id(),
-                pump::GLOBAL_CONFIG_DISCRIMINATOR,
-            ),
-            account_subscription(
-                "meteora_pair",
-                meteora::program_id(),
-                meteora::LB_PAIR_DISCRIMINATOR,
-            ),
+fn subscription_request(plan: &SubscriptionPlan, from_slot: Option<u64>) -> SubscribeRequest {
+    let mut accounts = HashMap::from([
+        account_subscription("pump_pool", pump::program_id(), pump::POOL_DISCRIMINATOR),
+        account_subscription(
+            "pump_global",
+            pump::program_id(),
+            pump::GLOBAL_CONFIG_DISCRIMINATOR,
+        ),
+        account_subscription(
+            "meteora_pair",
+            meteora::program_id(),
+            meteora::LB_PAIR_DISCRIMINATOR,
+        ),
+    ]);
+    if plan.broad_support_accounts {
+        accounts.extend([
             account_subscription(
                 "meteora_bin_array",
                 meteora::program_id(),
@@ -202,7 +225,21 @@ fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
                 meteora::program_id(),
                 meteora::BITMAP_EXTENSION_DISCRIMINATOR,
             ),
-        ]),
+        ]);
+    } else {
+        for (index, addresses) in plan
+            .support_accounts
+            .chunks(SUPPORT_ACCOUNTS_PER_FILTER)
+            .enumerate()
+        {
+            accounts.insert(
+                format!("meteora_support_{index}"),
+                exact_account_subscription(addresses),
+            );
+        }
+    }
+    SubscribeRequest {
+        accounts,
         slots: HashMap::from([(
             "slots".to_owned(),
             SubscribeRequestFilterSlots {
@@ -225,6 +262,15 @@ fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
         }],
         ping: None,
         from_slot,
+    }
+}
+
+fn exact_account_subscription(addresses: &[Address]) -> SubscribeRequestFilterAccounts {
+    SubscribeRequestFilterAccounts {
+        account: addresses.iter().map(ToString::to_string).collect(),
+        owner: Vec::new(),
+        filters: Vec::new(),
+        nonempty_txn_signature: None,
     }
 }
 
@@ -285,7 +331,7 @@ fn ping_request() -> SubscribeRequest {
     }
 }
 
-fn normalize_account(update: SubscribeUpdateAccount) -> Result<AccountSnapshot> {
+pub(crate) fn normalize_account(update: SubscribeUpdateAccount) -> Result<AccountSnapshot> {
     let account = update
         .account
         .ok_or_else(|| anyhow!("Yellowstone account update is missing account data"))?;
@@ -369,7 +415,7 @@ mod tests {
 
     #[test]
     fn builds_pinned_static_subscription() {
-        let request = subscription_request(None);
+        let request = subscription_request(&SubscriptionPlan::bootstrap(0), None);
         assert_eq!(request.accounts.len(), 5);
         assert_eq!(request.transactions.len(), 2);
         assert_eq!(request.slots.len(), 1);
@@ -379,6 +425,22 @@ mod tests {
         );
         assert!(request.accounts.contains_key("pump_pool"));
         assert!(request.accounts.contains_key("meteora_pair"));
+    }
+
+    #[test]
+    fn targeted_support_subscription_is_canonical_and_chunked() {
+        let addresses = (0_u8..=100)
+            .map(|byte| Address::new([byte; 32]))
+            .chain(std::iter::once(Address::new([0; 32])))
+            .collect();
+        let plan = SubscriptionPlan::targeted(1, addresses);
+        let request = subscription_request(&plan, Some(42));
+        assert_eq!(request.from_slot, Some(42));
+        assert_eq!(request.accounts.len(), 5);
+        assert!(!request.accounts.contains_key("meteora_bin_array"));
+        assert!(!request.accounts.contains_key("meteora_bitmap"));
+        assert_eq!(request.accounts["meteora_support_0"].account.len(), 100);
+        assert_eq!(request.accounts["meteora_support_1"].account.len(), 1);
     }
 
     #[test]

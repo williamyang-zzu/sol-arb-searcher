@@ -31,6 +31,8 @@ pub struct ReconciliationDiagnostics {
 pub struct ReconciliationSnapshot {
     pub accounts: Vec<AccountSnapshot>,
     pub mint_owners: Vec<(Address, Address)>,
+    /// Meteora support accounts selected by the cold-start relationship join.
+    pub support_accounts: Vec<Address>,
     pub context_slot: u64,
     pub diagnostics: ReconciliationDiagnostics,
 }
@@ -127,6 +129,7 @@ impl RpcReconciler {
             .snapshot_account_owners(plan.target_mints.clone(), Some(fence_slot))
             .await?;
         let support_addresses = support_account_addresses(&plan);
+        let support_account_count = support_addresses.len();
         let (support_slot, support_accounts) = self
             .snapshot_accounts(
                 support_addresses.clone(),
@@ -146,13 +149,14 @@ impl RpcReconciler {
         Ok(ReconciliationSnapshot {
             accounts,
             mint_owners,
+            support_accounts: support_addresses,
             context_slot,
             diagnostics: ReconciliationDiagnostics {
                 pump_pools: pump_pools.len(),
                 meteora_pairs: meteora_pairs.len(),
                 matched_mints: plan.target_mints.len(),
                 matched_pairs: plan.matched_pairs.len(),
-                support_accounts: support_addresses.len(),
+                support_accounts: support_account_count,
             },
         })
     }

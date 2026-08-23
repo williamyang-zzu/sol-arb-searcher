@@ -1,6 +1,7 @@
 //! Market-data process entry point.
 
 use std::{
+    collections::BTreeSet,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -9,11 +10,12 @@ use anyhow::{Context, Result};
 use arb_candidate_feed::{
     pb::candidate_feed_server::CandidateFeedServer, server::CandidateFeedService,
 };
+use arb_contracts::Address;
 use arb_protocol_adapters::{meteora, pump};
 use sol_arb_searcher::{
     candidate::{RankedCandidateSet, ScoreWeights},
     config::{IngestionTransport, SearcherConfig},
-    ingestion::{ChainEvent, RealtimeSource, WssRealtimeSource},
+    ingestion::{ChainEvent, RealtimeSource, SubscriptionPlan, WssRealtimeSource},
     pool_registry::{PoolRegistry, RegistryHealth},
     publisher::CandidatePublisher,
     recovery::RecoveryBuffer,
@@ -25,6 +27,7 @@ use tokio::time::MissedTickBehavior;
 use tonic::transport::Server;
 
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_DIRTY_TARGETS: usize = 1_024;
 
 #[derive(Default)]
 struct IngestionDiagnostics {
@@ -39,6 +42,64 @@ struct IngestionDiagnostics {
     token_owner_lookup_failed: u64,
     token_owner_missing: u64,
     gaps: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirtyImpact {
+    None,
+    All,
+    Target(Address),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AccountImpact {
+    candidates: DirtyImpact,
+    support_set_may_change: bool,
+}
+
+impl AccountImpact {
+    const NONE: Self = Self {
+        candidates: DirtyImpact::None,
+        support_set_may_change: false,
+    };
+}
+
+#[derive(Default)]
+struct DirtyCandidates {
+    all: bool,
+    targets: BTreeSet<Address>,
+}
+
+impl DirtyCandidates {
+    fn merge(&mut self, impact: DirtyImpact) {
+        match impact {
+            DirtyImpact::All => {
+                self.all = true;
+                self.targets.clear();
+            }
+            DirtyImpact::Target(target) if !self.all => {
+                self.targets.insert(target);
+                if self.targets.len() > MAX_DIRTY_TARGETS {
+                    self.all = true;
+                    self.targets.clear();
+                }
+            }
+            DirtyImpact::None | DirtyImpact::Target(_) => {}
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.all || !self.targets.is_empty()
+    }
+
+    fn take_targets(&mut self) -> BTreeSet<Address> {
+        std::mem::take(&mut self.targets)
+    }
+
+    fn clear(&mut self) {
+        self.all = false;
+        self.targets.clear();
+    }
 }
 
 #[tokio::main]
@@ -95,11 +156,18 @@ async fn main() -> Result<()> {
         "chain ingestion selected"
     );
     let (slot_sender, mut slot_receiver) = watch::channel(0_u64);
+    let (subscription_sender, subscription_receiver) =
+        watch::channel(SubscriptionPlan::bootstrap(0));
     let ingestion_sender = sender.clone();
     let (source_ready_sender, mut source_ready_receiver) = watch::channel(false);
     tokio::spawn(async move {
         if let Err(error) = source
-            .run(ingestion_sender, slot_sender, source_ready_sender)
+            .run(
+                ingestion_sender,
+                slot_sender,
+                source_ready_sender,
+                subscription_receiver,
+            )
             .await
         {
             tracing::error!(error = %error, "chain ingestion stopped");
@@ -132,17 +200,26 @@ async fn main() -> Result<()> {
     let mut ingestion_diagnostics = IngestionDiagnostics::default();
     let mut diagnostics_tick = tokio::time::interval(DIAGNOSTICS_INTERVAL);
     diagnostics_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut evaluation_tick = tokio::time::interval(config.evaluation_interval);
+    evaluation_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut dirty_candidates = DirtyCandidates::default();
     loop {
         let mut emit_diagnostics = false;
+        let mut evaluation_due = false;
         tokio::select! {
+            _ = evaluation_tick.tick() => {
+                evaluation_due = true;
+            }
             _ = diagnostics_tick.tick() => {
                 emit_diagnostics = true;
+                dirty_candidates.merge(DirtyImpact::All);
             }
             changed = slot_receiver.changed() => {
                 if changed.is_err() {
                     break;
                 }
                 registry.observe_slot(*slot_receiver.borrow_and_update());
+                dirty_candidates.merge(DirtyImpact::All);
             }
             changed = source_ready_receiver.changed() => {
                 if changed.is_err() {
@@ -172,12 +249,13 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     let recovery_diagnostics = snapshot.diagnostics;
+                    let snapshot_support_accounts = snapshot.support_accounts.clone();
                     apply_reconciliation(&mut registry, snapshot, unix_ms()?);
                     let buffered_updates = recovery_buffer.len();
                     let (accounts, token_programs) = recovery_buffer.take();
                     let event_time = unix_ms()?;
                     for account in accounts {
-                        apply_account_update(
+                        let _ = apply_account_update(
                             &account,
                             event_time,
                             &mut registry,
@@ -189,8 +267,36 @@ async fn main() -> Result<()> {
                     for (mint, program) in token_programs {
                         registry.set_token_program(mint, program);
                     }
+                    let current_support_accounts = registry.support_account_addresses();
+                    if config.ingestion_transport == IngestionTransport::Yellowstone
+                        && current_support_accounts != snapshot_support_accounts
+                    {
+                        recovery_generation = recovery_generation.saturating_add(1);
+                        subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                            recovery_generation,
+                        ));
+                        registry.set_health(RegistryHealth::Recovering);
+                        publisher.clear();
+                        recovery_buffer.clear();
+                        recovery_needed = true;
+                        if *source_ready_receiver.borrow() {
+                            spawn_recovery(
+                                reconciler.clone(),
+                                recovery_sender.clone(),
+                                recovery_generation,
+                            );
+                            recovery_active = true;
+                            recovery_needed = false;
+                        }
+                        continue;
+                    }
                     registry.set_health(RegistryHealth::Synced);
                     recovery_needed = false;
+                    dirty_candidates.merge(DirtyImpact::All);
+                    subscription_sender.send_replace(SubscriptionPlan::targeted(
+                        recovery_generation,
+                        current_support_accounts,
+                    ));
                     tracing::info!(
                         context_slot = registry.latest_slot(),
                         pump_pools = recovery_diagnostics.pump_pools,
@@ -251,6 +357,9 @@ async fn main() -> Result<()> {
                     };
                     if !buffered {
                         recovery_generation = recovery_generation.saturating_add(1);
+                        subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                            recovery_generation,
+                        ));
                         recovery_needed = true;
                         recovery_buffer.clear();
                         registry.set_health(RegistryHealth::Recovering);
@@ -268,17 +377,49 @@ async fn main() -> Result<()> {
                     continue;
                 }
                 match event {
-                    ChainEvent::Account(account) => apply_account_update(
-                        &account,
-                        event_time,
-                        &mut registry,
-                        &mut ingestion_diagnostics,
-                        &reconciler,
-                        &sender,
-                    ),
+                    ChainEvent::Account(account) => {
+                        let impact = apply_account_update(
+                            &account,
+                            event_time,
+                            &mut registry,
+                            &mut ingestion_diagnostics,
+                            &reconciler,
+                            &sender,
+                        );
+                        dirty_candidates.merge(impact.candidates);
+                        if impact.support_set_may_change
+                            && config.ingestion_transport == IngestionTransport::Yellowstone
+                            && !targeted_subscription_matches(
+                                &subscription_sender,
+                                &registry.support_account_addresses(),
+                            )
+                        {
+                            recovery_generation = recovery_generation.saturating_add(1);
+                            subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                                recovery_generation,
+                            ));
+                            registry.set_health(RegistryHealth::Recovering);
+                            publisher.clear();
+                            recovery_buffer.clear();
+                            recovery_needed = true;
+                            if !recovery_active && *source_ready_receiver.borrow() {
+                                spawn_recovery(
+                                    reconciler.clone(),
+                                    recovery_sender.clone(),
+                                    recovery_generation,
+                                );
+                                recovery_active = true;
+                                recovery_needed = false;
+                            }
+                            continue;
+                        }
+                    }
                     ChainEvent::GapDetected => {
                         ingestion_diagnostics.gaps = ingestion_diagnostics.gaps.saturating_add(1);
                         recovery_generation = recovery_generation.saturating_add(1);
+                        subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                            recovery_generation,
+                        ));
                         registry.set_health(RegistryHealth::Degraded);
                         publisher.clear();
                         registry.set_health(RegistryHealth::Recovering);
@@ -299,6 +440,7 @@ async fn main() -> Result<()> {
                         ingestion_diagnostics.token_programs =
                             ingestion_diagnostics.token_programs.saturating_add(1);
                         registry.set_token_program(mint, program);
+                        dirty_candidates.merge(DirtyImpact::Target(mint));
                     }
                     ChainEvent::TokenProgramLookupFailed => {
                         ingestion_diagnostics.token_owner_lookup_failed = ingestion_diagnostics
@@ -323,13 +465,28 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        if !(emit_diagnostics || evaluation_due && dirty_candidates.is_dirty()) {
+            continue;
+        }
         let now_ms = unix_ms()?;
-        let evaluation = registry.evaluate_candidates(now_ms, config.activity_window);
-        let registry_diagnostics = evaluation.diagnostics;
-        let ranking_diagnostics = ranked.replace(evaluation.candidates);
+        let (registry_diagnostics, ranking_diagnostics) =
+            if emit_diagnostics || dirty_candidates.all {
+                let evaluation = registry.evaluate_candidates(now_ms, config.activity_window);
+                let registry_diagnostics = Some(evaluation.diagnostics);
+                let ranking_diagnostics = ranked.replace(evaluation.candidates);
+                dirty_candidates.clear();
+                (registry_diagnostics, ranking_diagnostics)
+            } else {
+                let targets = dirty_candidates.take_targets();
+                let candidates =
+                    registry.candidates_for_targets(&targets, now_ms, config.activity_window);
+                (None, ranked.replace_targets(&targets, candidates))
+            };
         let fresh_candidates = ranked.fresh_count(registry.latest_slot());
         let best = ranked.best(now_ms, registry.latest_slot());
         if emit_diagnostics {
+            let registry_diagnostics = registry_diagnostics
+                .expect("diagnostics emission always performs a full candidate evaluation");
             if best.is_some() {
                 tracing::info!(
                     registry_health = ?registry_diagnostics.health,
@@ -405,7 +562,7 @@ fn apply_account_update(
     diagnostics: &mut IngestionDiagnostics,
     reconciler: &RpcReconciler,
     sender: &mpsc::Sender<ChainEvent>,
-) {
+) -> AccountImpact {
     if account.owner == pump::program_id() {
         if let Ok(pool) = pump::parse_pool(account) {
             diagnostics.pump_pools = diagnostics.pump_pools.saturating_add(1);
@@ -423,26 +580,65 @@ fn apply_account_update(
                     let _ = sender.send(event).await;
                 });
             }
-        } else if let Ok(global) = pump::parse_global_config(account) {
+            return AccountImpact {
+                candidates: DirtyImpact::Target(mint),
+                support_set_may_change: true,
+            };
+        }
+        if let Ok(global) = pump::parse_global_config(account) {
             diagnostics.pump_globals = diagnostics.pump_globals.saturating_add(1);
             registry.set_pump_global(global);
-        } else {
-            diagnostics.pump_unrecognized = diagnostics.pump_unrecognized.saturating_add(1);
+            return AccountImpact {
+                candidates: DirtyImpact::All,
+                support_set_may_change: false,
+            };
         }
+        diagnostics.pump_unrecognized = diagnostics.pump_unrecognized.saturating_add(1);
     } else if account.owner == meteora::program_id() {
         if let Ok(pair) = meteora::parse_pair(account) {
             diagnostics.meteora_pairs = diagnostics.meteora_pairs.saturating_add(1);
+            let pair_address = pair.address;
             registry.upsert_meteora(pair, event_time);
-        } else if let Ok(array) = meteora::parse_bin_array(account) {
-            diagnostics.meteora_bin_arrays = diagnostics.meteora_bin_arrays.saturating_add(1);
-            registry.upsert_bin_array(array);
-        } else if let Ok(bitmap) = meteora::parse_bitmap_extension(account) {
-            diagnostics.meteora_bitmaps = diagnostics.meteora_bitmaps.saturating_add(1);
-            registry.upsert_bitmap_extension(bitmap);
-        } else {
-            diagnostics.meteora_unrecognized = diagnostics.meteora_unrecognized.saturating_add(1);
+            return AccountImpact {
+                candidates: registry
+                    .target_mint_for_meteora_pair(pair_address)
+                    .map_or(DirtyImpact::None, DirtyImpact::Target),
+                support_set_may_change: true,
+            };
         }
+        if let Ok(array) = meteora::parse_bin_array(account) {
+            diagnostics.meteora_bin_arrays = diagnostics.meteora_bin_arrays.saturating_add(1);
+            let pair = array.lb_pair;
+            registry.upsert_bin_array(array);
+            return AccountImpact {
+                candidates: registry
+                    .target_mint_for_meteora_pair(pair)
+                    .map_or(DirtyImpact::None, DirtyImpact::Target),
+                support_set_may_change: false,
+            };
+        }
+        if let Ok(bitmap) = meteora::parse_bitmap_extension(account) {
+            diagnostics.meteora_bitmaps = diagnostics.meteora_bitmaps.saturating_add(1);
+            let pair = bitmap.lb_pair;
+            registry.upsert_bitmap_extension(bitmap);
+            return AccountImpact {
+                candidates: registry
+                    .target_mint_for_meteora_pair(pair)
+                    .map_or(DirtyImpact::None, DirtyImpact::Target),
+                support_set_may_change: false,
+            };
+        }
+        diagnostics.meteora_unrecognized = diagnostics.meteora_unrecognized.saturating_add(1);
     }
+    AccountImpact::NONE
+}
+
+fn targeted_subscription_matches(
+    sender: &watch::Sender<SubscriptionPlan>,
+    support_accounts: &[Address],
+) -> bool {
+    let current = sender.borrow();
+    !current.broad_support_accounts && current.support_accounts == support_accounts
 }
 
 fn spawn_recovery(
@@ -478,6 +674,7 @@ fn apply_reconciliation(
     let ReconciliationSnapshot {
         accounts,
         mint_owners,
+        support_accounts: _,
         context_slot,
         diagnostics: _,
     } = snapshot;
@@ -515,4 +712,30 @@ fn unix_ms() -> Result<u64> {
         .as_millis()
         .try_into()
         .context("Unix timestamp does not fit u64")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_target_burst_collapses_to_bounded_full_rebuild() {
+        let mut dirty = DirtyCandidates::default();
+        for value in 0..100_000 {
+            let mut bytes = [0_u8; 32];
+            bytes[..8].copy_from_slice(&u64::try_from(value).unwrap().to_le_bytes());
+            dirty.merge(DirtyImpact::Target(Address::new(bytes)));
+        }
+        assert!(dirty.all);
+        assert!(dirty.targets.is_empty());
+    }
+
+    #[test]
+    fn full_rebuild_dominates_later_target_updates() {
+        let mut dirty = DirtyCandidates::default();
+        dirty.merge(DirtyImpact::All);
+        dirty.merge(DirtyImpact::Target(Address::new([1; 32])));
+        assert!(dirty.all);
+        assert!(dirty.targets.is_empty());
+    }
 }

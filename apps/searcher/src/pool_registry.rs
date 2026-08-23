@@ -1,7 +1,7 @@
 //! Maintains supported pool relationships, snapshots, and freshness metadata.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     str::FromStr,
     time::Duration,
 };
@@ -21,7 +21,7 @@ pub enum RegistryHealth {
     Recovering,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CandidateContext {
     pub key: CandidateKey,
     pub source_slot: u64,
@@ -229,6 +229,64 @@ impl PoolRegistry {
         now_ms: u64,
         activity_window: Duration,
     ) -> CandidateEvaluation {
+        self.evaluate_candidates_filtered(now_ms, activity_window, None)
+    }
+
+    /// Rebuilds only routes whose target mint is dirty.
+    pub fn candidates_for_targets(
+        &mut self,
+        targets: &BTreeSet<Address>,
+        now_ms: u64,
+        activity_window: Duration,
+    ) -> Vec<CandidateContext> {
+        self.evaluate_candidates_filtered(now_ms, activity_window, Some(targets))
+            .candidates
+    }
+
+    /// Resolves the target mint for a tracked WSOL Meteora pair.
+    #[must_use]
+    pub fn target_mint_for_meteora_pair(&self, pair: Address) -> Option<Address> {
+        let pair = self.meteora_pairs.get(&pair)?;
+        target_mint_for_pair(pair)
+    }
+
+    /// Derives the exact Meteora support-account set for currently joined
+    /// Pump/WSOL and Meteora/WSOL markets.
+    #[must_use]
+    pub fn support_account_addresses(&self) -> Vec<Address> {
+        let wsol = wsol_address();
+        let pump_targets: BTreeSet<_> = self
+            .pump_pools
+            .values()
+            .filter(|pool| pool.quote_mint == wsol)
+            .map(|pool| pool.base_mint)
+            .collect();
+        let mut addresses = BTreeSet::new();
+        for pair in self.meteora_pairs.values() {
+            let Some(target) = target_mint_for_pair(pair) else {
+                continue;
+            };
+            if !pump_targets.contains(&target) {
+                continue;
+            }
+            addresses.insert(meteora::bitmap_extension_address(pair.address));
+            let active_index = meteora::bin_array_index(pair.active_id);
+            for delta in [0_i64, -1, 1, -2, 2] {
+                addresses.insert(meteora::bin_array_address(
+                    pair.address,
+                    active_index.saturating_add(delta),
+                ));
+            }
+        }
+        addresses.into_iter().collect()
+    }
+
+    fn evaluate_candidates_filtered(
+        &mut self,
+        now_ms: u64,
+        activity_window: Duration,
+        targets: Option<&BTreeSet<Address>>,
+    ) -> CandidateEvaluation {
         let mut diagnostics = self.candidate_diagnostics();
         if self.health != RegistryHealth::Synced {
             return CandidateEvaluation {
@@ -242,18 +300,16 @@ impl PoolRegistry {
                 diagnostics,
             };
         };
-        let wsol = Address::from_str("So11111111111111111111111111111111111111112")
-            .expect("hard-coded WSOL mint must be valid");
+        let wsol = wsol_address();
         let pump_pools: Vec<_> = self.pump_pools.values().cloned().collect();
         let mut pairs_by_target: HashMap<Address, Vec<MeteoraPairSnapshot>> = HashMap::new();
         for pair in self.meteora_pairs.values() {
-            let target = if pair.token_x_mint == wsol {
-                pair.token_y_mint
-            } else if pair.token_y_mint == wsol {
-                pair.token_x_mint
-            } else {
+            let Some(target) = target_mint_for_pair(pair) else {
                 continue;
             };
+            if targets.is_some_and(|targets| !targets.contains(&target)) {
+                continue;
+            }
             diagnostics.meteora_wsol_pairs = diagnostics.meteora_wsol_pairs.saturating_add(1);
             pairs_by_target
                 .entry(target)
@@ -263,6 +319,9 @@ impl PoolRegistry {
         let mut output = Vec::new();
         for pump in pump_pools {
             if pump.quote_mint != wsol {
+                continue;
+            }
+            if targets.is_some_and(|targets| !targets.contains(&pump.base_mint)) {
                 continue;
             }
             diagnostics.pump_wsol_pools = diagnostics.pump_wsol_pools.saturating_add(1);
@@ -389,6 +448,22 @@ impl PoolRegistry {
     }
 }
 
+fn wsol_address() -> Address {
+    Address::from_str("So11111111111111111111111111111111111111112")
+        .expect("hard-coded WSOL mint must be valid")
+}
+
+fn target_mint_for_pair(pair: &MeteoraPairSnapshot) -> Option<Address> {
+    let wsol = wsol_address();
+    if pair.token_x_mint == wsol {
+        Some(pair.token_y_mint)
+    } else if pair.token_y_mint == wsol {
+        Some(pair.token_x_mint)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use arb_protocol_adapters::meteora::FeeParameters;
@@ -397,6 +472,75 @@ mod tests {
 
     fn address(byte: u8) -> Address {
         Address::new([byte; 32])
+    }
+
+    fn normalized_replay_fixture(reverse: bool) -> PoolRegistry {
+        let mut registry = PoolRegistry::default();
+        let target = address(1);
+        let wsol = wsol_address();
+        let global = PumpGlobalSnapshot {
+            address: address(2),
+            slot: 10,
+            fees: arb_protocol_adapters::pump::PumpFees {
+                lp_fee_bps: 10,
+                protocol_fee_bps: 5,
+                creator_fee_bps: 5,
+            },
+            protocol_fee_recipient: address(3),
+            buyback_fee_recipient: address(4),
+        };
+        let pump = PumpPoolSnapshot {
+            address: address(5),
+            slot: 10,
+            local_sequence: 1,
+            base_mint: target,
+            quote_mint: wsol,
+            base_vault: address(6),
+            quote_vault: address(7),
+            coin_creator: address(8),
+            is_cashback_coin: false,
+            virtual_quote_reserves: 0,
+        };
+        let pair = MeteoraPairSnapshot {
+            address: address(9),
+            slot: 11,
+            local_sequence: 2,
+            token_x_mint: target,
+            token_y_mint: wsol,
+            reserve_x: address(10),
+            reserve_y: address(11),
+            oracle: address(12),
+            active_id: 7,
+            fee_parameters: FeeParameters {
+                bin_step: 10,
+                base_factor: 200,
+                base_fee_power_factor: 0,
+                variable_fee_control: 0,
+                volatility_accumulator: 0,
+            },
+        };
+        let array = BinArraySnapshot {
+            address: address(13),
+            slot: 11,
+            local_sequence: 3,
+            index: 0,
+            lb_pair: address(9),
+        };
+        registry.set_health(RegistryHealth::Synced);
+        registry.set_token_program(target, token::legacy_program_id());
+        if reverse {
+            registry.upsert_bin_array(array);
+            registry.upsert_meteora(pair, 1_000);
+            registry.upsert_pump(pump, 1_000);
+            registry.set_pump_global(global);
+        } else {
+            registry.set_pump_global(global);
+            registry.upsert_pump(pump, 1_000);
+            registry.upsert_meteora(pair, 1_000);
+            registry.upsert_bin_array(array);
+        }
+        registry.observe_slot(100);
+        registry
     }
 
     #[test]
@@ -469,6 +613,7 @@ mod tests {
             index: 0,
             lb_pair: address(9),
         });
+        assert_eq!(registry.support_account_addresses().len(), 6);
         registry.observe_slot(100);
         let candidates = registry.candidates(1_000, Duration::from_secs(60));
         assert_eq!(candidates.len(), 1);
@@ -523,5 +668,28 @@ mod tests {
         let mint = address(1);
         registry.set_token_program(mint, address(2));
         assert!(!registry.has_token_program(mint));
+    }
+
+    #[test]
+    fn target_evaluation_excludes_unrelated_mints() {
+        let mut registry = PoolRegistry::default();
+        let targets = BTreeSet::from([address(99)]);
+        assert!(registry
+            .candidates_for_targets(&targets, 0, Duration::from_secs(60))
+            .is_empty());
+    }
+
+    #[test]
+    fn normalized_source_replay_orders_converge_to_the_same_registry_output() {
+        let mut wss_order = normalized_replay_fixture(false);
+        let mut yellowstone_order = normalized_replay_fixture(true);
+        assert_eq!(
+            wss_order.candidates(1_000, Duration::from_secs(60)),
+            yellowstone_order.candidates(1_000, Duration::from_secs(60))
+        );
+        assert_eq!(
+            wss_order.support_account_addresses(),
+            yellowstone_order.support_account_addresses()
+        );
     }
 }

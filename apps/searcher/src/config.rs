@@ -51,6 +51,7 @@ pub struct SearcherConfig {
     pub event_channel_capacity: usize,
     pub candidate_ttl_slots: u64,
     pub activity_window: Duration,
+    pub evaluation_interval: Duration,
     pub max_total_fee_bps: u32,
     pub score_activity_weight: i128,
     pub score_movement_weight: i128,
@@ -99,6 +100,8 @@ impl SearcherConfig {
         }
         let candidate_ttl_slots = parse("SEARCHER_CANDIDATE_TTL_SLOTS", "32")?;
         let activity_window = Duration::from_secs(parse("SEARCHER_ACTIVITY_WINDOW_SECS", "120")?);
+        let evaluation_interval =
+            Duration::from_millis(parse("SEARCHER_EVALUATION_INTERVAL_MS", "50")?);
         let rpc_timeout = Duration::from_millis(parse("SEARCHER_RPC_TIMEOUT_MS", "15000")?);
         let grpc_connect_timeout =
             Duration::from_millis(parse("SEARCHER_GRPC_CONNECT_TIMEOUT_MS", "10000")?);
@@ -108,11 +111,15 @@ impl SearcherConfig {
             || activity_window.is_zero()
             || rpc_timeout.is_zero()
             || grpc_connect_timeout.is_zero()
+            || evaluation_interval.is_zero()
         {
             bail!("searcher TTL and timing intervals must be greater than zero");
         }
         if snapshot_rpc_timeout < rpc_timeout || snapshot_rpc_timeout > Duration::from_secs(300) {
             bail!("SEARCHER_SNAPSHOT_RPC_TIMEOUT_MS must be at least the ordinary RPC timeout and at most 300000");
+        }
+        if evaluation_interval > Duration::from_secs(1) {
+            bail!("SEARCHER_EVALUATION_INTERVAL_MS must not exceed 1000");
         }
         let score_activity_weight = required_parse("SEARCHER_SCORE_ACTIVITY_WEIGHT")?;
         let score_movement_weight = required_parse("SEARCHER_SCORE_MOVEMENT_WEIGHT")?;
@@ -136,6 +143,7 @@ impl SearcherConfig {
             event_channel_capacity,
             candidate_ttl_slots,
             activity_window,
+            evaluation_interval,
             max_total_fee_bps: parse("SEARCHER_MAX_TOTAL_FEE_BPS", "500")?,
             score_activity_weight,
             score_movement_weight,

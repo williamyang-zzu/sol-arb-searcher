@@ -92,6 +92,27 @@ directory for each event; only affected routes become dirty.
 Exit criterion: replay fixtures demonstrate equivalent registry state for WSS
 and Yellowstone inputs, and load tests show bounded memory under burst traffic.
 
+Implementation evidence (2026-08-23): the stream now starts with broad,
+discriminator-filtered Meteora support-account coverage while the fenced HTTP
+snapshot builds the complete cross-protocol directory. After buffered writes
+are replayed, the Searcher derives a canonical support-account set from the
+rebuilt registry and atomically replaces the Yellowstone subscription with
+chunked exact-address filters. Filter generations and aggregate account counts
+are observable without logging addresses. If buffered state changes the
+dependency set, or a later pool update would require an unsubscribed support
+account, publication is cleared and subscription-first recovery runs again;
+the process never continues with a partially covered route.
+
+Candidate evaluation is now coalesced on a bounded interval. Ordinary pool
+writes dirty only their target mint, and ranking replaces only those routes;
+global state, slot freshness, diagnostics, and oversized dirty bursts trigger
+a full rebuild. The dirty-target set is capped and collapses to a full rebuild
+instead of growing without bound. Deterministic tests cover WSS/Yellowstone
+account-envelope parity, replay-order registry convergence, exact-filter
+canonicalization/chunking, unrelated-route preservation, stale-route removal,
+queue overflow, and bounded dirty bursts. G2 is accepted; checkpoint/replay
+recovery remains G3.
+
 ### G3 — checkpoint and recovery
 
 Persist only public continuity metadata needed to resume safely. Validate the
