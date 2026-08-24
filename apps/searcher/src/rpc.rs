@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    error::Error as _,
     str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -376,18 +377,22 @@ impl RpcReconciler {
             .await
             .map_err(|error| {
                 anyhow!(
-                    "{method} transport failed ({}) [endpoint redacted]",
-                    reqwest_error_class(&error)
+                    "{method} transport failed ({}/{}) [endpoint redacted]",
+                    reqwest_error_class(&error),
+                    reqwest_cause_class(&error)
                 )
             })?;
         let status = response.status();
         if !status.is_success() {
             return Err(anyhow!("{method} returned HTTP {status}"));
         }
-        let body: Value = response
-            .json()
-            .await
-            .with_context(|| format!("{method} returned invalid JSON [endpoint redacted]"))?;
+        let body: Value = response.json().await.map_err(|error| {
+            anyhow!(
+                "{method} response failed ({}/{}) [endpoint redacted]",
+                reqwest_error_class(&error),
+                reqwest_cause_class(&error)
+            )
+        })?;
         if let Some(error) = body.get("error") {
             let code = error
                 .get("code")
@@ -398,6 +403,44 @@ impl RpcReconciler {
         body.get("result")
             .cloned()
             .ok_or_else(|| anyhow!("{method} response is missing result"))
+    }
+}
+
+fn reqwest_cause_class(error: &reqwest::Error) -> &'static str {
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(class) = transport_cause_class(&cause.to_string()) {
+            return class;
+        }
+        source = cause.source();
+    }
+    "other"
+}
+
+fn transport_cause_class(cause: &str) -> Option<&'static str> {
+    let cause = cause.to_ascii_lowercase();
+    if cause.contains("certificate") || cause.contains("unknown issuer") {
+        Some("tls-certificate")
+    } else if cause.contains("tls") || cause.contains("handshake") {
+        Some("tls-handshake")
+    } else if cause.contains("dns") || cause.contains("name or service not known") {
+        Some("dns")
+    } else if cause.contains("proxy") {
+        Some("proxy")
+    } else if cause.contains("invalid http version") {
+        Some("http-version")
+    } else if cause.contains("http/2") || cause.contains("http2") || cause.contains("h2") {
+        Some("http2")
+    } else if cause.contains("connection reset") {
+        Some("connection-reset")
+    } else if cause.contains("broken pipe") {
+        Some("broken-pipe")
+    } else if cause.contains("operation not permitted") || cause.contains("permission denied") {
+        Some("permission")
+    } else if cause.contains("invalid url") || cause.contains("relative url") {
+        Some("invalid-url")
+    } else {
+        None
     }
 }
 
@@ -634,6 +677,30 @@ mod tests {
         assert!(validate_context_fence(99, Some(100)).is_err());
         assert!(validate_context_fence(100, Some(100)).is_ok());
         assert!(validate_context_fence(1, None).is_ok());
+    }
+
+    #[test]
+    fn transport_causes_are_classified_without_returning_raw_details() {
+        assert_eq!(
+            transport_cause_class("invalid peer certificate: UnknownIssuer"),
+            Some("tls-certificate")
+        );
+        assert_eq!(
+            transport_cause_class("HTTP/2 stream closed unexpectedly"),
+            Some("http2")
+        );
+        assert_eq!(
+            transport_cause_class("invalid HTTP version parsed"),
+            Some("http-version")
+        );
+        assert_eq!(
+            transport_cause_class("proxy authentication failed"),
+            Some("proxy")
+        );
+        assert_eq!(
+            transport_cause_class("request to https://secret.invalid/?api-key=secret failed"),
+            None
+        );
     }
 
     #[test]

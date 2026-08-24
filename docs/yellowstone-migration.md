@@ -196,6 +196,15 @@ overdelivery is rejected at the pinned-discriminator boundary; and the default
 event queue is 16,384 to absorb the measured registry-apply burst. The provider
 supports replay and large exact filters separately, so bounded replay uses five
 discriminator filters and switches to exact addresses after synchronization.
+Snapshot HTTP enables negotiated HTTP/2 with HTTP/1 fallback and uses a five-
+minute bounded timeout because filtered Meteora directory responses can exceed
+ordinary point-read latency. Transport diagnostics expose only finite error
+classes; endpoint, credential, header, and response-body data remain redacted.
+A public RPC endpoint used for ordinary point reads was verified to accept
+`getSlot` but reject the required filtered `getProgramAccounts` request with
+HTTP 403; it is therefore not an eligible directory-snapshot source. Snapshot
+provider capability remains an explicit startup requirement rather than a
+silent fallback.
 No endpoint, credential, account address, transaction signature, wallet path,
 or private ranking parameter was stored in this evidence.
 

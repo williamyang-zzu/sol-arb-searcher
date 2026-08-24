@@ -111,7 +111,7 @@ impl SearcherConfig {
         let grpc_connect_timeout =
             Duration::from_millis(parse("SEARCHER_GRPC_CONNECT_TIMEOUT_MS", "10000")?);
         let snapshot_rpc_timeout =
-            Duration::from_millis(parse("SEARCHER_SNAPSHOT_RPC_TIMEOUT_MS", "60000")?);
+            Duration::from_millis(parse("SEARCHER_SNAPSHOT_RPC_TIMEOUT_MS", "300000")?);
         let checkpoint_path = PathBuf::from(
             env::var("SEARCHER_CHECKPOINT_PATH")
                 .unwrap_or_else(|_| "target/searcher-checkpoint.bin".to_owned()),
