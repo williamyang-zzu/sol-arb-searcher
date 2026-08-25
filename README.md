@@ -5,8 +5,8 @@ constructing calls to the separately deployed `sol-arb-executor` Program,
 broadcasting signed transactions, and monitoring their outcomes.
 
 The first runnable Rust implementation covers public-chain ingestion,
-cold-start/gap reconciliation, supported-pool state, a versioned latest-state
-candidate feed, pinned executor instruction construction, reusable-ALT v0
+cold-start/gap reconciliation, supported-pool state, a versioned bounded
+latest-state candidate feed, pinned executor instruction construction, reusable-ALT v0
 transactions, signing, fixed-cadence scheduling, and RPC broadcasting. Real
 sends remain disabled by default and fail closed.
 
@@ -52,10 +52,13 @@ deferred choices, and minimum verification requirements.
    route-aware, independently bounded consumer.
 2. It joins WSOL markets by target mint, keeps only supported token Programs,
    derives relevant DLMM Bin Arrays, maintains a non-destructive ranked set,
-   and exposes the current best candidate over internal gRPC.
-3. `sol-arb-executor-client` subscribes to that latest state and independently
-   ticks at the configured absolute cadence. A missed tick is skipped instead
-   of replayed as a burst.
+   and exposes an ordered set of at most ten current candidates over internal
+   gRPC.
+3. `sol-arb-executor-client` subscribes to that latest state, selects the first
+   ready candidate, and independently ticks at the configured absolute cadence.
+   A missed tick is skipped instead of replayed as a burst. A confirmed
+   quote-incomplete account shape is cooled in memory for five seconds so the
+   next candidate can be selected without changing Searcher ranking.
 4. Each attempt uses a fresh cached blockhash, the pre-created reusable ALT,
    compute-budget instructions, and the pinned executor ABI. Broadcast runs in
    a bounded background task and never waits for the preceding confirmation.

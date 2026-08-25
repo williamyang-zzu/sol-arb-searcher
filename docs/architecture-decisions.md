@@ -190,7 +190,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-018: Use a replaceable latest-state gRPC candidate feed
 
-- Status: accepted
+- Status: superseded by ADR-031
 - Decision: Searcher serves a versioned latest-candidate state over internal
   gRPC; Executor Client subscribes and controls its own send cadence.
 - Rationale: a candidate is current state rather than a FIFO execution job, so
@@ -447,6 +447,31 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   with bounded backoff and remains fail-closed until complete. Missing derived
   PDAs are valid; returned accounts must still pass pinned Meteora owner and
   layout validation. Ranking and execution semantics are unchanged.
+
+## ADR-031: Publish a bounded candidate set and cool incomplete quote shapes
+
+- Status: accepted
+- Decision: the internal latest-state feed carries an ordered, unique set of
+  at most ten current candidates rather than only its first entry. Executor
+  Client normally selects the first ready entry. When asynchronous terminal
+  monitoring observes the pinned on-chain quote-incomplete error, it suppresses
+  that candidate's current pool/support-account shape for five seconds and
+  immediately selects the next entry. A changed support-account shape is
+  eligible immediately; ordinary candidate-version churn does not bypass the
+  cooldown.
+- Rationale: a quote-incomplete result is deterministic for the submitted
+  account shape, but the previous single-candidate feed gave Executor Client no
+  safe fallback and caused repeated fee-paying failures. A bounded latest-state
+  set preserves reconnect semantics without turning candidates into a FIFO job
+  queue. Short in-memory suppression avoids persisting execution feedback or
+  coupling Searcher's ranking implementation to wallet-owned outcomes.
+- Consequence: the internal feed schema advances to version 3 and Searcher and
+  Executor Client must be deployed compatibly. Feedback monitoring remains
+  asynchronous and outside the construction/broadcast cadence. If every entry
+  is suppressed or unprepared, sending pauses fail-closed until a support shape
+  changes, a cooldown expires, or a new candidate set arrives. No feedback,
+  candidate identity, or ranking data is persisted by this mechanism; the
+  on-chain executor ABI and final profit checks are unchanged.
 
 ## Decision update rule
 

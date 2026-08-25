@@ -348,7 +348,7 @@ async fn assert_real_ata_creation(
 
 async fn candidate_feed_round_trip(candidate: CandidateUpdate) -> Result<CandidateUpdate> {
     let (mut publisher, feed_receiver) = CandidatePublisher::new(1);
-    publisher.set(candidate);
+    publisher.set(vec![candidate]);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let service = CandidateFeedService::new(feed_receiver, ExecutionProfileId(1));
@@ -358,13 +358,13 @@ async fn candidate_feed_round_trip(candidate: CandidateUpdate) -> Result<Candida
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
     });
-    let (sender, mut receiver) = watch::channel(None);
+    let (sender, mut receiver) = watch::channel(Vec::new());
     let intake = CandidateIntake::new(format!("http://{address}"), ExecutionProfileId(1));
     let consumer = tokio::spawn(intake.run(sender));
     let accepted_candidate = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             receiver.changed().await?;
-            if let Some(candidate) = receiver.borrow().clone() {
+            if let Some(candidate) = receiver.borrow().first().cloned() {
                 return Ok::<CandidateUpdate, watch::error::RecvError>(candidate);
             }
         }

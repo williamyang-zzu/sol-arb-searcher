@@ -3,8 +3,11 @@
 pub mod account_preparer;
 pub mod broadcaster;
 pub mod candidate_readiness;
+pub mod candidate_selector;
 pub mod config;
+pub mod failure;
 pub mod intake;
+pub mod outcome_feedback;
 pub mod readiness;
 pub mod scheduler;
 pub mod signer;

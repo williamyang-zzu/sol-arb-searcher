@@ -16,10 +16,15 @@ message CandidateEnvelope {
   uint64 stream_epoch = 2;
   uint64 sequence = 3;
   oneof payload {
-    CandidateUpdate set_candidate = 4;
     ClearCandidate clear_candidate = 5;
     Heartbeat heartbeat = 6;
+    CandidateBatch set_candidates = 7;
   }
+  reserved 4;
+}
+
+message CandidateBatch {
+  repeated CandidateUpdate candidates = 1;
 }
 
 message ClearCandidate {}

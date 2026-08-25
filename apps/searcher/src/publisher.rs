@@ -7,7 +7,7 @@ pub struct CandidatePublisher {
     epoch: u64,
     sequence: u64,
     sender: watch::Sender<CandidateEnvelope>,
-    current: Option<(arb_contracts::CandidateId, u64)>,
+    current: Vec<(arb_contracts::CandidateId, u64)>,
 }
 
 impl CandidatePublisher {
@@ -31,23 +31,27 @@ impl CandidatePublisher {
                 epoch,
                 sequence: 1,
                 sender,
-                current: None,
+                current: Vec::new(),
             },
             receiver,
         )
     }
 
-    pub fn set(&mut self, candidate: CandidateUpdate) {
-        let identity = (candidate.candidate_id, candidate.candidate_version);
-        if self.current == Some(identity) {
+    pub fn set(&mut self, candidates: Vec<CandidateUpdate>) {
+        let identity: Vec<_> = candidates
+            .iter()
+            .map(|candidate| (candidate.candidate_id, candidate.candidate_version))
+            .collect();
+        if self.current == identity {
             return;
         }
-        self.current = Some(identity);
-        self.publish(FeedPayload::Set(Box::new(candidate)));
+        self.current = identity;
+        self.publish(FeedPayload::Set(candidates));
     }
 
     pub fn clear(&mut self) {
-        if self.current.take().is_some() {
+        if !self.current.is_empty() {
+            self.current.clear();
             self.publish(FeedPayload::Clear);
         }
     }

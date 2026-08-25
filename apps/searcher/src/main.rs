@@ -31,6 +31,7 @@ use tonic::transport::Server;
 
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_DIRTY_TARGETS: usize = 1_024;
+const MAX_PUBLISHED_CANDIDATES: usize = arb_contracts::MAX_CANDIDATES_PER_UPDATE;
 const SUPPORT_SUBSCRIPTION_SETTLE_SLOTS: u64 = 2;
 
 #[derive(Default)]
@@ -757,23 +758,11 @@ async fn main() -> Result<()> {
                 (None, ranked.replace_targets(&targets, candidates))
             };
         let fresh_candidates = ranked.fresh_count(registry.latest_slot());
-        let best = ranked.best(now_ms, registry.latest_slot());
+        let candidates = ranked.top(now_ms, registry.latest_slot(), MAX_PUBLISHED_CANDIDATES);
         if emit_diagnostics {
             let registry_diagnostics = registry_diagnostics
                 .expect("diagnostics emission always performs a full candidate evaluation");
-            if best.is_some() {
-                tracing::info!(
-                    registry_health = ?registry_diagnostics.health,
-                    latest_slot = registry_diagnostics.latest_slot,
-                    pump_pools = registry_diagnostics.pump_pools,
-                    meteora_pairs = registry_diagnostics.meteora_pairs,
-                    joined_routes = registry_diagnostics.joined_routes,
-                    executable_candidates = registry_diagnostics.executable_candidates,
-                    fee_filtered = ranking_diagnostics.fee_filtered,
-                    fresh_candidates,
-                    "searcher candidate pipeline ready"
-                );
-            } else {
+            if candidates.is_empty() {
                 tracing::warn!(
                     registry_health = ?registry_diagnostics.health,
                     latest_slot = registry_diagnostics.latest_slot,
@@ -808,12 +797,24 @@ async fn main() -> Result<()> {
                     recovery_buffered_updates = recovery_buffer.len(),
                     "searcher candidate pipeline has no publishable candidate"
                 );
+            } else {
+                tracing::info!(
+                    registry_health = ?registry_diagnostics.health,
+                    latest_slot = registry_diagnostics.latest_slot,
+                    pump_pools = registry_diagnostics.pump_pools,
+                    meteora_pairs = registry_diagnostics.meteora_pairs,
+                    joined_routes = registry_diagnostics.joined_routes,
+                    executable_candidates = registry_diagnostics.executable_candidates,
+                    fee_filtered = ranking_diagnostics.fee_filtered,
+                    fresh_candidates,
+                    "searcher candidate pipeline ready"
+                );
             }
         }
-        if let Some(candidate) = best {
-            publisher.set(candidate);
-        } else {
+        if candidates.is_empty() {
             publisher.clear();
+        } else {
+            publisher.set(candidates);
         }
     }
     Ok(())

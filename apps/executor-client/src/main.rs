@@ -10,12 +10,14 @@ use std::{
 use anyhow::{Context, Result};
 use arb_executor_program_client::instruction::ExecutionArgs;
 use serde::Serialize;
-use serde_json::Value;
 use sol_arb_executor_client::{
     account_preparer::{self, AccountPreparer, RpcAtaBackend, MAX_MANAGED_TARGET_ATAS},
     broadcaster::{LandedTransaction, RpcTransport, SignatureOutcome},
+    candidate_selector::{self, CandidateQuoteKey},
     config::{ExecutorConfig, SmokeLimits, SubmissionMode},
+    failure::classify_transaction_failure,
     intake::CandidateIntake,
+    outcome_feedback::{self, MonitoredAttempt},
     readiness,
     scheduler::AbsoluteScheduler,
     signer::SigningKey,
@@ -29,14 +31,22 @@ use solana_hash::Hash;
 use solana_message::AddressLookupTableAccount;
 use solana_signature::Signature;
 use tokio::{
-    sync::{watch, Semaphore},
-    task::JoinSet,
+    sync::{mpsc, watch, Semaphore},
+    task::{JoinHandle, JoinSet},
     time::Instant,
 };
 
 const SMOKE_TERMINAL_TIMEOUT: Duration = Duration::from_secs(90);
 const SMOKE_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SIGNATURE_STATUS_BATCH_SIZE: usize = 256;
+const OUTCOME_FEEDBACK_CHANNEL_CAPACITY: usize = 4_096;
+
+struct ExecutionRuntime {
+    lookup_table: Arc<AddressLookupTableAccount>,
+    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
+    candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
+    rejection_sender: mpsc::Sender<CandidateQuoteKey>,
+}
 
 struct SubmissionNonceSequence {
     session_base: u128,
@@ -98,19 +108,25 @@ async fn run() -> Result<()> {
     let transport = RpcTransport::new(config.rpc_url.clone(), config.rpc_timeout)?;
     let (lookup_table, blockhash_receiver) = initialize_runtime(&config, &transport).await?;
 
-    let (candidate_sender, candidate_receiver) = watch::channel(None);
+    let (candidate_sender, candidate_receiver) = watch::channel(Vec::new());
     let intake = CandidateIntake::new(config.candidate_feed_url.clone(), config.profile_id);
     tokio::spawn(intake.run(candidate_sender));
+    let (selected_sender, selected_receiver) = watch::channel(None);
+    let (rejection_sender, rejection_receiver) = mpsc::channel(OUTCOME_FEEDBACK_CHANNEL_CAPACITY);
+    tokio::spawn(candidate_selector::run(
+        candidate_receiver,
+        rejection_receiver,
+        selected_sender,
+    ));
     if config.one_shot {
-        return run_one_shot(
-            &config,
-            transport,
-            signer,
-            &lookup_table,
-            candidate_receiver,
-        )
-        .await;
+        return run_one_shot(&config, transport, signer, &lookup_table, selected_receiver).await;
     }
+    let runtime = ExecutionRuntime {
+        lookup_table,
+        blockhash_receiver,
+        candidate_receiver: selected_receiver,
+        rejection_sender,
+    };
     if let Some(limits) = config.smoke_limits.clone() {
         tracing::info!(
             network = "mainnet",
@@ -124,26 +140,9 @@ async fn run() -> Result<()> {
             signer_public_key = %signer.pubkey(),
             "authorized smoke-run boundary"
         );
-        return run_smoke(
-            config,
-            limits,
-            transport,
-            signer,
-            lookup_table,
-            blockhash_receiver,
-            candidate_receiver,
-        )
-        .await;
+        return run_smoke(config, limits, transport, signer, runtime).await;
     }
-    run_continuous(
-        config,
-        transport,
-        signer,
-        lookup_table,
-        blockhash_receiver,
-        candidate_receiver,
-    )
-    .await
+    run_continuous(config, transport, signer, runtime).await
 }
 
 fn initialize_tracing() {
@@ -154,21 +153,26 @@ fn initialize_tracing() {
         .init();
 }
 
+fn spawn_outcome_feedback(
+    transport: RpcTransport,
+    rejection_sender: mpsc::Sender<CandidateQuoteKey>,
+) -> (mpsc::Sender<MonitoredAttempt>, JoinHandle<()>) {
+    let (sender, receiver) = mpsc::channel(OUTCOME_FEEDBACK_CHANNEL_CAPACITY);
+    let task = tokio::spawn(outcome_feedback::run(transport, receiver, rejection_sender));
+    (sender, task)
+}
+
 async fn run_continuous(
     config: ExecutorConfig,
     transport: RpcTransport,
     signer: Arc<SigningKey>,
-    lookup_table: Arc<AddressLookupTableAccount>,
-    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
-    candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
+    runtime: ExecutionRuntime,
 ) -> Result<()> {
-    let (ready_sender, ready_receiver) = watch::channel(None);
-    spawn_candidate_readiness(
+    let ready_receiver = start_candidate_readiness(
         &config,
         transport.clone(),
         signer.clone(),
-        candidate_receiver,
-        ready_sender,
+        runtime.candidate_receiver,
         None,
     )
     .await?;
@@ -177,17 +181,19 @@ async fn run_continuous(
     let mut scheduler = AbsoluteScheduler::new(config.interval);
     let mut submission_nonces = SubmissionNonceSequence::new()?;
     let mut signature_guard = RecentSignatureGuard::default();
+    let (outcome_sender, _) = spawn_outcome_feedback(transport.clone(), runtime.rejection_sender);
     loop {
         scheduler.tick().await;
         let Some(candidate) = ready_receiver.borrow().clone() else {
             continue;
         };
-        let blockhash = blockhash_receiver.borrow().clone();
+        let blockhash = runtime.blockhash_receiver.borrow().clone();
         if blockhash.fetched_at.elapsed() > config.blockhash_max_age {
             continue;
         }
         let candidate_source_slot = candidate.snapshot.source_slot;
         let candidate_valid_until_slot = candidate.valid_until_slot;
+        let candidate_quote_key = CandidateQuoteKey::from(&candidate);
         let prepared = match build_and_sign(
             candidate,
             config.mode,
@@ -200,7 +206,7 @@ async fn run_continuous(
                 compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
                 submission_nonce: submission_nonces.next()?,
             },
-            &lookup_table,
+            &runtime.lookup_table,
             &blockhash,
             &signer,
         ) {
@@ -235,6 +241,7 @@ async fn run_continuous(
             continue;
         }
         let transport = transport.clone();
+        let outcome_sender = outcome_sender.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let blockhash_context_slot = prepared.blockhash_context_slot;
@@ -248,6 +255,12 @@ async fn run_continuous(
                 ),
                 Err(error) => tracing::warn!(error = %error, "transaction broadcast failed"),
             }
+            let _ = outcome_sender
+                .send(MonitoredAttempt::from_prepared(
+                    candidate_quote_key,
+                    &prepared,
+                ))
+                .await;
         });
     }
 }
@@ -319,17 +332,13 @@ async fn run_smoke(
     limits: SmokeLimits,
     transport: RpcTransport,
     signer: Arc<SigningKey>,
-    lookup_table: Arc<AddressLookupTableAccount>,
-    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
-    candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
+    runtime: ExecutionRuntime,
 ) -> Result<()> {
-    let (ready_sender, ready_receiver) = watch::channel(None);
-    spawn_candidate_readiness(
+    let ready_receiver = start_candidate_readiness(
         &config,
         transport.clone(),
         signer.clone(),
-        candidate_receiver,
-        ready_sender,
+        runtime.candidate_receiver,
         Some(limits.max_new_target_atas),
     )
     .await?;
@@ -341,6 +350,8 @@ async fn run_smoke(
     let mut attempted = 0_usize;
     let mut submission_nonces = SubmissionNonceSequence::new()?;
     let mut signature_guard = RecentSignatureGuard::default();
+    let (outcome_sender, outcome_task) =
+        spawn_outcome_feedback(transport.clone(), runtime.rejection_sender);
 
     while attempted < limits.max_broadcasts {
         if tokio::time::timeout_at(stop_at, scheduler.tick())
@@ -352,12 +363,13 @@ async fn run_smoke(
         let Some(candidate) = ready_receiver.borrow().clone() else {
             continue;
         };
-        let blockhash = blockhash_receiver.borrow().clone();
+        let blockhash = runtime.blockhash_receiver.borrow().clone();
         if blockhash.fetched_at.elapsed() > config.blockhash_max_age {
             continue;
         }
         let candidate_source_slot = candidate.snapshot.source_slot;
         let candidate_valid_until_slot = candidate.valid_until_slot;
+        let candidate_quote_key = CandidateQuoteKey::from(&candidate);
         let prepared = match build_and_sign(
             candidate,
             config.mode,
@@ -370,7 +382,7 @@ async fn run_smoke(
                 compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
                 submission_nonce: submission_nonces.next()?,
             },
-            &lookup_table,
+            &runtime.lookup_table,
             &blockhash,
             &signer,
         ) {
@@ -395,6 +407,7 @@ async fn run_smoke(
         }
         attempted = attempted.saturating_add(1);
         let transport = transport.clone();
+        let outcome_sender = outcome_sender.clone();
         broadcasts.spawn(async move {
             let _permit = permit;
             let attempt = SmokeAttempt {
@@ -403,12 +416,39 @@ async fn run_smoke(
                 last_valid_block_height: prepared.last_valid_block_height,
                 rpc_acknowledged: transport.broadcast(&prepared).await.is_ok(),
             };
+            let _ = outcome_sender
+                .send(MonitoredAttempt::from_prepared(
+                    candidate_quote_key,
+                    &prepared,
+                ))
+                .await;
             attempt
         });
     }
 
+    finish_smoke(
+        broadcasts,
+        attempted,
+        outcome_sender,
+        outcome_task,
+        &transport,
+        &limits,
+    )
+    .await
+}
+
+async fn finish_smoke(
+    broadcasts: JoinSet<SmokeAttempt>,
+    attempted: usize,
+    outcome_sender: mpsc::Sender<MonitoredAttempt>,
+    outcome_task: JoinHandle<()>,
+    transport: &RpcTransport,
+    limits: &SmokeLimits,
+) -> Result<()> {
     let (mut report, attempts) = join_smoke_broadcasts(broadcasts, attempted).await;
-    collect_smoke_terminal_outcomes(&transport, attempts, &mut report).await;
+    drop(outcome_sender);
+    outcome_task.abort();
+    collect_smoke_terminal_outcomes(transport, attempts, &mut report).await;
     report.attempts.sort_by_key(|attempt| attempt.sequence);
     let stop_reason = if attempted >= limits.max_broadcasts {
         "broadcast-limit"
@@ -575,61 +615,6 @@ fn record_landed_metrics(report: &mut SmokeReport, details: Option<LandedTransac
     if let Some(fee) = details.fee_lamports {
         report.landed_with_fee = report.landed_with_fee.saturating_add(1);
         report.total_fee_lamports = report.total_fee_lamports.saturating_add(fee);
-    }
-}
-
-fn classify_transaction_failure(error: &str) -> String {
-    let Ok(value) = serde_json::from_str::<Value>(error) else {
-        return "unclassified-transaction-error".to_owned();
-    };
-    if let Some(parts) = value.get("InstructionError").and_then(Value::as_array) {
-        let instruction_index = parts.first().and_then(Value::as_u64).unwrap_or_default();
-        let Some(detail) = parts.get(1) else {
-            return format!("instruction-{instruction_index}-error");
-        };
-        if let Some(code) = detail.get("Custom").and_then(Value::as_u64) {
-            return format!("instruction-{instruction_index}-custom-{code}");
-        }
-        if let Some(name) = detail.as_str() {
-            return format!(
-                "instruction-{instruction_index}-{}",
-                sanitize_error_label(name)
-            );
-        }
-        if let Some(name) = detail.as_object().and_then(|object| object.keys().next()) {
-            return format!(
-                "instruction-{instruction_index}-{}",
-                sanitize_error_label(name)
-            );
-        }
-        return format!("instruction-{instruction_index}-error");
-    }
-    if let Some(name) = value.as_str() {
-        return sanitize_error_label(name);
-    }
-    value
-        .as_object()
-        .and_then(|object| object.keys().next())
-        .map_or_else(
-            || "unclassified-transaction-error".to_owned(),
-            |name| sanitize_error_label(name),
-        )
-}
-
-fn sanitize_error_label(value: &str) -> String {
-    let mut label = String::with_capacity(value.len().min(64));
-    for character in value.chars().take(64) {
-        if character.is_ascii_alphanumeric() {
-            label.push(character.to_ascii_lowercase());
-        } else if !label.ends_with('-') {
-            label.push('-');
-        }
-    }
-    let label = label.trim_matches('-');
-    if label.is_empty() {
-        "unclassified-transaction-error".to_owned()
-    } else {
-        label.to_owned()
     }
 }
 
@@ -842,6 +827,26 @@ async fn spawn_candidate_readiness(
     Ok(())
 }
 
+async fn start_candidate_readiness(
+    config: &ExecutorConfig,
+    transport: RpcTransport,
+    signer: Arc<SigningKey>,
+    candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
+    max_new_target_atas: Option<usize>,
+) -> Result<watch::Receiver<Option<arb_contracts::CandidateUpdate>>> {
+    let (ready_sender, ready_receiver) = watch::channel(None);
+    spawn_candidate_readiness(
+        config,
+        transport,
+        signer,
+        candidate_receiver,
+        ready_sender,
+        max_new_target_atas,
+    )
+    .await?;
+    Ok(ready_receiver)
+}
+
 fn spawn_simulation(
     transport: RpcTransport,
     prepared: PreparedTransaction,
@@ -938,6 +943,8 @@ fn log_build_failure(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     #[test]
@@ -955,22 +962,6 @@ mod tests {
         assert!(guard.accept(first_hash, &signature));
         assert!(!guard.accept(first_hash, &signature));
         assert!(guard.accept(next_hash, &signature));
-    }
-
-    #[test]
-    fn classifies_structured_failures_without_raw_error_text() {
-        assert_eq!(
-            classify_transaction_failure(r#"{"InstructionError":[2,{"Custom":6012}]}"#),
-            "instruction-2-custom-6012"
-        );
-        assert_eq!(
-            classify_transaction_failure(r#"{"InstructionError":[1,"InvalidAccountData"]}"#),
-            "instruction-1-invalidaccountdata"
-        );
-        assert_eq!(
-            classify_transaction_failure("not-json"),
-            "unclassified-transaction-error"
-        );
     }
 
     #[tokio::test]

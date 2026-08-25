@@ -23,12 +23,12 @@ impl CandidateIntake {
         }
     }
 
-    pub async fn run(self, sender: watch::Sender<Option<CandidateUpdate>>) {
+    pub async fn run(self, sender: watch::Sender<Vec<CandidateUpdate>>) {
         let mut state = StreamState::default();
         loop {
             if let Err(error) = self.consume_once(&sender, &mut state).await {
                 tracing::warn!(error = %redact_transport_error(&error), "candidate feed disconnected");
-                sender.send_replace(None);
+                sender.send_replace(Vec::new());
                 sleep(Duration::from_millis(250)).await;
             }
         }
@@ -36,7 +36,7 @@ impl CandidateIntake {
 
     async fn consume_once(
         &self,
-        sender: &watch::Sender<Option<CandidateUpdate>>,
+        sender: &watch::Sender<Vec<CandidateUpdate>>,
         state: &mut StreamState,
     ) -> Result<()> {
         let mut client = CandidateFeedClient::connect(self.endpoint.clone()).await?;
@@ -54,19 +54,17 @@ impl CandidateIntake {
                 continue;
             }
             match envelope.payload {
-                FeedPayload::Set(candidate)
-                    if candidate.execution_profile_id == self.profile_id =>
+                FeedPayload::Set(candidates)
+                    if candidates.iter().all(|candidate| {
+                        candidate.execution_profile_id == self.profile_id
+                            && candidate.validate(candidate.snapshot.source_slot).is_ok()
+                    }) =>
                 {
-                    tracing::debug!(
-                        source_slot = candidate.snapshot.source_slot,
-                        valid_until_slot = candidate.valid_until_slot,
-                        candidate_version = candidate.candidate_version,
-                        "candidate update accepted"
-                    );
-                    sender.send_replace(Some(*candidate));
+                    tracing::debug!(candidates = candidates.len(), "candidate batch accepted");
+                    sender.send_replace(candidates);
                 }
                 FeedPayload::Set(_) | FeedPayload::Clear => {
-                    sender.send_replace(None);
+                    sender.send_replace(Vec::new());
                 }
                 FeedPayload::Heartbeat { .. } => {}
             }

@@ -1,11 +1,14 @@
 //! Transport-neutral execution request and attempt identity contracts.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::market::{Address, CandidateId, CandidateKey, SnapshotRef};
 
-pub const CURRENT_SCHEMA_VERSION: u16 = 2;
+pub const CURRENT_SCHEMA_VERSION: u16 = 3;
+pub const MAX_CANDIDATES_PER_UPDATE: usize = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ExecutionMode {
@@ -81,7 +84,7 @@ impl CandidateUpdate {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FeedPayload {
-    Set(Box<CandidateUpdate>),
+    Set(Vec<CandidateUpdate>),
     Clear,
     Heartbeat { observed_slot: u64 },
 }
@@ -107,6 +110,18 @@ impl CandidateEnvelope {
         if self.stream_epoch == 0 || self.sequence == 0 {
             return Err(ContractError::ZeroVersion);
         }
+        if let FeedPayload::Set(candidates) = &self.payload {
+            if candidates.is_empty() || candidates.len() > MAX_CANDIDATES_PER_UPDATE {
+                return Err(ContractError::InvalidCandidateBatchSize);
+            }
+            let mut identities = HashSet::with_capacity(candidates.len());
+            if candidates
+                .iter()
+                .any(|candidate| !identities.insert(candidate.candidate_id))
+            {
+                return Err(ContractError::DuplicateCandidate);
+            }
+        }
         Ok(())
     }
 }
@@ -125,6 +140,10 @@ pub enum ContractError {
     InvalidBinArrayCount,
     #[error("required address cannot be the default address")]
     DefaultAddress,
+    #[error("candidate batch must contain between one and ten entries")]
+    InvalidCandidateBatchSize,
+    #[error("candidate batch contains a duplicate candidate")]
+    DuplicateCandidate,
 }
 
 #[cfg(test)]
@@ -174,5 +193,29 @@ mod tests {
     #[test]
     fn validates_current_candidate() {
         assert_eq!(update().validate(105), Ok(()));
+    }
+
+    #[test]
+    fn candidate_batch_is_bounded_and_unique() {
+        let candidate = update();
+        let envelope = CandidateEnvelope {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            stream_epoch: 1,
+            sequence: 1,
+            payload: FeedPayload::Set(vec![candidate.clone(), candidate]),
+        };
+        assert_eq!(
+            envelope.validate_version(),
+            Err(ContractError::DuplicateCandidate)
+        );
+
+        let empty = CandidateEnvelope {
+            payload: FeedPayload::Set(Vec::new()),
+            ..envelope
+        };
+        assert_eq!(
+            empty.validate_version(),
+            Err(ContractError::InvalidCandidateBatchSize)
+        );
     }
 }

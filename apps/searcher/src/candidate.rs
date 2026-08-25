@@ -166,30 +166,41 @@ impl RankedCandidateSet {
 
     #[must_use]
     pub fn best(&self, now_unix_ms: u64, observed_slot: u64) -> Option<CandidateUpdate> {
-        let (candidate_id, entry) = self
+        self.top(now_unix_ms, observed_slot, 1).into_iter().next()
+    }
+
+    #[must_use]
+    pub fn top(&self, now_unix_ms: u64, observed_slot: u64, limit: usize) -> Vec<CandidateUpdate> {
+        let mut entries: Vec<_> = self
             .entries
             .iter()
             .filter(|(_, entry)| {
                 entry.context.source_slot.saturating_add(self.ttl_slots) >= observed_slot
             })
-            .max_by(|(left_id, left), (right_id, right)| {
-                left.priority
-                    .cmp(&right.priority)
-                    .then_with(|| right_id.0.cmp(&left_id.0))
-            })?;
-        Some(CandidateUpdate {
-            candidate_id: *candidate_id,
-            candidate_version: entry.version,
-            execution_profile_id: self.profile_id,
-            key: entry.context.key,
-            snapshot: SnapshotRef {
-                source_slot: entry.context.source_slot,
-                version: entry.version,
-                observed_at_unix_ms: now_unix_ms,
-            },
-            valid_until_slot: entry.context.source_slot.saturating_add(self.ttl_slots),
-            market: entry.context.market.clone(),
-        })
+            .collect();
+        entries.sort_unstable_by(|(left_id, left), (right_id, right)| {
+            right
+                .priority
+                .cmp(&left.priority)
+                .then_with(|| left_id.0.cmp(&right_id.0))
+        });
+        entries
+            .into_iter()
+            .take(limit)
+            .map(|(candidate_id, entry)| CandidateUpdate {
+                candidate_id: *candidate_id,
+                candidate_version: entry.version,
+                execution_profile_id: self.profile_id,
+                key: entry.context.key,
+                snapshot: SnapshotRef {
+                    source_slot: entry.context.source_slot,
+                    version: entry.version,
+                    observed_at_unix_ms: now_unix_ms,
+                },
+                valid_until_slot: entry.context.source_slot.saturating_add(self.ttl_slots),
+                market: entry.context.market.clone(),
+            })
+            .collect()
     }
 }
 
@@ -314,5 +325,28 @@ mod tests {
             set.best(10, 100).unwrap().key.target_mint,
             Address::new([30; 32])
         );
+    }
+
+    #[test]
+    fn top_candidates_are_ordered_and_bounded() {
+        let mut set = RankedCandidateSet::new(
+            ExecutionProfileId(1),
+            32,
+            500,
+            ScoreWeights {
+                activity: 10,
+                movement: 2,
+                fees: 1,
+            },
+        );
+        set.replace(vec![
+            candidate(1, 5, 20),
+            candidate(30, 9, 20),
+            candidate(60, 7, 20),
+        ]);
+        let top = set.top(10, 100, 2);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].key.target_mint, Address::new([30; 32]));
+        assert_eq!(top[1].key.target_mint, Address::new([60; 32]));
     }
 }

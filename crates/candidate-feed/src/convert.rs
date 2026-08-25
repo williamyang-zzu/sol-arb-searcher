@@ -20,8 +20,10 @@ fn address(value: &[u8]) -> Result<Address, FeedConversionError> {
 impl From<CandidateEnvelope> for pb::CandidateEnvelope {
     fn from(value: CandidateEnvelope) -> Self {
         let payload = match value.payload {
-            FeedPayload::Set(update) => {
-                pb::candidate_envelope::Payload::SetCandidate((*update).into())
+            FeedPayload::Set(candidates) => {
+                pb::candidate_envelope::Payload::SetCandidates(pb::CandidateBatch {
+                    candidates: candidates.into_iter().map(Into::into).collect(),
+                })
             }
             FeedPayload::Clear => {
                 pb::candidate_envelope::Payload::ClearCandidate(pb::ClearCandidate {})
@@ -86,9 +88,13 @@ impl TryFrom<pb::CandidateEnvelope> for CandidateEnvelope {
             .try_into()
             .map_err(|_| FeedConversionError::InvalidSchemaVersion)?;
         let payload = match value.payload.ok_or(FeedConversionError::MissingPayload)? {
-            pb::candidate_envelope::Payload::SetCandidate(update) => {
-                FeedPayload::Set(Box::new(update.try_into()?))
-            }
+            pb::candidate_envelope::Payload::SetCandidates(batch) => FeedPayload::Set(
+                batch
+                    .candidates
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<_, _>>()?,
+            ),
             pb::candidate_envelope::Payload::ClearCandidate(_) => FeedPayload::Clear,
             pb::candidate_envelope::Payload::Heartbeat(heartbeat) => FeedPayload::Heartbeat {
                 observed_slot: heartbeat.observed_slot,
@@ -180,9 +186,46 @@ pub enum FeedConversionError {
 
 #[cfg(test)]
 mod tests {
-    use arb_contracts::{FeedPayload, CURRENT_SCHEMA_VERSION};
+    use arb_contracts::{
+        CandidateKey, FeedPayload, MarketExecutionContext, CURRENT_SCHEMA_VERSION,
+    };
 
     use super::*;
+
+    fn candidate_update() -> CandidateUpdate {
+        let key = CandidateKey {
+            target_mint: Address::new([1; 32]),
+            pump_pool: Address::new([2; 32]),
+            meteora_pool: Address::new([3; 32]),
+        };
+        CandidateUpdate {
+            candidate_id: key.id(),
+            candidate_version: 1,
+            execution_profile_id: ExecutionProfileId(7),
+            key,
+            snapshot: SnapshotRef {
+                source_slot: 10,
+                version: 1,
+                observed_at_unix_ms: 20,
+            },
+            valid_until_slot: 30,
+            market: MarketExecutionContext {
+                target_token_program: Address::new([4; 32]),
+                pump_is_cashback_coin: false,
+                pump_global_config: Address::new([5; 32]),
+                pump_base_vault: Address::new([6; 32]),
+                pump_quote_vault: Address::new([7; 32]),
+                pump_protocol_fee_recipient: Address::new([8; 32]),
+                pump_buyback_fee_recipient: Address::new([9; 32]),
+                pump_coin_creator: Address::new([10; 32]),
+                meteora_bitmap_extension: None,
+                meteora_reserve_x: Address::new([11; 32]),
+                meteora_reserve_y: Address::new([12; 32]),
+                meteora_oracle: Address::new([13; 32]),
+                meteora_bin_arrays: vec![Address::new([14; 32])],
+            },
+        }
+    }
 
     #[test]
     fn clear_envelope_round_trips() {
@@ -191,6 +234,18 @@ mod tests {
             stream_epoch: 9,
             sequence: 4,
             payload: FeedPayload::Clear,
+        };
+        let decoded = CandidateEnvelope::try_from(pb::CandidateEnvelope::from(input.clone()));
+        assert_eq!(decoded, Ok(input));
+    }
+
+    #[test]
+    fn candidate_batch_round_trips() {
+        let input = CandidateEnvelope {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            stream_epoch: 9,
+            sequence: 4,
+            payload: FeedPayload::Set(vec![candidate_update()]),
         };
         let decoded = CandidateEnvelope::try_from(pb::CandidateEnvelope::from(input.clone()));
         assert_eq!(decoded, Ok(input));

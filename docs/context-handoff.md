@@ -164,7 +164,7 @@ and sender outcomes for success/revert/expiry.
 
 The workspace now contains the first Searcher and Executor Client runtime:
 WSS ingestion, fail-closed RPC reconciliation, protocol decoders, a ranked
-latest-candidate state, loopback-first gRPC transport, pinned instruction and
+bounded latest-candidate set, loopback-first gRPC transport, pinned instruction and
 account construction, reusable-ALT v0 compilation, signing, absolute-cadence
 scheduling, bounded non-confirming broadcast, and account-readiness checks.
 Live sending remains disabled by default.
