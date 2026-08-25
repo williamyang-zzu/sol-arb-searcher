@@ -12,6 +12,7 @@ pub const LB_PAIR_DISCRIMINATOR: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 pub const BIN_ARRAY_DISCRIMINATOR: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
 pub const BITMAP_EXTENSION_DISCRIMINATOR: [u8; 8] = [80, 111, 124, 113, 55, 237, 18, 5];
 pub const LB_PAIR_PREFIX_LEN: usize = 584;
+pub const LB_PAIR_DIRECTORY_PREFIX_LEN: usize = LB_PAIR_TOKEN_Y_OFFSET + 32;
 pub const BIN_ARRAY_PREFIX_LEN: usize = 56;
 pub const BITMAP_EXTENSION_PREFIX_LEN: usize = 40;
 pub const BINS_PER_ARRAY: i32 = 70;
@@ -142,6 +143,13 @@ pub struct MeteoraPairSnapshot {
     pub fee_parameters: FeeParameters,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MeteoraPairDirectorySnapshot {
+    pub address: Address,
+    pub token_x_mint: Address,
+    pub token_y_mint: Address,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BinArraySnapshot {
     pub address: Address,
@@ -187,6 +195,25 @@ pub fn parse_pair(account: &AccountSnapshot) -> Result<MeteoraPairSnapshot, Mete
             variable_fee_control: read_u32(&account.data, base + 8)?,
             volatility_accumulator: read_u32(&account.data, base + 32)?,
         },
+    })
+}
+
+/// Decodes only the immutable mint relationship required for a directory join.
+///
+/// This deliberately accepts the shorter directory prefix so cold-start code
+/// does not need to transfer or retain every complete DLMM pair account.
+///
+/// # Errors
+///
+/// Returns [`MeteoraDecodeError`] for an owner, discriminator, or layout mismatch.
+pub fn parse_pair_directory(
+    account: &AccountSnapshot,
+) -> Result<MeteoraPairDirectorySnapshot, MeteoraDecodeError> {
+    validate(account, LB_PAIR_DISCRIMINATOR)?;
+    Ok(MeteoraPairDirectorySnapshot {
+        address: account.address,
+        token_x_mint: read_address(&account.data, LB_PAIR_TOKEN_X_OFFSET)?,
+        token_y_mint: read_address(&account.data, LB_PAIR_TOKEN_Y_OFFSET)?,
     })
 }
 
@@ -314,6 +341,19 @@ mod tests {
             volatility_accumulator: 0,
         };
         assert_eq!(parameters.total_bps_ceil(), Ok(200));
+    }
+
+    #[test]
+    fn parses_short_pair_directory_prefix() {
+        let mut data = vec![0; LB_PAIR_DIRECTORY_PREFIX_LEN];
+        data[..8].copy_from_slice(&LB_PAIR_DISCRIMINATOR);
+        data[LB_PAIR_TOKEN_X_OFFSET..LB_PAIR_TOKEN_X_OFFSET + 32].copy_from_slice(&[4; 32]);
+        data[LB_PAIR_TOKEN_Y_OFFSET..LB_PAIR_TOKEN_Y_OFFSET + 32].copy_from_slice(&[5; 32]);
+
+        let parsed = parse_pair_directory(&account(data)).expect("fixture must parse");
+        assert_eq!(parsed.address, Address::new([9; 32]));
+        assert_eq!(parsed.token_x_mint, Address::new([4; 32]));
+        assert_eq!(parsed.token_y_mint, Address::new([5; 32]));
     }
 
     #[test]

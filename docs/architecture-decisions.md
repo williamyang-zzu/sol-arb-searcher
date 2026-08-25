@@ -403,6 +403,28 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   rebuilt safely. Reintroducing transaction discovery requires a separate
   capacity/load acceptance gate and cannot share the authoritative state queue.
 
+## ADR-029: Reconcile large protocol directories in two bounded stages
+
+- Status: accepted
+- Decision: scan the Meteora/WSOL directory with only the pinned account prefix
+  required to validate the pair discriminator and decode both mint addresses.
+  Join those directory records with the Pump/WSOL directory, then fetch the
+  complete pinned Meteora pair prefix only for matched addresses. Apply and
+  checkpoint only those matched complete pairs and their derived support
+  accounts as part of reconciliation; ordinary live-update handling is
+  unchanged.
+- Rationale: a complete DLMM pair prefix is substantially larger than the
+  immutable mint relationship needed for the directory join. Transferring,
+  decoding, applying, and checkpointing every complete WSOL pair caused the
+  snapshot response to exceed a bounded five-minute read and could starve the
+  live state queue during reconciliation.
+- Consequence: context-slot fencing, owner/discriminator validation, and
+  fail-closed relationship checks remain mandatory across both stages. A
+  missing pair or a pair whose mint relationship differs during the fenced
+  follow-up read rejects reconciliation. Ranking and execution semantics are
+  unchanged; unmatched public directory rows are transient and are not
+  materialized by the reconciliation snapshot.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

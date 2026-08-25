@@ -205,6 +205,16 @@ A public RPC endpoint used for ordinary point reads was verified to accept
 HTTP 403; it is therefore not an eligible directory-snapshot source. Snapshot
 provider capability remains an explicit startup requirement rather than a
 silent fallback.
+
+Cold-start directory reconciliation uses a bounded two-stage read. The first
+Meteora `getProgramAccounts` pass requests only the prefix needed to validate
+the pair discriminator and identify its two mints. After joining that public
+directory with Pump/WSOL pools, only matched pair accounts are fetched at the
+full pinned prefix length. Unmatched directory entries are neither applied to
+the registry nor persisted in the checkpoint as part of directory
+reconciliation; ordinary live-update handling is unchanged. This preserves the
+context-slot fence and fail-closed relationship validation while bounding
+response, registry-apply, and checkpoint work to execution-relevant markets.
 No endpoint, credential, account address, transaction signature, wallet path,
 or private ranking parameter was stored in this evidence.
 
