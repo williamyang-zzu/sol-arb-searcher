@@ -425,6 +425,29 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   unchanged; unmatched public directory rows are transient and are not
   materialized by the reconciliation snapshot.
 
+## ADR-030: Refresh changing Meteora support dependencies incrementally
+
+- Status: accepted
+- Decision: when an otherwise healthy Meteora pair write changes the exact
+  BinArray/bitmap dependency set, replace the Yellowstone support filter with
+  the new canonical generation, wait for a bounded two-slot subscription
+  settle fence, and fetch only newly required support PDAs through a
+  `minContextSlot`-fenced point read. Buffer and coalesce intervening account
+  writes, prune support state no longer covered by the new exact set, and
+  resume publication only after the dependency set is stable. If it changes
+  again during refresh, repeat only this incremental path.
+- Rationale: an active-bin movement is an ordinary dependency rotation, not a
+  loss of stream continuity. Re-running both complete Pump and Meteora
+  directory snapshots for that event introduced long fail-closed windows and
+  avoidable snapshot-provider load. Subscription replacement plus a fenced
+  point read closes the transition race without rebuilding unrelated markets.
+- Consequence: true continuity failures—including a dead slot, disconnect,
+  bounded-queue overflow, or an unbufferable event—still clear publication and
+  require full subscription-first reconciliation. Incremental refresh retries
+  with bounded backoff and remains fail-closed until complete. Missing derived
+  PDAs are valid; returned accounts must still pass pinned Meteora owner and
+  layout validation. Ranking and execution semantics are unchanged.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

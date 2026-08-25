@@ -218,6 +218,18 @@ response, registry-apply, and checkpoint work to execution-relevant markets.
 No endpoint, credential, account address, transaction signature, wallet path,
 or private ranking parameter was stored in this evidence.
 
+After synchronization, an ordinary Meteora pair update that rotates the exact
+BinArray/bitmap dependency set uses an incremental support refresh rather than
+another directory reconciliation. Searcher installs a new canonical targeted
+subscription generation, waits two observed slots as a subscription settle
+fence, then reads only newly required support PDAs with `minContextSlot`.
+Intervening account writes remain in the bounded recovery buffer and supersede
+older point-read state through `(slot, write_version)` ordering. Publication
+stays cleared until the exact dependency set is stable; repeated rotations are
+coalesced into another incremental refresh. Removed support state is pruned.
+Actual stream gaps, disconnects, and queue overflow continue to require the
+full fail-closed recovery path.
+
 ## Probe command
 
 The endpoint must be supplied explicitly. Do not place a real authorization

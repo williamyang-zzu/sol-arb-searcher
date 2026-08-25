@@ -22,7 +22,7 @@ use sol_arb_searcher::{
     pool_registry::{PoolRegistry, RegistryHealth},
     publisher::CandidatePublisher,
     recovery::RecoveryBuffer,
-    rpc::{ReconciliationSnapshot, RpcReconciler},
+    rpc::{ReconciliationSnapshot, RpcReconciler, SupportReconciliationSnapshot},
     yellowstone::YellowstoneSource,
 };
 use tokio::sync::{mpsc, watch};
@@ -31,6 +31,7 @@ use tonic::transport::Server;
 
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_DIRTY_TARGETS: usize = 1_024;
+const SUPPORT_SUBSCRIPTION_SETTLE_SLOTS: u64 = 2;
 
 #[derive(Default)]
 struct IngestionDiagnostics {
@@ -227,12 +228,14 @@ async fn main() -> Result<()> {
         },
     );
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
+    let (support_refresh_sender, mut support_refresh_receiver) = mpsc::channel(1);
     let mut recovery_generation = 0_u64;
     let mut replay_active = matches!(startup_mode, StartupMode::Replay { .. });
     let mut replay_checkpoint_support = loaded_checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.support_accounts.clone());
     let mut recovery_active = !replay_active;
+    let mut support_refresh_active = false;
     let mut recovery_needed = false;
     let mut recovery_buffer = RecoveryBuffer::new(config.event_channel_capacity);
     if replay_active {
@@ -347,22 +350,27 @@ async fn main() -> Result<()> {
                     {
                         recovery_generation = recovery_generation.saturating_add(1);
                         let _ = checkpoint.recovering().await;
-                        subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                        let added_support_accounts = added_support_accounts(
+                            &snapshot_support_accounts,
+                            &current_support_accounts,
+                        );
+                        subscription_sender.send_replace(SubscriptionPlan::targeted(
                             recovery_generation,
+                            current_support_accounts.clone(),
                         ));
                         registry.set_health(RegistryHealth::Recovering);
                         publisher.clear();
                         recovery_buffer.clear();
-                        recovery_needed = true;
-                        if *source_ready_receiver.borrow() {
-                            spawn_recovery(
-                                reconciler.clone(),
-                                recovery_sender.clone(),
-                                recovery_generation,
-                            );
-                            recovery_active = true;
-                            recovery_needed = false;
-                        }
+                        spawn_support_refresh(
+                            reconciler.clone(),
+                            support_refresh_sender.clone(),
+                            recovery_generation,
+                            current_support_accounts,
+                            added_support_accounts,
+                            registry.latest_slot(),
+                            slot_receiver.clone(),
+                        );
+                        support_refresh_active = true;
                         continue;
                     }
                     registry.set_health(RegistryHealth::Synced);
@@ -402,12 +410,116 @@ async fn main() -> Result<()> {
                     continue;
                 }
             }
+            support_refresh = support_refresh_receiver.recv() => {
+                let Some((generation, snapshot)) = support_refresh else {
+                    break;
+                };
+                if generation != recovery_generation || !support_refresh_active {
+                    continue;
+                }
+                support_refresh_active = false;
+                if !*source_ready_receiver.borrow() {
+                    subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                        recovery_generation,
+                    ));
+                    recovery_needed = true;
+                    continue;
+                }
+                let SupportReconciliationSnapshot {
+                    accounts,
+                    support_accounts: snapshot_support_accounts,
+                    context_slot,
+                } = snapshot;
+                let fetched_accounts = accounts.len();
+                registry.observe_slot(context_slot);
+                let event_time = unix_ms()?;
+                for account in accounts {
+                    let impact = apply_account_update(
+                        &account,
+                        event_time,
+                        &mut registry,
+                        &mut ingestion_diagnostics,
+                        &reconciler,
+                        &sender,
+                    );
+                    if impact.checkpoint_eligible && !checkpoint.account(account).await {
+                        tracing::warn!("checkpoint writer stopped accepting support state");
+                    }
+                }
+                let buffered_updates = recovery_buffer.len();
+                let (accounts, token_programs) = recovery_buffer.take();
+                for account in accounts {
+                    let impact = apply_account_update(
+                        &account,
+                        event_time,
+                        &mut registry,
+                        &mut ingestion_diagnostics,
+                        &reconciler,
+                        &sender,
+                    );
+                    if impact.checkpoint_eligible && !checkpoint.account(account).await {
+                        tracing::warn!("checkpoint writer stopped accepting buffered state");
+                    }
+                }
+                for (mint, program) in token_programs {
+                    registry.set_token_program(mint, program);
+                    if !checkpoint.token_program(mint, program).await {
+                        tracing::warn!("checkpoint writer stopped accepting token state");
+                    }
+                }
+                let current_support_accounts = registry.support_account_addresses();
+                registry.retain_support_accounts(&current_support_accounts);
+                if current_support_accounts != snapshot_support_accounts {
+                    recovery_generation = recovery_generation.saturating_add(1);
+                    let _ = checkpoint.recovering().await;
+                    let added_support_accounts = added_support_accounts(
+                        &snapshot_support_accounts,
+                        &current_support_accounts,
+                    );
+                    subscription_sender.send_replace(SubscriptionPlan::targeted(
+                        recovery_generation,
+                        current_support_accounts.clone(),
+                    ));
+                    registry.set_health(RegistryHealth::Recovering);
+                    publisher.clear();
+                    spawn_support_refresh(
+                        reconciler.clone(),
+                        support_refresh_sender.clone(),
+                        recovery_generation,
+                        current_support_accounts,
+                        added_support_accounts,
+                        registry.latest_slot(),
+                        slot_receiver.clone(),
+                    );
+                    support_refresh_active = true;
+                    continue;
+                }
+                registry.set_health(RegistryHealth::Synced);
+                dirty_candidates.merge(DirtyImpact::All);
+                subscription_sender.send_replace(SubscriptionPlan::targeted(
+                    recovery_generation,
+                    current_support_accounts.clone(),
+                ));
+                if !checkpoint
+                    .synced(registry.latest_slot(), current_support_accounts)
+                    .await
+                {
+                    tracing::warn!("checkpoint writer stopped before support refresh commit");
+                }
+                tracing::info!(
+                    context_slot = registry.latest_slot(),
+                    support_accounts_requested = snapshot_support_accounts.len(),
+                    fetched_accounts,
+                    buffered_updates,
+                    "searcher support-account refresh completed"
+                );
+            }
             event = receiver.recv() => {
                 let Some(event) = event else {
                     break;
                 };
                 let event_time = unix_ms()?;
-                if recovery_active || recovery_needed {
+                if recovery_active || recovery_needed || support_refresh_active {
                     let buffered = match event {
                         ChainEvent::Account(account) => recovery_buffer.insert_account(account),
                         ChainEvent::TokenProgram { mint, program } => {
@@ -438,6 +550,7 @@ async fn main() -> Result<()> {
                         }
                     };
                     if !buffered {
+                        support_refresh_active = false;
                         recovery_generation = recovery_generation.saturating_add(1);
                         let _ = checkpoint.recovering().await;
                         subscription_sender.send_replace(SubscriptionPlan::bootstrap(
@@ -470,36 +583,44 @@ async fn main() -> Result<()> {
                             &sender,
                         );
                         dirty_candidates.merge(impact.candidates);
+                        if impact.checkpoint_eligible && !checkpoint.account(account).await {
+                            tracing::warn!("checkpoint writer stopped accepting account state");
+                        }
+                        let current_support_accounts = registry.support_account_addresses();
                         let support_recovery_required = impact.support_set_may_change
                             && !replay_active
                             && config.ingestion_transport == IngestionTransport::Yellowstone
                             && !targeted_subscription_matches(
                                 &subscription_sender,
-                                &registry.support_account_addresses(),
+                                &current_support_accounts,
                             );
                         if support_recovery_required {
+                            let previous_support_accounts =
+                                subscription_sender.borrow().support_accounts.clone();
                             recovery_generation = recovery_generation.saturating_add(1);
                             let _ = checkpoint.recovering().await;
-                            subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                            let added_support_accounts = added_support_accounts(
+                                &previous_support_accounts,
+                                &current_support_accounts,
+                            );
+                            subscription_sender.send_replace(SubscriptionPlan::targeted(
                                 recovery_generation,
+                                current_support_accounts.clone(),
                             ));
                             registry.set_health(RegistryHealth::Recovering);
                             publisher.clear();
                             recovery_buffer.clear();
-                            recovery_needed = true;
-                            if !recovery_active && *source_ready_receiver.borrow() {
-                                spawn_recovery(
-                                    reconciler.clone(),
-                                    recovery_sender.clone(),
-                                    recovery_generation,
-                                );
-                                recovery_active = true;
-                                recovery_needed = false;
-                            }
+                            spawn_support_refresh(
+                                reconciler.clone(),
+                                support_refresh_sender.clone(),
+                                recovery_generation,
+                                current_support_accounts,
+                                added_support_accounts,
+                                registry.latest_slot(),
+                                slot_receiver.clone(),
+                            );
+                            support_refresh_active = true;
                             continue;
-                        }
-                        if impact.checkpoint_eligible && !checkpoint.account(account).await {
-                            tracing::warn!("checkpoint writer stopped accepting account state");
                         }
                     }
                     ChainEvent::ReplayComplete { target_slot } => {
@@ -508,39 +629,41 @@ async fn main() -> Result<()> {
                         }
                         registry.observe_slot(target_slot);
                         let current_support_accounts = registry.support_account_addresses();
-                        let support_is_complete = replay_checkpoint_support
-                            .as_ref()
-                            .is_some_and(|checkpoint_support| {
-                                checkpoint_support == &current_support_accounts
-                            });
+                        let previous_support_accounts =
+                            replay_checkpoint_support.take().unwrap_or_default();
+                        let support_is_complete =
+                            previous_support_accounts == current_support_accounts;
                         if !support_is_complete {
                             replay_active = false;
-                            replay_checkpoint_support = None;
                             recovery_generation = recovery_generation.saturating_add(1);
                             let _ = checkpoint.recovering().await;
-                            subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                            let added_support_accounts = added_support_accounts(
+                                &previous_support_accounts,
+                                &current_support_accounts,
+                            );
+                            subscription_sender.send_replace(SubscriptionPlan::targeted(
                                 recovery_generation,
+                                current_support_accounts.clone(),
                             ));
                             registry.set_health(RegistryHealth::Recovering);
                             publisher.clear();
                             recovery_buffer.clear();
-                            recovery_needed = true;
-                            if !recovery_active && *source_ready_receiver.borrow() {
-                                spawn_recovery(
-                                    reconciler.clone(),
-                                    recovery_sender.clone(),
-                                    recovery_generation,
-                                );
-                                recovery_active = true;
-                                recovery_needed = false;
-                            }
-                            tracing::warn!(
-                                "replayed dependency set changed; full reconciliation required"
+                            spawn_support_refresh(
+                                reconciler.clone(),
+                                support_refresh_sender.clone(),
+                                recovery_generation,
+                                current_support_accounts,
+                                added_support_accounts,
+                                registry.latest_slot(),
+                                slot_receiver.clone(),
+                            );
+                            support_refresh_active = true;
+                            tracing::info!(
+                                "replayed dependency set changed; incremental support refresh started"
                             );
                             continue;
                         }
                         replay_active = false;
-                        replay_checkpoint_support = None;
                         registry.set_health(RegistryHealth::Synced);
                         dirty_candidates.merge(DirtyImpact::All);
                         subscription_sender.send_replace(SubscriptionPlan::targeted(
@@ -797,6 +920,62 @@ fn targeted_subscription_matches(
     !current.broad_support_accounts && current.support_accounts == support_accounts
 }
 
+fn added_support_accounts(previous: &[Address], current: &[Address]) -> Vec<Address> {
+    let previous: BTreeSet<_> = previous.iter().copied().collect();
+    current
+        .iter()
+        .copied()
+        .filter(|address| !previous.contains(address))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_support_refresh(
+    reconciler: RpcReconciler,
+    sender: mpsc::Sender<(u64, SupportReconciliationSnapshot)>,
+    generation: u64,
+    support_accounts: Vec<Address>,
+    fetch_addresses: Vec<Address>,
+    subscription_slot: u64,
+    mut slots: watch::Receiver<u64>,
+) {
+    tokio::spawn(async move {
+        let settle_slot = subscription_slot.saturating_add(SUPPORT_SUBSCRIPTION_SETTLE_SLOTS);
+        let min_context_slot = loop {
+            let current = *slots.borrow_and_update();
+            if current >= settle_slot {
+                break current;
+            }
+            if slots.changed().await.is_err() {
+                return;
+            }
+        };
+        let mut retry_delay = Duration::from_millis(250);
+        loop {
+            match reconciler
+                .support_snapshot(
+                    fetch_addresses.clone(),
+                    support_accounts.clone(),
+                    min_context_slot,
+                )
+                .await
+            {
+                Ok(snapshot) => {
+                    let _ = sender.send((generation, snapshot)).await;
+                    return;
+                }
+                Err(error) => tracing::warn!(
+                    generation,
+                    error = %error,
+                    "support-account refresh retry scheduled"
+                ),
+            }
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(8));
+        }
+    });
+}
+
 fn spawn_recovery(
     reconciler: RpcReconciler,
     sender: mpsc::Sender<(u64, ReconciliationSnapshot)>,
@@ -902,5 +1081,16 @@ mod tests {
         dirty.merge(DirtyImpact::Target(Address::new([1; 32])));
         assert!(dirty.all);
         assert!(dirty.targets.is_empty());
+    }
+
+    #[test]
+    fn support_delta_fetches_only_new_addresses() {
+        let retained = Address::new([1; 32]);
+        let removed = Address::new([2; 32]);
+        let added = Address::new([3; 32]);
+        assert_eq!(
+            added_support_accounts(&[removed, retained], &[retained, added]),
+            vec![added]
+        );
     }
 }

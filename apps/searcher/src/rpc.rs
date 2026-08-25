@@ -38,6 +38,12 @@ pub struct ReconciliationSnapshot {
     pub diagnostics: ReconciliationDiagnostics,
 }
 
+pub struct SupportReconciliationSnapshot {
+    pub accounts: Vec<AccountSnapshot>,
+    pub support_accounts: Vec<Address>,
+    pub context_slot: u64,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct BootstrapPlan {
     target_mints: Vec<Address>,
@@ -189,6 +195,56 @@ impl RpcReconciler {
             .into_iter()
             .next()
             .map(|(_, owner)| owner))
+    }
+
+    /// Fetches only newly required Meteora support accounts behind a slot fence.
+    ///
+    /// Missing derived PDAs are valid and remain represented by the complete
+    /// `support_accounts` dependency set. Any returned account outside the
+    /// pinned BinArray/bitmap layouts fails closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, RPC, context-fence, or layout failures.
+    pub async fn support_snapshot(
+        &self,
+        fetch_addresses: Vec<Address>,
+        mut support_accounts: Vec<Address>,
+        min_context_slot: u64,
+    ) -> Result<SupportReconciliationSnapshot> {
+        support_accounts.sort_unstable();
+        support_accounts.dedup();
+        let expected: BTreeSet<_> = support_accounts.iter().copied().collect();
+        if fetch_addresses
+            .iter()
+            .any(|address| !expected.contains(address))
+        {
+            return Err(anyhow!(
+                "support snapshot request exceeds the dependency set"
+            ));
+        }
+        let (context_slot, accounts) = self
+            .accounts_with(
+                &self.client,
+                &self.endpoint,
+                fetch_addresses,
+                Some(meteora::BIN_ARRAY_PREFIX_LEN),
+                Some(min_context_slot),
+            )
+            .await?;
+        if accounts.iter().any(|account| {
+            account.owner != meteora::program_id()
+                || meteora::parse_bin_array(account).is_err()
+                    && meteora::parse_bitmap_extension(account).is_err()
+                || !expected.contains(&account.address)
+        }) {
+            return Err(anyhow!("support snapshot contains an incompatible account"));
+        }
+        Ok(SupportReconciliationSnapshot {
+            accounts,
+            support_accounts,
+            context_slot,
+        })
     }
 
     async fn account_owners(
@@ -735,6 +791,21 @@ mod tests {
         assert!(validate_context_fence(99, Some(100)).is_err());
         assert!(validate_context_fence(100, Some(100)).is_ok());
         assert!(validate_context_fence(1, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn support_snapshot_rejects_fetches_outside_dependency_set() {
+        let reconciler = RpcReconciler::new(
+            "http://127.0.0.1:1".to_owned(),
+            "http://127.0.0.1:1".to_owned(),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        let result = reconciler
+            .support_snapshot(vec![Address::new([1; 32])], Vec::new(), 1)
+            .await;
+        assert!(result.is_err());
     }
 
     #[test]

@@ -210,6 +210,17 @@ impl PoolRegistry {
         }
     }
 
+    /// Retains only support state covered by the current exact subscription.
+    pub fn retain_support_accounts(&mut self, addresses: &[Address]) {
+        let addresses: BTreeSet<_> = addresses.iter().copied().collect();
+        self.bin_arrays.retain(|_, arrays| {
+            arrays.retain(|_, array| addresses.contains(&array.address));
+            !arrays.is_empty()
+        });
+        self.bitmap_extensions
+            .retain(|_, bitmap| addresses.contains(&bitmap.address));
+    }
+
     /// Builds executable candidates from synchronized supported pool state.
     ///
     /// # Panics
@@ -668,6 +679,39 @@ mod tests {
         let mint = address(1);
         registry.set_token_program(mint, address(2));
         assert!(!registry.has_token_program(mint));
+    }
+
+    #[test]
+    fn support_retention_prunes_old_arrays_and_bitmaps() {
+        let pair = address(1);
+        let retained = address(2);
+
+        let mut registry = PoolRegistry::default();
+        registry.upsert_bin_array(BinArraySnapshot {
+            address: retained,
+            slot: 1,
+            local_sequence: 1,
+            index: 0,
+            lb_pair: pair,
+        });
+        registry.upsert_bin_array(BinArraySnapshot {
+            address: address(3),
+            slot: 1,
+            local_sequence: 1,
+            index: 1,
+            lb_pair: pair,
+        });
+        registry.upsert_bitmap_extension(BitmapExtensionSnapshot {
+            address: address(4),
+            slot: 1,
+            local_sequence: 1,
+            lb_pair: pair,
+        });
+
+        registry.retain_support_accounts(&[retained]);
+        assert_eq!(registry.bin_arrays[&pair].len(), 1);
+        assert_eq!(registry.bin_arrays[&pair][&0].address, retained);
+        assert!(registry.bitmap_extensions.is_empty());
     }
 
     #[test]
