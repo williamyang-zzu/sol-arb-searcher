@@ -198,6 +198,26 @@ mod tests {
         }
     }
 
+    fn candidate_with_bin_arrays(count: usize) -> CandidateUpdate {
+        let mut candidate = candidate();
+        candidate.market.meteora_bin_arrays.truncate(count);
+        candidate
+    }
+
+    fn reusable_alt(candidate: &CandidateUpdate, signer: &SigningKey) -> AddressLookupTableAccount {
+        let ids = ProgramIds::default();
+        let addresses = ExecutorAccounts::derive(signer.pubkey(), candidate, &ids)
+            .metas(&ids)
+            .into_iter()
+            .filter(|meta| !meta.is_signer)
+            .map(|meta| meta.pubkey)
+            .collect();
+        AddressLookupTableAccount {
+            key: Pubkey::new_from_array([99; 32]),
+            addresses,
+        }
+    }
+
     #[test]
     fn builds_signed_v0_transaction_with_reusable_alt() {
         let candidate = candidate();
@@ -297,5 +317,53 @@ mod tests {
             panic!("route transaction must remain a v0 message");
         };
         assert_eq!(message.instructions.len(), 4);
+    }
+
+    #[test]
+    fn one_to_four_bin_array_supersets_fit_v0_packet_and_account_budget() {
+        let signer = SigningKey::from_test_seed([42; 32]);
+        let blockhash = BlockhashSnapshot {
+            blockhash: Hash::new_from_array([7; 32]),
+            context_slot: 110,
+            last_valid_block_height: 200,
+            fetched_at: Instant::now(),
+        };
+        let mut prior_wire_size = 0;
+        for count in 1..=4 {
+            let candidate = candidate_with_bin_arrays(count);
+            let alt = reusable_alt(&candidate, &signer);
+            let prepared = build_and_sign(
+                candidate,
+                ExecutionMode::BestDirection,
+                ExecutionArgs {
+                    wsol_amount_in: 5_000_000,
+                    min_profit_lamports: 10_000,
+                },
+                EnvelopeConfig {
+                    compute_unit_limit: 300_000,
+                    compute_unit_price_micro_lamports: 300,
+                    submission_nonce: SubmissionNonce::new(count as u128),
+                },
+                &alt,
+                &blockhash,
+                &signer,
+            )
+            .unwrap();
+            let transaction: VersionedTransaction =
+                bincode::deserialize(&prepared.wire_bytes).unwrap();
+            let VersionedMessage::V0(message) = transaction.message else {
+                panic!("route transaction must remain a v0 message");
+            };
+            let loaded_accounts: usize = message
+                .address_table_lookups
+                .iter()
+                .map(|lookup| lookup.writable_indexes.len() + lookup.readonly_indexes.len())
+                .sum();
+            let total_accounts = message.account_keys.len() + loaded_accounts;
+            assert!(prepared.wire_bytes.len() <= 1_232);
+            assert!(total_accounts <= 64);
+            assert!(prepared.wire_bytes.len() >= prior_wire_size);
+            prior_wire_size = prepared.wire_bytes.len();
+        }
     }
 }

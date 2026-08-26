@@ -153,7 +153,7 @@ impl RpcReconciler {
         let (support_slot, support_accounts) = self
             .snapshot_accounts(
                 support_addresses.clone(),
-                Some(meteora::BIN_ARRAY_PREFIX_LEN),
+                Some(meteora::SUPPORT_ACCOUNT_PREFIX_LEN),
                 Some(fence_slot),
             )
             .await?;
@@ -228,7 +228,7 @@ impl RpcReconciler {
                 &self.client,
                 &self.endpoint,
                 fetch_addresses,
-                Some(meteora::BIN_ARRAY_PREFIX_LEN),
+                Some(meteora::SUPPORT_ACCOUNT_PREFIX_LEN),
                 Some(min_context_slot),
             )
             .await?;
@@ -865,6 +865,7 @@ mod tests {
             reserve_y: Address::new([8; 32]),
             oracle: Address::new([9; 32]),
             active_id: 70,
+            bitmap: [0; 16],
             fee_parameters: meteora::FeeParameters {
                 bin_step: 1,
                 base_factor: 1,
@@ -899,6 +900,7 @@ mod tests {
             reserve_y: Address::new([5; 32]),
             oracle: Address::new([6; 32]),
             active_id: 0,
+            bitmap: [0; 16],
             fee_parameters: meteora::FeeParameters {
                 bin_step: 1,
                 base_factor: 1,

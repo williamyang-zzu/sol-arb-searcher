@@ -26,7 +26,7 @@ use crate::ingestion::{
 };
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const MAX_ACCOUNT_PREFIX_LEN: u64 = pump::GLOBAL_CONFIG_PREFIX_LEN as u64;
+const MAX_ACCOUNT_PREFIX_LEN: u64 = meteora::SUPPORT_ACCOUNT_PREFIX_LEN as u64;
 const SUPPORT_ACCOUNTS_PER_FILTER: usize = 100;
 const REPLAY_SETTLE_SLOTS: u64 = 2;
 

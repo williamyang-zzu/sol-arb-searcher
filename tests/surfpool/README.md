@@ -41,6 +41,13 @@ Each invocation runs exactly one atomic transaction and then stops. Run all
 four values to cover both fixed paths and both outcomes of on-chain direction
 selection.
 
+For the best-direction scenarios, `SURFPOOL_ACTIVE_ID_DRIFT_BINS` may be set
+from `-32` through `32`. The harness first captures the Searcher's T0 fixture,
+then shifts only the isolated local Meteora pair active id before T1
+simulation/execution. A successful run therefore verifies that the Searcher
+provided a bounded account superset while the Program still quoted current T1
+state. The default is `0`; fixed-direction scenarios reject a non-zero value.
+
 ## Safety and configuration
 
 Configure the dedicated test values in `.env`, using the names documented in

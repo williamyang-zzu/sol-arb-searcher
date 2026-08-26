@@ -47,6 +47,7 @@ const EXECUTOR_PROGRAM_ID = new PublicKey(
 const METEORA_PROGRAM_ID = new PublicKey(
   "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
 );
+const METEORA_ACTIVE_ID_OFFSET = 76;
 
 type Scenario =
   | "best-forward"
@@ -108,6 +109,16 @@ function positiveSafeInteger(name: string, fallback: string): number {
   const value = Number(process.env[name] ?? fallback);
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new Error(`${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function boundedActiveIdDrift(): number {
+  const value = Number(process.env.SURFPOOL_ACTIVE_ID_DRIFT_BINS ?? "0");
+  if (!Number.isSafeInteger(value) || Math.abs(value) > 32) {
+    throw new Error(
+      "SURFPOOL_ACTIVE_ID_DRIFT_BINS must be an integer from -32 through 32",
+    );
   }
   return value;
 }
@@ -250,6 +261,30 @@ async function setTokenAccountAmount(
   );
 }
 
+async function shiftMeteoraActiveId(
+  surfnet: Surfnet,
+  connection: Connection,
+  address: PublicKey,
+  driftBins: number,
+): Promise<void> {
+  if (driftBins === 0) return;
+  const account = await connection.getAccountInfo(address, "processed");
+  if (!account) throw new Error("controlled Meteora pair was not found");
+  const data = Buffer.from(account.data);
+  const current = data.readInt32LE(METEORA_ACTIVE_ID_OFFSET);
+  const shifted = current + driftBins;
+  if (shifted < -0x8000_0000 || shifted > 0x7fff_ffff) {
+    throw new Error("controlled Meteora active-id drift overflowed");
+  }
+  data.writeInt32LE(shifted, METEORA_ACTIVE_ID_OFFSET);
+  surfnet.setAccount(
+    address.toBase58(),
+    account.lamports,
+    data,
+    account.owner.toBase58(),
+  );
+}
+
 function childEnvironment(runtimeFixture: string): NodeJS.ProcessEnv {
   const child: NodeJS.ProcessEnv = {};
   for (const name of [
@@ -293,6 +328,10 @@ async function run(): Promise<void> {
     required("SURFPOOL_TOKEN_2022_ATA_PROBE_MINT"),
   );
   const scenario = scenarioFromEnvironment();
+  const activeIdDriftBins = boundedActiveIdDrift();
+  if (activeIdDriftBins !== 0 && !scenario.startsWith("best")) {
+    throw new Error("active-id drift fixture requires a best-direction scenario");
+  }
   const wsolAmountIn = positiveSafeInteger("SURFPOOL_WSOL_INPUT", "1000000");
   const minProfitLamports = positiveSafeInteger("SURFPOOL_MIN_PROFIT", "1");
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "sol-arb-surfpool-"));
@@ -556,6 +595,13 @@ async function run(): Promise<void> {
       token2022AtaProbeMint: token2022AtaProbeMint.toBase58(),
       ataStatePath: join(temporaryDirectory, "ata-cache-state.json"),
     };
+    currentStage = "covered-active-id-drift";
+    await shiftMeteoraActiveId(
+      surfnet,
+      connection,
+      meteoraPoolAddress,
+      activeIdDriftBins,
+    );
     const fixturePath = join(temporaryDirectory, "runtime-fixture.json");
     writeFileSync(fixturePath, JSON.stringify(runtimeFixture), { mode: 0o600 });
     currentStage = "rust-e2e-child";

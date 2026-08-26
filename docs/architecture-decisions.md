@@ -473,6 +473,34 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   candidate identity, or ranking data is persisted by this mechanism; the
   on-chain executor ABI and final profit checks are unchanged.
 
+## ADR-032: Plan bounded BinArray account coverage without off-chain quoting
+
+- Status: accepted
+- Decision: Searcher computes a conservative Meteora BinArray account superset
+  from the observed active id, both possible quote directions, the pinned
+  Executor traversal window, the pair bitmap and optional bitmap extension,
+  and a bounded active-id drift allowance. It publishes a candidate only when
+  every currently initialized array in that envelope is present and the full
+  non-truncated superset fits both the deployed Executor capability and the V1
+  policy budget. The V1 policy budget is four arrays; this is not treated as a
+  Meteora protocol limit. Coverage failures are aggregated without market
+  identities or ranking inputs.
+- Rationale: transaction account addresses are fixed when signed while their
+  contents are read at execution time. Keeping price, direction, fill, and
+  profitability decisions on-chain preserves one execution truth, but the
+  transaction still needs enough predeclared BinArray addresses to tolerate a
+  bounded state race. The previous fixed offset order silently discarded one
+  side when more than four known arrays were present and did not express a
+  measurable drift or coverage guarantee.
+- Consequence: Searcher remains an account-coverage planner rather than a quote
+  engine. It over-provisions existing arrays inside the bounded envelope,
+  rejects missing bitmap dependencies and over-budget plans before send, and
+  records required-count buckets for later policy review. The deployed Program
+  remains unchanged and continues to quote against current account contents,
+  select the runtime subset and CPI order, require full fill, enforce profit,
+  and abort safely outside coverage. Its combined quote-incomplete error remains
+  coarse until a future Program observability upgrade.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

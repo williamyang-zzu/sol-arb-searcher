@@ -3,6 +3,8 @@ use std::{env, fmt, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration
 use anyhow::{bail, Context, Result};
 use arb_contracts::ExecutionProfileId;
 
+use crate::coverage::CoveragePolicy;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IngestionTransport {
     Yellowstone,
@@ -50,6 +52,8 @@ pub struct SearcherConfig {
     pub profile_id: ExecutionProfileId,
     pub event_channel_capacity: usize,
     pub candidate_ttl_slots: u64,
+    pub active_id_drift_bins: u32,
+    pub bin_array_budget: usize,
     pub activity_window: Duration,
     pub evaluation_interval: Duration,
     pub max_total_fee_bps: u32,
@@ -104,6 +108,10 @@ impl SearcherConfig {
             bail!("SEARCHER_EVENT_CHANNEL_CAPACITY must be at least 64");
         }
         let candidate_ttl_slots = parse("SEARCHER_CANDIDATE_TTL_SLOTS", "32")?;
+        let active_id_drift_bins = parse("SEARCHER_ACTIVE_ID_DRIFT_BINS", "32")?;
+        let bin_array_budget = parse("SEARCHER_COVERAGE_BIN_ARRAY_BUDGET", "4")?;
+        CoveragePolicy::new(active_id_drift_bins, bin_array_budget)
+            .map_err(|error| anyhow::anyhow!("invalid Searcher coverage policy: {error:?}"))?;
         let activity_window = Duration::from_secs(parse("SEARCHER_ACTIVITY_WINDOW_SECS", "120")?);
         let evaluation_interval =
             Duration::from_millis(parse("SEARCHER_EVALUATION_INTERVAL_MS", "50")?);
@@ -168,6 +176,8 @@ impl SearcherConfig {
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),
             event_channel_capacity,
             candidate_ttl_slots,
+            active_id_drift_bins,
+            bin_array_budget,
             activity_window,
             evaluation_interval,
             max_total_fee_bps: parse("SEARCHER_MAX_TOTAL_FEE_BPS", "500")?,
@@ -181,6 +191,14 @@ impl SearcherConfig {
             replay_overlap_slots,
             max_replay_slots,
         })
+    }
+
+    #[must_use]
+    pub fn coverage_policy(&self) -> CoveragePolicy {
+        CoveragePolicy {
+            active_id_drift_bins: self.active_id_drift_bins,
+            bin_array_budget: self.bin_array_budget,
+        }
     }
 }
 

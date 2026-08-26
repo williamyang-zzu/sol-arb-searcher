@@ -11,10 +11,11 @@ use crate::AccountSnapshot;
 pub const LB_PAIR_DISCRIMINATOR: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 pub const BIN_ARRAY_DISCRIMINATOR: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
 pub const BITMAP_EXTENSION_DISCRIMINATOR: [u8; 8] = [80, 111, 124, 113, 55, 237, 18, 5];
-pub const LB_PAIR_PREFIX_LEN: usize = 584;
+pub const LB_PAIR_PREFIX_LEN: usize = 712;
 pub const LB_PAIR_DIRECTORY_PREFIX_LEN: usize = LB_PAIR_TOKEN_Y_OFFSET + 32;
 pub const BIN_ARRAY_PREFIX_LEN: usize = 56;
-pub const BITMAP_EXTENSION_PREFIX_LEN: usize = 40;
+pub const BITMAP_EXTENSION_PREFIX_LEN: usize = 1_576;
+pub const SUPPORT_ACCOUNT_PREFIX_LEN: usize = BITMAP_EXTENSION_PREFIX_LEN;
 pub const BINS_PER_ARRAY: i32 = 70;
 pub const LB_PAIR_TOKEN_X_OFFSET: usize = 88;
 pub const LB_PAIR_TOKEN_Y_OFFSET: usize = 120;
@@ -24,6 +25,11 @@ const ORACLE_OFFSET: usize = 552;
 const ACTIVE_ID_OFFSET: usize = 76;
 const BIN_STEP_OFFSET: usize = 80;
 const BIN_ARRAY_PAIR_OFFSET: usize = 24;
+const DEFAULT_BITMAP_OFFSET: usize = 584;
+const BITMAP_EXTENSION_HEADER_LEN: usize = 40;
+const BITMAP_EXTENSION_CHUNKS: usize = 12;
+const BITMAP_EXTENSION_WORDS_PER_CHUNK: usize = 8;
+const BITMAP_EXTENSION_SIDE_BYTES: usize = 768;
 const FEE_PRECISION: u128 = 1_000_000_000;
 const MAX_FEE_RATE: u128 = 100_000_000;
 
@@ -140,6 +146,7 @@ pub struct MeteoraPairSnapshot {
     pub reserve_y: Address,
     pub oracle: Address,
     pub active_id: i32,
+    pub bitmap: [u64; 16],
     pub fee_parameters: FeeParameters,
 }
 
@@ -165,6 +172,8 @@ pub struct BitmapExtensionSnapshot {
     pub slot: u64,
     pub local_sequence: u64,
     pub lb_pair: Address,
+    pub positive_bitmap: [[u64; BITMAP_EXTENSION_WORDS_PER_CHUNK]; BITMAP_EXTENSION_CHUNKS],
+    pub negative_bitmap: [[u64; BITMAP_EXTENSION_WORDS_PER_CHUNK]; BITMAP_EXTENSION_CHUNKS],
 }
 
 /// Decodes the pinned DLMM pair layout.
@@ -175,6 +184,10 @@ pub struct BitmapExtensionSnapshot {
 pub fn parse_pair(account: &AccountSnapshot) -> Result<MeteoraPairSnapshot, MeteoraDecodeError> {
     validate(account, LB_PAIR_DISCRIMINATOR)?;
     let base = 8;
+    let mut bitmap = [0_u64; 16];
+    for (index, word) in bitmap.iter_mut().enumerate() {
+        *word = read_u64(&account.data, DEFAULT_BITMAP_OFFSET + index * 8)?;
+    }
     Ok(MeteoraPairSnapshot {
         address: account.address,
         slot: account.slot,
@@ -185,6 +198,7 @@ pub fn parse_pair(account: &AccountSnapshot) -> Result<MeteoraPairSnapshot, Mete
         reserve_y: read_address(&account.data, RESERVE_Y_OFFSET)?,
         oracle: read_address(&account.data, ORACLE_OFFSET)?,
         active_id: read_i32(&account.data, ACTIVE_ID_OFFSET)?,
+        bitmap,
         fee_parameters: FeeParameters {
             bin_step: read_u16(&account.data, BIN_STEP_OFFSET)?,
             base_factor: read_u16(&account.data, base)?,
@@ -242,12 +256,68 @@ pub fn parse_bitmap_extension(
     account: &AccountSnapshot,
 ) -> Result<BitmapExtensionSnapshot, MeteoraDecodeError> {
     validate(account, BITMAP_EXTENSION_DISCRIMINATOR)?;
+    let mut positive_bitmap = [[0_u64; BITMAP_EXTENSION_WORDS_PER_CHUNK]; BITMAP_EXTENSION_CHUNKS];
+    let mut negative_bitmap = [[0_u64; BITMAP_EXTENSION_WORDS_PER_CHUNK]; BITMAP_EXTENSION_CHUNKS];
+    for chunk in 0..BITMAP_EXTENSION_CHUNKS {
+        for word in 0..BITMAP_EXTENSION_WORDS_PER_CHUNK {
+            let relative = chunk * 64 + word * 8;
+            positive_bitmap[chunk][word] =
+                read_u64(&account.data, BITMAP_EXTENSION_HEADER_LEN + relative)?;
+            negative_bitmap[chunk][word] = read_u64(
+                &account.data,
+                BITMAP_EXTENSION_HEADER_LEN + BITMAP_EXTENSION_SIDE_BYTES + relative,
+            )?;
+        }
+    }
     Ok(BitmapExtensionSnapshot {
         address: account.address,
         slot: account.slot,
         local_sequence: account.local_sequence,
         lb_pair: read_address(&account.data, 8)?,
+        positive_bitmap,
+        negative_bitmap,
     })
+}
+
+#[must_use]
+pub fn default_bitmap_contains(bitmap: &[u64; 16], array_index: i64) -> bool {
+    if !(-512..=511).contains(&array_index) {
+        return false;
+    }
+    let Ok(bit) = usize::try_from(array_index + 512) else {
+        return false;
+    };
+    bitmap[bit / 64] & (1_u64 << (bit % 64)) != 0
+}
+
+#[must_use]
+pub fn extension_bitmap_contains(bitmap: &BitmapExtensionSnapshot, array_index: i64) -> bool {
+    const BITMAP_WORDS: i64 = 512;
+    if (-512..=511).contains(&array_index) {
+        return false;
+    }
+    let (side, relative) = if array_index >= 512 {
+        (&bitmap.positive_bitmap, array_index)
+    } else {
+        let Some(relative) = array_index.checked_add(1).and_then(i64::checked_neg) else {
+            return false;
+        };
+        (&bitmap.negative_bitmap, relative)
+    };
+    let Ok(chunk) = usize::try_from(relative / BITMAP_WORDS - 1) else {
+        return false;
+    };
+    if chunk >= BITMAP_EXTENSION_CHUNKS {
+        return false;
+    }
+    let bit = relative % BITMAP_WORDS;
+    let Ok(word) = usize::try_from(bit / 64) else {
+        return false;
+    };
+    let Ok(word_bit) = u32::try_from(bit % 64) else {
+        return false;
+    };
+    side[chunk][word] & (1_u64 << word_bit) != 0
 }
 
 fn validate(account: &AccountSnapshot, discriminator: [u8; 8]) -> Result<(), MeteoraDecodeError> {
@@ -285,6 +355,15 @@ fn read_u32(data: &[u8], offset: usize) -> Result<u32, MeteoraDecodeError> {
         .try_into()
         .map_err(|_| MeteoraDecodeError::DataTooShort)?;
     Ok(u32::from_le_bytes(value))
+}
+
+fn read_u64(data: &[u8], offset: usize) -> Result<u64, MeteoraDecodeError> {
+    let value = data
+        .get(offset..offset + 8)
+        .ok_or(MeteoraDecodeError::DataTooShort)?
+        .try_into()
+        .map_err(|_| MeteoraDecodeError::DataTooShort)?;
+    Ok(u64::from_le_bytes(value))
 }
 
 fn read_i32(data: &[u8], offset: usize) -> Result<i32, MeteoraDecodeError> {
@@ -357,6 +436,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_default_bitmap_from_complete_pair_prefix() {
+        let mut data = vec![0; LB_PAIR_PREFIX_LEN];
+        data[..8].copy_from_slice(&LB_PAIR_DISCRIMINATOR);
+        data[DEFAULT_BITMAP_OFFSET..DEFAULT_BITMAP_OFFSET + 8]
+            .copy_from_slice(&1_u64.to_le_bytes());
+        let parsed = parse_pair(&account(data)).expect("fixture must parse");
+        assert_eq!(parsed.bitmap[0], 1);
+        assert!(default_bitmap_contains(&parsed.bitmap, -512));
+    }
+
+    #[test]
     fn parses_bin_array_membership() {
         let mut data = vec![0; BIN_ARRAY_PAIR_OFFSET + 32];
         data[..8].copy_from_slice(&BIN_ARRAY_DISCRIMINATOR);
@@ -369,11 +459,20 @@ mod tests {
 
     #[test]
     fn parses_bitmap_extension_membership() {
-        let mut data = vec![0; 40];
+        let mut data = vec![0; BITMAP_EXTENSION_PREFIX_LEN];
         data[..8].copy_from_slice(&BITMAP_EXTENSION_DISCRIMINATOR);
         data[8..40].copy_from_slice(&[6; 32]);
+        data[BITMAP_EXTENSION_HEADER_LEN..BITMAP_EXTENSION_HEADER_LEN + 8]
+            .copy_from_slice(&1_u64.to_le_bytes());
+        data[BITMAP_EXTENSION_HEADER_LEN + BITMAP_EXTENSION_SIDE_BYTES
+            ..BITMAP_EXTENSION_HEADER_LEN + BITMAP_EXTENSION_SIDE_BYTES + 8]
+            .copy_from_slice(&2_u64.to_le_bytes());
         let parsed = parse_bitmap_extension(&account(data)).expect("fixture must parse");
         assert_eq!(parsed.lb_pair, Address::new([6; 32]));
+        assert_eq!(parsed.positive_bitmap[0][0], 1);
+        assert_eq!(parsed.negative_bitmap[0][0], 2);
+        assert!(extension_bitmap_contains(&parsed, 512));
+        assert!(extension_bitmap_contains(&parsed, -514));
     }
 
     #[test]

@@ -217,7 +217,7 @@ async fn main() -> Result<()> {
     wait_for_source_ready(&mut source_ready_receiver).await?;
     let startup_mode = *startup_mode_receiver.borrow();
 
-    let mut registry = PoolRegistry::default();
+    let mut registry = PoolRegistry::new(config.coverage_policy());
     let mut ranked = RankedCandidateSet::new(
         config.profile_id,
         config.candidate_ttl_slots,
@@ -778,6 +778,14 @@ async fn main() -> Result<()> {
                     missing_meteora_pair = registry_diagnostics.missing_meteora_pair,
                     joined_routes = registry_diagnostics.joined_routes,
                     missing_bin_arrays = registry_diagnostics.missing_bin_arrays,
+                    missing_bitmap_extension = registry_diagnostics.missing_bitmap_extension,
+                    coverage_required_1 = registry_diagnostics.coverage_required_1,
+                    coverage_required_2 = registry_diagnostics.coverage_required_2,
+                    coverage_required_3 = registry_diagnostics.coverage_required_3,
+                    coverage_required_4 = registry_diagnostics.coverage_required_4,
+                    coverage_required_over_4 = registry_diagnostics.coverage_required_over_4,
+                    coverage_over_policy = registry_diagnostics.coverage_over_policy,
+                    coverage_over_capability = registry_diagnostics.coverage_over_capability,
                     invalid_meteora_fee = registry_diagnostics.invalid_meteora_fee,
                     executable_candidates = registry_diagnostics.executable_candidates,
                     fee_filtered = ranking_diagnostics.fee_filtered,
@@ -805,6 +813,13 @@ async fn main() -> Result<()> {
                     meteora_pairs = registry_diagnostics.meteora_pairs,
                     joined_routes = registry_diagnostics.joined_routes,
                     executable_candidates = registry_diagnostics.executable_candidates,
+                    coverage_required_1 = registry_diagnostics.coverage_required_1,
+                    coverage_required_2 = registry_diagnostics.coverage_required_2,
+                    coverage_required_3 = registry_diagnostics.coverage_required_3,
+                    coverage_required_4 = registry_diagnostics.coverage_required_4,
+                    coverage_required_over_4 = registry_diagnostics.coverage_required_over_4,
+                    coverage_over_policy = registry_diagnostics.coverage_over_policy,
+                    coverage_over_capability = registry_diagnostics.coverage_over_capability,
                     fee_filtered = ranking_diagnostics.fee_filtered,
                     fresh_candidates,
                     "searcher candidate pipeline ready"
@@ -1024,7 +1039,7 @@ fn apply_public_state(
     now_ms: u64,
 ) {
     let latest_slot = registry.latest_slot().max(context_slot);
-    let mut rebuilt = PoolRegistry::default();
+    let mut rebuilt = PoolRegistry::new(registry.coverage_policy());
     rebuilt.set_health(RegistryHealth::Recovering);
     rebuilt.observe_slot(latest_slot);
     for account in accounts {

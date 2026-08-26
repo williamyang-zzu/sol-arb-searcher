@@ -13,6 +13,8 @@ use arb_protocol_adapters::{
     token,
 };
 
+use crate::coverage::{self, CoverageError, CoveragePolicy, SUPPORT_ACCOUNT_ARRAY_RADIUS};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegistryHealth {
     Bootstrapping,
@@ -49,6 +51,14 @@ pub struct CandidateDiagnostics {
     pub missing_meteora_pair: usize,
     pub joined_routes: usize,
     pub missing_bin_arrays: usize,
+    pub missing_bitmap_extension: usize,
+    pub coverage_required_1: usize,
+    pub coverage_required_2: usize,
+    pub coverage_required_3: usize,
+    pub coverage_required_4: usize,
+    pub coverage_required_over_4: usize,
+    pub coverage_over_policy: usize,
+    pub coverage_over_capability: usize,
     pub invalid_meteora_fee: usize,
     pub executable_candidates: usize,
 }
@@ -90,6 +100,7 @@ impl ActivityWindow {
 }
 
 pub struct PoolRegistry {
+    coverage_policy: CoveragePolicy,
     health: RegistryHealth,
     latest_slot: u64,
     pump_global: Option<PumpGlobalSnapshot>,
@@ -103,7 +114,15 @@ pub struct PoolRegistry {
 
 impl Default for PoolRegistry {
     fn default() -> Self {
+        Self::new(CoveragePolicy::default())
+    }
+}
+
+impl PoolRegistry {
+    #[must_use]
+    pub fn new(coverage_policy: CoveragePolicy) -> Self {
         Self {
+            coverage_policy,
             health: RegistryHealth::Bootstrapping,
             latest_slot: 0,
             pump_global: None,
@@ -115,9 +134,12 @@ impl Default for PoolRegistry {
             activity: HashMap::new(),
         }
     }
-}
 
-impl PoolRegistry {
+    #[must_use]
+    pub fn coverage_policy(&self) -> CoveragePolicy {
+        self.coverage_policy
+    }
+
     #[must_use]
     pub fn latest_slot(&self) -> u64 {
         self.latest_slot
@@ -282,7 +304,15 @@ impl PoolRegistry {
             }
             addresses.insert(meteora::bitmap_extension_address(pair.address));
             let active_index = meteora::bin_array_index(pair.active_id);
-            for delta in [0_i64, -1, 1, -2, 2] {
+            // This is an ingestion overfetch set, not transaction-account
+            // selection. The configured maximum drift plus both 16-bin quote
+            // windows are proven to fit within this radius; Coverage Planner
+            // later selects or rejects the complete transaction superset.
+            for delta in 0..=SUPPORT_ACCOUNT_ARRAY_RADIUS {
+                addresses.insert(meteora::bin_array_address(
+                    pair.address,
+                    active_index.saturating_sub(delta),
+                ));
                 addresses.insert(meteora::bin_array_address(
                     pair.address,
                     active_index.saturating_add(delta),
@@ -292,6 +322,7 @@ impl PoolRegistry {
         addresses.into_iter().collect()
     }
 
+    #[allow(clippy::too_many_lines)] // Keep the fail-closed join pipeline visible in one path.
     fn evaluate_candidates_filtered(
         &mut self,
         now_ms: u64,
@@ -348,11 +379,44 @@ impl PoolRegistry {
             };
             for pair in meteora_pairs {
                 diagnostics.joined_routes = diagnostics.joined_routes.saturating_add(1);
-                let Some(arrays) = self.select_bin_arrays(pair.address, pair.active_id) else {
+                let Some(known_arrays) = self.bin_arrays.get(&pair.address) else {
                     diagnostics.missing_bin_arrays =
                         diagnostics.missing_bin_arrays.saturating_add(1);
                     continue;
                 };
+                let coverage = match coverage::plan(
+                    pair,
+                    self.bitmap_extensions.get(&pair.address),
+                    known_arrays,
+                    self.coverage_policy,
+                ) {
+                    Ok(plan) => plan,
+                    Err(CoverageError::BitmapExtensionUnavailable) => {
+                        diagnostics.missing_bitmap_extension =
+                            diagnostics.missing_bitmap_extension.saturating_add(1);
+                        continue;
+                    }
+                    Err(
+                        CoverageError::MissingRequiredBinArray | CoverageError::NoKnownBinArray,
+                    ) => {
+                        diagnostics.missing_bin_arrays =
+                            diagnostics.missing_bin_arrays.saturating_add(1);
+                        continue;
+                    }
+                    Err(CoverageError::ExceedsPolicyBudget { required, .. }) => {
+                        record_coverage_count(&mut diagnostics, required);
+                        diagnostics.coverage_over_policy =
+                            diagnostics.coverage_over_policy.saturating_add(1);
+                        continue;
+                    }
+                    Err(CoverageError::ExceedsExecutorCapability { required, .. }) => {
+                        record_coverage_count(&mut diagnostics, required);
+                        diagnostics.coverage_over_capability =
+                            diagnostics.coverage_over_capability.saturating_add(1);
+                        continue;
+                    }
+                };
+                record_coverage_count(&mut diagnostics, coverage.required_count);
                 let pump_activity = self
                     .activity
                     .entry(pump.address)
@@ -383,7 +447,13 @@ impl PoolRegistry {
                     meteora_fee_bps,
                     activity_count: pump_activity.0.saturating_add(meteora_activity.0),
                     active_bin_delta: meteora_activity.1,
-                    market: self.market_context(token_program, &pump, &global, pair, arrays),
+                    market: self.market_context(
+                        token_program,
+                        &pump,
+                        &global,
+                        pair,
+                        coverage.provided_bin_arrays,
+                    ),
                 });
             }
         }
@@ -410,6 +480,14 @@ impl PoolRegistry {
             missing_meteora_pair: 0,
             joined_routes: 0,
             missing_bin_arrays: 0,
+            missing_bitmap_extension: 0,
+            coverage_required_1: 0,
+            coverage_required_2: 0,
+            coverage_required_3: 0,
+            coverage_required_4: 0,
+            coverage_required_over_4: 0,
+            coverage_over_policy: 0,
+            coverage_over_capability: 0,
             invalid_meteora_fee: 0,
             executable_candidates: 0,
         }
@@ -442,20 +520,18 @@ impl PoolRegistry {
             meteora_bin_arrays: arrays,
         }
     }
+}
 
-    fn select_bin_arrays(&self, pair: Address, active_id: i32) -> Option<Vec<Address>> {
-        let arrays = self.bin_arrays.get(&pair)?;
-        let active_index = meteora::bin_array_index(active_id);
-        let mut selected = Vec::with_capacity(4);
-        for delta in [0_i64, -1, 1, -2, 2] {
-            if let Some(array) = arrays.get(&active_index.saturating_add(delta)) {
-                selected.push(array.address);
-                if selected.len() == 4 {
-                    break;
-                }
-            }
+fn record_coverage_count(diagnostics: &mut CandidateDiagnostics, required: usize) {
+    match required {
+        1 => diagnostics.coverage_required_1 = diagnostics.coverage_required_1.saturating_add(1),
+        2 => diagnostics.coverage_required_2 = diagnostics.coverage_required_2.saturating_add(1),
+        3 => diagnostics.coverage_required_3 = diagnostics.coverage_required_3.saturating_add(1),
+        4 => diagnostics.coverage_required_4 = diagnostics.coverage_required_4.saturating_add(1),
+        _ => {
+            diagnostics.coverage_required_over_4 =
+                diagnostics.coverage_required_over_4.saturating_add(1);
         }
-        (!selected.is_empty()).then_some(selected)
     }
 }
 
@@ -522,6 +598,7 @@ mod tests {
             reserve_y: address(11),
             oracle: address(12),
             active_id: 7,
+            bitmap: [0; 16],
             fee_parameters: FeeParameters {
                 bin_step: 10,
                 base_factor: 200,
@@ -607,6 +684,7 @@ mod tests {
                 reserve_y: address(11),
                 oracle: address(12),
                 active_id: 7,
+                bitmap: [0; 16],
                 fee_parameters: FeeParameters {
                     bin_step: 10,
                     base_factor: 200,
@@ -674,6 +752,31 @@ mod tests {
     }
 
     #[test]
+    fn over_budget_coverage_is_rejected_before_candidate_publication() {
+        let mut registry = normalized_replay_fixture(false);
+        registry.coverage_policy = CoveragePolicy::new(32, 2).unwrap();
+        registry
+            .meteora_pairs
+            .get_mut(&address(9))
+            .unwrap()
+            .active_id = 35;
+        for (index, byte) in [(-1, 14), (1, 15)] {
+            registry.upsert_bin_array(BinArraySnapshot {
+                address: address(byte),
+                slot: 11,
+                local_sequence: 4,
+                index,
+                lb_pair: address(9),
+            });
+        }
+
+        let evaluation = registry.evaluate_candidates(1_000, Duration::from_secs(60));
+        assert!(evaluation.candidates.is_empty());
+        assert_eq!(evaluation.diagnostics.coverage_required_3, 1);
+        assert_eq!(evaluation.diagnostics.coverage_over_policy, 1);
+    }
+
+    #[test]
     fn unsupported_token_program_is_not_registered() {
         let mut registry = PoolRegistry::default();
         let mint = address(1);
@@ -706,6 +809,8 @@ mod tests {
             slot: 1,
             local_sequence: 1,
             lb_pair: pair,
+            positive_bitmap: [[0; 8]; 12],
+            negative_bitmap: [[0; 8]; 12],
         });
 
         registry.retain_support_accounts(&[retained]);

@@ -37,15 +37,18 @@ impl CandidateSelector {
         self.candidates = candidates;
     }
 
-    fn reject(&mut self, key: CandidateQuoteKey, now: Instant) {
+    fn reject(&mut self, key: CandidateQuoteKey, now: Instant) -> bool {
         if self
             .candidates
             .iter()
             .any(|candidate| CandidateQuoteKey::from(candidate) == key)
         {
-            self.rejected_until
-                .insert(key, now + QUOTE_INCOMPLETE_COOLDOWN);
+            return self
+                .rejected_until
+                .insert(key, now + QUOTE_INCOMPLETE_COOLDOWN)
+                .is_none();
         }
+        false
     }
 
     fn selected(&mut self, now: Instant) -> Option<CandidateUpdate> {
@@ -92,7 +95,12 @@ pub async fn run(
                 let Some(key) = rejection else {
                     break;
                 };
-                selector.reject(key, Instant::now());
+                if selector.reject(key, Instant::now()) {
+                    tracing::info!(
+                        cooldown_secs = QUOTE_INCOMPLETE_COOLDOWN.as_secs(),
+                        "quote-incomplete candidate shape cooled"
+                    );
+                }
             }
             () = tokio::time::sleep_until(wake_at) => {}
         }
@@ -150,7 +158,7 @@ mod tests {
         let now = Instant::now();
         selector.replace(vec![first.clone(), second.clone()], now);
         assert_eq!(selector.selected(now), Some(first.clone()));
-        selector.reject(CandidateQuoteKey::from(&first), now);
+        assert!(selector.reject(CandidateQuoteKey::from(&first), now));
         assert_eq!(selector.selected(now), Some(second));
     }
 
@@ -160,7 +168,7 @@ mod tests {
         let mut selector = CandidateSelector::default();
         let now = Instant::now();
         selector.replace(vec![first.clone()], now);
-        selector.reject(CandidateQuoteKey::from(&first), now);
+        assert!(selector.reject(CandidateQuoteKey::from(&first), now));
         assert_eq!(selector.selected(now), None);
 
         let refreshed = candidate(1, 2);
@@ -174,7 +182,7 @@ mod tests {
         let mut selector = CandidateSelector::default();
         let now = Instant::now();
         selector.replace(vec![first.clone()], now);
-        selector.reject(CandidateQuoteKey::from(&first), now);
+        assert!(selector.reject(CandidateQuoteKey::from(&first), now));
 
         let mut changed = candidate(1, 2);
         changed.market.meteora_bin_arrays = vec![Address::new([99; 32])];
