@@ -230,6 +230,37 @@ coalesced into another incremental refresh. Removed support state is pruned.
 Actual stream gaps, disconnects, and queue overflow continue to require the
 full fail-closed recovery path.
 
+### Post-G4 provider compatibility correction
+
+Read-only revalidation on 2026-08-26 found that the selected provider no longer
+kept the large post-synchronization exact-address subscription alive reliably.
+The five pinned discriminator filters, keepalive behavior, replay, and the
+1,576-byte account slice each remained stable in controlled probes. After cold
+start joined 557 Meteora pairs and derived roughly 3,300 support addresses, the
+exact-address replacement was repeatedly closed after about 18 seconds with a
+non-specific gRPC `Unknown` status. No provider limit for the precise failing
+dimension was available, so the old exact-filter acceptance evidence must not
+be treated as a current production guarantee.
+
+ADR-033 replaces dynamic wire-filter narrowing with a stable five-filter wire
+subscription and a process-local exact support allow-list. The existing
+generation, fail-closed recovery, slot fence, incremental RPC refresh, state
+pruning, and checkpoint semantics remain in force; only the location of the
+steady-state filtering boundary changes. Aggregate local-filter counters expose
+ingress cost without logging market addresses. Acceptance now requires a
+bounded read-only run that remains synchronized after the local filter becomes
+targeted.
+
+Implementation evidence (2026-08-26): a full cold start rebuilt 557 matched
+Meteora pairs and installed a 3,342-address local support set, then remained
+continuously synchronized for 183 seconds after the transition with no stream
+gap or queue overflow. A subsequent bounded replay covering 943 slots admitted
+only checkpoint-covered support writes, completed in about 12 seconds, and
+remained synchronized for a further 88 seconds. The event loop now avoids
+recomputing the complete dependency set for BinArray and bitmap-only writes;
+only pool/pair updates that can change dependencies enter that path. These were
+read-only observations: no Executor Client or transaction broadcast was used.
+
 ## Probe command
 
 The endpoint must be supplied explicitly. Do not place a real authorization

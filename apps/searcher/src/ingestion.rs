@@ -49,6 +49,10 @@ pub enum ContinuityFailure {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriptionPlan {
     pub generation: u64,
+    /// When true, the real-time source forwards every pinned support-account
+    /// write during reconciliation. When false, Yellowstone keeps the same
+    /// broad provider subscription but forwards only `support_accounts`
+    /// locally; WSS ignores this provider-specific optimization.
     pub broad_support_accounts: bool,
     pub support_accounts: Vec<Address>,
 }
@@ -482,6 +486,16 @@ mod tests {
             meteora::BIN_ARRAY_PREFIX_LEN
         );
         assert_eq!(slot_subscription_request()["method"], "slotSubscribe");
+    }
+
+    #[test]
+    fn targeted_support_plan_is_canonical() {
+        let first = Address::new([1; 32]);
+        let second = Address::new([2; 32]);
+        let plan = SubscriptionPlan::targeted(7, vec![second, first, second]);
+        assert_eq!(plan.generation, 7);
+        assert!(!plan.broad_support_accounts);
+        assert_eq!(plan.support_accounts, vec![first, second]);
     }
 
     #[test]

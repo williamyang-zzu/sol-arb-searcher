@@ -32,7 +32,7 @@ use tonic::transport::Server;
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_DIRTY_TARGETS: usize = 1_024;
 const MAX_PUBLISHED_CANDIDATES: usize = arb_contracts::MAX_CANDIDATES_PER_UPDATE;
-const SUPPORT_SUBSCRIPTION_SETTLE_SLOTS: u64 = 2;
+const SUPPORT_FILTER_SETTLE_SLOTS: u64 = 2;
 
 #[derive(Default)]
 struct IngestionDiagnostics {
@@ -190,12 +190,15 @@ async fn main() -> Result<()> {
         "chain ingestion selected"
     );
     let (slot_sender, mut slot_receiver) = watch::channel(0_u64);
-    // Replay deliberately starts with the small discriminator-filter set. The
-    // selected provider supports from_slot and exact-address filters separately,
-    // but not their large combined request. Exact support filters replace this
-    // plan immediately after snapshot or replay synchronization.
-    let (subscription_sender, subscription_receiver) =
-        watch::channel(SubscriptionPlan::bootstrap(0));
+    // Yellowstone keeps one stable discriminator-filtered wire subscription.
+    // A compatible checkpoint narrows replay locally from its first event;
+    // snapshot startup remains broad until reconciliation. Plan changes never
+    // replace provider filters.
+    let initial_subscription_plan = loaded_checkpoint.as_ref().map_or_else(
+        || SubscriptionPlan::bootstrap(0),
+        |checkpoint| SubscriptionPlan::targeted(0, checkpoint.support_accounts.clone()),
+    );
+    let (subscription_sender, subscription_receiver) = watch::channel(initial_subscription_plan);
     let ingestion_sender = sender.clone();
     let (source_ready_sender, mut source_ready_receiver) = watch::channel(false);
     let (startup_mode_sender, startup_mode_receiver) = watch::channel(StartupMode::Pending);
@@ -587,41 +590,42 @@ async fn main() -> Result<()> {
                         if impact.checkpoint_eligible && !checkpoint.account(account).await {
                             tracing::warn!("checkpoint writer stopped accepting account state");
                         }
-                        let current_support_accounts = registry.support_account_addresses();
-                        let support_recovery_required = impact.support_set_may_change
+                        if impact.support_set_may_change
                             && !replay_active
                             && config.ingestion_transport == IngestionTransport::Yellowstone
-                            && !targeted_subscription_matches(
+                        {
+                            let current_support_accounts = registry.support_account_addresses();
+                            if !local_filter_matches(
                                 &subscription_sender,
                                 &current_support_accounts,
-                            );
-                        if support_recovery_required {
-                            let previous_support_accounts =
-                                subscription_sender.borrow().support_accounts.clone();
-                            recovery_generation = recovery_generation.saturating_add(1);
-                            let _ = checkpoint.recovering().await;
-                            let added_support_accounts = added_support_accounts(
-                                &previous_support_accounts,
-                                &current_support_accounts,
-                            );
-                            subscription_sender.send_replace(SubscriptionPlan::targeted(
-                                recovery_generation,
-                                current_support_accounts.clone(),
-                            ));
-                            registry.set_health(RegistryHealth::Recovering);
-                            publisher.clear();
-                            recovery_buffer.clear();
-                            spawn_support_refresh(
-                                reconciler.clone(),
-                                support_refresh_sender.clone(),
-                                recovery_generation,
-                                current_support_accounts,
-                                added_support_accounts,
-                                registry.latest_slot(),
-                                slot_receiver.clone(),
-                            );
-                            support_refresh_active = true;
-                            continue;
+                            ) {
+                                let previous_support_accounts =
+                                    subscription_sender.borrow().support_accounts.clone();
+                                recovery_generation = recovery_generation.saturating_add(1);
+                                let _ = checkpoint.recovering().await;
+                                let added_support_accounts = added_support_accounts(
+                                    &previous_support_accounts,
+                                    &current_support_accounts,
+                                );
+                                subscription_sender.send_replace(SubscriptionPlan::targeted(
+                                    recovery_generation,
+                                    current_support_accounts.clone(),
+                                ));
+                                registry.set_health(RegistryHealth::Recovering);
+                                publisher.clear();
+                                recovery_buffer.clear();
+                                spawn_support_refresh(
+                                    reconciler.clone(),
+                                    support_refresh_sender.clone(),
+                                    recovery_generation,
+                                    current_support_accounts,
+                                    added_support_accounts,
+                                    registry.latest_slot(),
+                                    slot_receiver.clone(),
+                                );
+                                support_refresh_active = true;
+                                continue;
+                            }
                         }
                     }
                     ChainEvent::ReplayComplete { target_slot } => {
@@ -928,7 +932,7 @@ fn apply_account_update(
     AccountImpact::NONE
 }
 
-fn targeted_subscription_matches(
+fn local_filter_matches(
     sender: &watch::Sender<SubscriptionPlan>,
     support_accounts: &[Address],
 ) -> bool {
@@ -956,7 +960,7 @@ fn spawn_support_refresh(
     mut slots: watch::Receiver<u64>,
 ) {
     tokio::spawn(async move {
-        let settle_slot = subscription_slot.saturating_add(SUPPORT_SUBSCRIPTION_SETTLE_SLOTS);
+        let settle_slot = subscription_slot.saturating_add(SUPPORT_FILTER_SETTLE_SLOTS);
         let min_context_slot = loop {
             let current = *slots.borrow_and_update();
             if current >= settle_slot {

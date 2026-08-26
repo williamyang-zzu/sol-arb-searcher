@@ -337,7 +337,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-026: Narrow support subscriptions only from authoritative joined state
 
-- Status: accepted
+- Status: superseded by ADR-033
 - Decision: open Yellowstone with broad discriminator filters for the small
   account prefixes needed during reconciliation, then replace Meteora support
   filters with a canonical, chunked exact-address set derived from the rebuilt
@@ -427,7 +427,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-030: Refresh changing Meteora support dependencies incrementally
 
-- Status: accepted
+- Status: accepted; provider-subscription replacement superseded by ADR-033
 - Decision: when an otherwise healthy Meteora pair write changes the exact
   BinArray/bitmap dependency set, replace the Yellowstone support filter with
   the new canonical generation, wait for a bounded two-slot subscription
@@ -500,6 +500,36 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   select the runtime subset and CPI order, require full fill, enforce profit,
   and abort safely outside coverage. Its combined quote-incomplete error remains
   coarse until a future Program observability upgrade.
+
+## ADR-033: Keep provider filters stable and narrow support accounts locally
+
+- Status: accepted
+- Decision: keep one Yellowstone wire subscription containing the five pinned
+  Pump/Meteora discriminator filters for the lifetime of each connection. Use
+  the canonical support dependency set as an in-process allow-list for BinArray
+  and bitmap-extension writes instead of replacing the provider subscription
+  with thousands of exact addresses. Pump pool/global and Meteora pair writes
+  remain unconditionally forwarded after pinned owner/discriminator validation.
+  Full-snapshot reconciliation starts with a broad local filter. Compatible
+  checkpoint replay starts immediately from the checkpoint's exact hash-based
+  support set to avoid admitting an unrelated historical burst; after either
+  path synchronizes, the rebuilt canonical set replaces it. Dependency changes
+  still clear publication, widen the local set as required, and run the existing
+  slot-fenced incremental RPC refresh before publication resumes.
+- Rationale: controlled provider tests showed the five-filter subscription and
+  the pinned account-data slice remained stable, while a synchronized request
+  containing roughly 3,300 exact support addresses across many filter entries
+  was repeatedly closed after about 18 seconds with a non-specific gRPC
+  `Unknown` status. The provider does not document which exact-address quota was
+  exceeded. Local filtering removes that undocumented limit and eliminates
+  dynamic-subscription gaps while retaining O(1) route-specific admission.
+- Consequence: Searcher receives more public Meteora support-account writes,
+  increasing ingress bandwidth, but unrelated support writes are rejected in
+  the stream task before the bounded state queue. Aggregate received/forwarded/
+  dropped counters make the cost observable without recording addresses.
+  Disconnects, dead slots and queue overflow remain continuity failures. Exact
+  provider filtering may be reconsidered only behind measured, independently
+  recoverable sharded streams; it is not required for correctness.
 
 ## Decision update rule
 

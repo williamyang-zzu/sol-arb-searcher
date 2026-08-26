@@ -1,6 +1,9 @@
 //! Yellowstone gRPC implementation of the public real-time ingestion boundary.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use arb_contracts::Address;
@@ -26,14 +29,115 @@ use crate::ingestion::{
 };
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const FILTER_DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_ACCOUNT_PREFIX_LEN: u64 = meteora::SUPPORT_ACCOUNT_PREFIX_LEN as u64;
-const SUPPORT_ACCOUNTS_PER_FILTER: usize = 100;
 const REPLAY_SETTLE_SLOTS: u64 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReplayDecision {
     Snapshot,
     Replay { from_slot: u64, target_slot: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AccountDelivery {
+    ForwardStatic,
+    ForwardSupport,
+    DropUntrackedSupport,
+    DropUnsupported,
+}
+
+impl AccountDelivery {
+    const fn should_forward(self) -> bool {
+        matches!(self, Self::ForwardStatic | Self::ForwardSupport)
+    }
+}
+
+struct LocalAccountFilter {
+    broad_support_accounts: bool,
+    support_accounts: HashSet<Address>,
+}
+
+impl LocalAccountFilter {
+    fn for_startup(plan: &SubscriptionPlan, replay_decision: ReplayDecision) -> Self {
+        if replay_decision == ReplayDecision::Snapshot {
+            Self::from_plan(&SubscriptionPlan::bootstrap(plan.generation))
+        } else {
+            Self::from_plan(plan)
+        }
+    }
+
+    fn from_plan(plan: &SubscriptionPlan) -> Self {
+        Self {
+            broad_support_accounts: plan.broad_support_accounts,
+            support_accounts: plan.support_accounts.iter().copied().collect(),
+        }
+    }
+
+    fn replace(&mut self, plan: &SubscriptionPlan) {
+        self.broad_support_accounts = plan.broad_support_accounts;
+        self.support_accounts.clear();
+        self.support_accounts
+            .extend(plan.support_accounts.iter().copied());
+    }
+
+    fn classify(&self, account: &AccountSnapshot) -> AccountDelivery {
+        let discriminator = account.data.get(..8);
+        if account.owner == pump::program_id() {
+            if discriminator == Some(pump::POOL_DISCRIMINATOR.as_slice())
+                || discriminator == Some(pump::GLOBAL_CONFIG_DISCRIMINATOR.as_slice())
+            {
+                AccountDelivery::ForwardStatic
+            } else {
+                AccountDelivery::DropUnsupported
+            }
+        } else if account.owner == meteora::program_id() {
+            if discriminator == Some(meteora::LB_PAIR_DISCRIMINATOR.as_slice()) {
+                AccountDelivery::ForwardStatic
+            } else if discriminator == Some(meteora::BIN_ARRAY_DISCRIMINATOR.as_slice())
+                || discriminator == Some(meteora::BITMAP_EXTENSION_DISCRIMINATOR.as_slice())
+            {
+                if self.broad_support_accounts || self.support_accounts.contains(&account.address) {
+                    AccountDelivery::ForwardSupport
+                } else {
+                    AccountDelivery::DropUntrackedSupport
+                }
+            } else {
+                AccountDelivery::DropUnsupported
+            }
+        } else {
+            AccountDelivery::DropUnsupported
+        }
+    }
+}
+
+#[derive(Default)]
+struct LocalFilterDiagnostics {
+    received: u64,
+    forwarded_static: u64,
+    forwarded_support: u64,
+    dropped_untracked_support: u64,
+    dropped_unsupported: u64,
+}
+
+impl LocalFilterDiagnostics {
+    fn observe(&mut self, delivery: AccountDelivery) {
+        self.received = self.received.saturating_add(1);
+        match delivery {
+            AccountDelivery::ForwardStatic => {
+                self.forwarded_static = self.forwarded_static.saturating_add(1);
+            }
+            AccountDelivery::ForwardSupport => {
+                self.forwarded_support = self.forwarded_support.saturating_add(1);
+            }
+            AccountDelivery::DropUntrackedSupport => {
+                self.dropped_untracked_support = self.dropped_untracked_support.saturating_add(1);
+            }
+            AccountDelivery::DropUnsupported => {
+                self.dropped_unsupported = self.dropped_unsupported.saturating_add(1);
+            }
+        }
+    }
 }
 
 pub struct YellowstoneSource {
@@ -93,23 +197,22 @@ impl YellowstoneSource {
             ReplayDecision::Snapshot
         };
         let initial_plan = subscriptions.borrow_and_update().clone();
+        let mut local_filter = LocalAccountFilter::for_startup(&initial_plan, replay_decision);
         let requested_from_slot = match replay_decision {
             ReplayDecision::Snapshot => None,
             ReplayDecision::Replay { from_slot, .. } => Some(from_slot),
         };
         let subscription = client
-            .subscribe_with_request(Some(subscription_request(
-                &initial_plan,
-                requested_from_slot,
-            )))
+            .subscribe_with_request(Some(subscription_request(requested_from_slot)))
             .await;
         let (mut request_sink, mut stream) = match subscription {
             Ok(subscription) => subscription,
             Err(_) if matches!(replay_decision, ReplayDecision::Replay { .. }) => {
                 replay_decision = ReplayDecision::Snapshot;
+                local_filter.replace(&SubscriptionPlan::bootstrap(initial_plan.generation));
                 let mut fallback_client = self.connect().await?;
                 fallback_client
-                    .subscribe_with_request(Some(subscription_request(&initial_plan, None)))
+                    .subscribe_with_request(Some(subscription_request(None)))
                     .await
                     .context("Yellowstone snapshot-mode subscription rejected")?
             }
@@ -138,20 +241,21 @@ impl YellowstoneSource {
         let mut keepalive = interval(KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
         keepalive.tick().await;
+        let mut filter_diagnostics_tick = interval(FILTER_DIAGNOSTICS_INTERVAL);
+        filter_diagnostics_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        filter_diagnostics_tick.tick().await;
+        let mut filter_diagnostics = LocalFilterDiagnostics::default();
         loop {
             tokio::select! {
                 changed = subscriptions.changed() => {
                     changed.context("Yellowstone subscription plan channel closed")?;
                     let plan = subscriptions.borrow_and_update().clone();
-                    request_sink
-                        .send(subscription_request(&plan, None))
-                        .await
-                        .context("Yellowstone subscription replacement failed")?;
+                    local_filter.replace(&plan);
                     tracing::info!(
                         generation = plan.generation,
                         support_accounts = plan.support_accounts.len(),
                         broad_support_accounts = plan.broad_support_accounts,
-                        "Yellowstone account subscription replaced"
+                        "Yellowstone local support-account filter updated"
                     );
                 }
                 _ = keepalive.tick() => {
@@ -160,6 +264,19 @@ impl YellowstoneSource {
                         .await
                         .context("Yellowstone keepalive send failed")?;
                 }
+                _ = filter_diagnostics_tick.tick() => {
+                    let diagnostics = std::mem::take(&mut filter_diagnostics);
+                    tracing::info!(
+                        received = diagnostics.received,
+                        forwarded_static = diagnostics.forwarded_static,
+                        forwarded_support = diagnostics.forwarded_support,
+                        dropped_untracked_support = diagnostics.dropped_untracked_support,
+                        dropped_unsupported = diagnostics.dropped_unsupported,
+                        tracked_support_accounts = local_filter.support_accounts.len(),
+                        broad_support_accounts = local_filter.broad_support_accounts,
+                        "Yellowstone local account filter activity"
+                    );
+                }
                 update = stream.next() => {
                     let update = update
                         .ok_or_else(|| anyhow!("Yellowstone stream ended"))?
@@ -167,7 +284,9 @@ impl YellowstoneSource {
                     match update.update_oneof {
                         Some(UpdateOneof::Account(account)) => {
                             let account = normalize_account(account)?;
-                            if supported_account_envelope(&account) {
+                            let delivery = local_filter.classify(&account);
+                            filter_diagnostics.observe(delivery);
+                            if delivery.should_forward() {
                                 try_emit(events, ChainEvent::Account(account))?;
                             }
                         }
@@ -320,8 +439,8 @@ fn normalize_endpoint(value: &str) -> Result<String> {
 }
 
 #[allow(clippy::zero_sized_map_values)] // Generated protobuf maps use empty message values.
-fn subscription_request(plan: &SubscriptionPlan, from_slot: Option<u64>) -> SubscribeRequest {
-    let mut accounts = HashMap::from([
+fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
+    let accounts = HashMap::from([
         account_subscription("pump_pool", pump::program_id(), pump::POOL_DISCRIMINATOR),
         account_subscription(
             "pump_global",
@@ -333,32 +452,17 @@ fn subscription_request(plan: &SubscriptionPlan, from_slot: Option<u64>) -> Subs
             meteora::program_id(),
             meteora::LB_PAIR_DISCRIMINATOR,
         ),
+        account_subscription(
+            "meteora_bin_array",
+            meteora::program_id(),
+            meteora::BIN_ARRAY_DISCRIMINATOR,
+        ),
+        account_subscription(
+            "meteora_bitmap",
+            meteora::program_id(),
+            meteora::BITMAP_EXTENSION_DISCRIMINATOR,
+        ),
     ]);
-    if plan.broad_support_accounts {
-        accounts.extend([
-            account_subscription(
-                "meteora_bin_array",
-                meteora::program_id(),
-                meteora::BIN_ARRAY_DISCRIMINATOR,
-            ),
-            account_subscription(
-                "meteora_bitmap",
-                meteora::program_id(),
-                meteora::BITMAP_EXTENSION_DISCRIMINATOR,
-            ),
-        ]);
-    } else {
-        for (index, addresses) in plan
-            .support_accounts
-            .chunks(SUPPORT_ACCOUNTS_PER_FILTER)
-            .enumerate()
-        {
-            accounts.insert(
-                format!("meteora_support_{index}"),
-                exact_account_subscription(addresses),
-            );
-        }
-    }
     SubscribeRequest {
         accounts,
         slots: HashMap::from([(
@@ -380,15 +484,6 @@ fn subscription_request(plan: &SubscriptionPlan, from_slot: Option<u64>) -> Subs
         }],
         ping: None,
         from_slot,
-    }
-}
-
-fn exact_account_subscription(addresses: &[Address]) -> SubscribeRequestFilterAccounts {
-    SubscribeRequestFilterAccounts {
-        account: addresses.iter().map(ToString::to_string).collect(),
-        owner: Vec::new(),
-        filters: Vec::new(),
-        nonempty_txn_signature: None,
     }
 }
 
@@ -500,20 +595,6 @@ fn try_emit(sender: &mpsc::Sender<ChainEvent>, event: ChainEvent) -> Result<()> 
     })
 }
 
-fn supported_account_envelope(account: &AccountSnapshot) -> bool {
-    let discriminator = account.data.get(..8);
-    if account.owner == pump::program_id() {
-        discriminator == Some(pump::POOL_DISCRIMINATOR.as_slice())
-            || discriminator == Some(pump::GLOBAL_CONFIG_DISCRIMINATOR.as_slice())
-    } else if account.owner == meteora::program_id() {
-        discriminator == Some(meteora::LB_PAIR_DISCRIMINATOR.as_slice())
-            || discriminator == Some(meteora::BIN_ARRAY_DISCRIMINATOR.as_slice())
-            || discriminator == Some(meteora::BITMAP_EXTENSION_DISCRIMINATOR.as_slice())
-    } else {
-        false
-    }
-}
-
 fn classify_error(error: &anyhow::Error) -> &'static str {
     match error.root_cause().to_string().as_str() {
         "normalized event queue overflow" => "queue_overflow",
@@ -544,7 +625,7 @@ mod tests {
 
     #[test]
     fn builds_pinned_static_subscription() {
-        let request = subscription_request(&SubscriptionPlan::bootstrap(0), None);
+        let request = subscription_request(None);
         assert_eq!(request.accounts.len(), 5);
         assert!(request.transactions.is_empty());
         assert_eq!(request.slots.len(), 1);
@@ -557,19 +638,107 @@ mod tests {
     }
 
     #[test]
-    fn targeted_support_subscription_is_canonical_and_chunked() {
-        let addresses = (0_u8..=100)
-            .map(|byte| Address::new([byte; 32]))
-            .chain(std::iter::once(Address::new([0; 32])))
-            .collect();
-        let plan = SubscriptionPlan::targeted(1, addresses);
-        let request = subscription_request(&plan, Some(42));
+    fn wire_subscription_stays_broad_when_local_filter_is_targeted() {
+        let request = subscription_request(Some(42));
         assert_eq!(request.from_slot, Some(42));
         assert_eq!(request.accounts.len(), 5);
-        assert!(!request.accounts.contains_key("meteora_bin_array"));
-        assert!(!request.accounts.contains_key("meteora_bitmap"));
-        assert_eq!(request.accounts["meteora_support_0"].account.len(), 100);
-        assert_eq!(request.accounts["meteora_support_1"].account.len(), 1);
+        assert!(request.accounts.contains_key("meteora_bin_array"));
+        assert!(request.accounts.contains_key("meteora_bitmap"));
+        assert!(request
+            .accounts
+            .keys()
+            .all(|name| !name.starts_with("meteora_support_")));
+    }
+
+    #[test]
+    fn targeted_local_filter_forwards_static_and_tracked_support_accounts() {
+        let tracked = Address::new([7; 32]);
+        let untracked = Address::new([8; 32]);
+        let filter = LocalAccountFilter::from_plan(&SubscriptionPlan::targeted(1, vec![tracked]));
+        let pair = account_snapshot(
+            untracked,
+            meteora::program_id(),
+            meteora::LB_PAIR_DISCRIMINATOR,
+        );
+        let tracked_array = account_snapshot(
+            tracked,
+            meteora::program_id(),
+            meteora::BIN_ARRAY_DISCRIMINATOR,
+        );
+        let untracked_array = account_snapshot(
+            untracked,
+            meteora::program_id(),
+            meteora::BIN_ARRAY_DISCRIMINATOR,
+        );
+        assert_eq!(filter.classify(&pair), AccountDelivery::ForwardStatic);
+        assert_eq!(
+            filter.classify(&tracked_array),
+            AccountDelivery::ForwardSupport
+        );
+        assert_eq!(
+            filter.classify(&untracked_array),
+            AccountDelivery::DropUntrackedSupport
+        );
+    }
+
+    #[test]
+    fn broad_local_filter_forwards_all_pinned_support_accounts() {
+        let filter = LocalAccountFilter::from_plan(&SubscriptionPlan::bootstrap(0));
+        let account = account_snapshot(
+            Address::new([8; 32]),
+            meteora::program_id(),
+            meteora::BITMAP_EXTENSION_DISCRIMINATOR,
+        );
+        assert_eq!(filter.classify(&account), AccountDelivery::ForwardSupport);
+    }
+
+    #[test]
+    fn local_filter_replacement_changes_only_support_account_coverage() {
+        let first = Address::new([7; 32]);
+        let second = Address::new([8; 32]);
+        let mut filter = LocalAccountFilter::from_plan(&SubscriptionPlan::bootstrap(0));
+        filter.replace(&SubscriptionPlan::targeted(1, vec![first]));
+        assert_eq!(filter.support_accounts.len(), 1);
+        assert!(filter.support_accounts.contains(&first));
+        assert!(!filter.support_accounts.contains(&second));
+        assert!(!filter.broad_support_accounts);
+        filter.replace(&SubscriptionPlan::targeted(2, vec![second]));
+        assert_eq!(filter.support_accounts.len(), 1);
+        assert!(!filter.support_accounts.contains(&first));
+        assert!(filter.support_accounts.contains(&second));
+    }
+
+    #[test]
+    fn replay_starts_from_checkpoint_support_but_snapshot_starts_broad() {
+        let tracked = Address::new([7; 32]);
+        let plan = SubscriptionPlan::targeted(1, vec![tracked]);
+        let replay = LocalAccountFilter::for_startup(
+            &plan,
+            ReplayDecision::Replay {
+                from_slot: 40,
+                target_slot: 42,
+            },
+        );
+        assert!(!replay.broad_support_accounts);
+        assert!(replay.support_accounts.contains(&tracked));
+
+        let snapshot = LocalAccountFilter::for_startup(&plan, ReplayDecision::Snapshot);
+        assert!(snapshot.broad_support_accounts);
+        assert!(snapshot.support_accounts.is_empty());
+    }
+
+    fn account_snapshot(
+        address: Address,
+        owner: Address,
+        discriminator: [u8; 8],
+    ) -> AccountSnapshot {
+        AccountSnapshot {
+            address,
+            owner,
+            slot: 42,
+            local_sequence: 1,
+            data: discriminator.to_vec(),
+        }
     }
 
     #[test]
@@ -596,19 +765,21 @@ mod tests {
 
     #[test]
     fn drops_provider_overdelivery_outside_pinned_account_schemas() {
-        let recognized = AccountSnapshot {
-            address: Address::new([1; 32]),
-            owner: pump::program_id(),
-            slot: 42,
-            local_sequence: 1,
-            data: pump::POOL_DISCRIMINATOR.to_vec(),
-        };
+        let recognized = account_snapshot(
+            Address::new([1; 32]),
+            pump::program_id(),
+            pump::POOL_DISCRIMINATOR,
+        );
         let unrelated = AccountSnapshot {
             data: [9_u8; 8].to_vec(),
             ..recognized.clone()
         };
-        assert!(supported_account_envelope(&recognized));
-        assert!(!supported_account_envelope(&unrelated));
+        let filter = LocalAccountFilter::from_plan(&SubscriptionPlan::bootstrap(0));
+        assert_eq!(filter.classify(&recognized), AccountDelivery::ForwardStatic);
+        assert_eq!(
+            filter.classify(&unrelated),
+            AccountDelivery::DropUnsupported
+        );
     }
 
     #[test]
