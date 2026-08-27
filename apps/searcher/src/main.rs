@@ -1,7 +1,7 @@
 //! Market-data process entry point.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -19,7 +19,7 @@ use sol_arb_searcher::{
     ingestion::{
         ChainEvent, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan, WssRealtimeSource,
     },
-    materializer::{self, MaterializationOutcome, MaterializedRoute},
+    materializer::{self, MaterializationFailureClass, MaterializationOutcome, MaterializedRoute},
     pool_registry::{PoolRegistry, RegistryHealth},
     publisher::CandidatePublisher,
     recovery::RecoveryBuffer,
@@ -113,7 +113,38 @@ impl DirtyCandidates {
     }
 }
 
-type MaterializationMessage = (Address, u64, Result<MaterializationOutcome, ()>);
+type MaterializationMessage = (
+    Address,
+    u64,
+    u64,
+    Result<MaterializationOutcome, MaterializationFailureClass>,
+);
+
+#[derive(Debug, Default)]
+struct MaterializationRunDiagnostics {
+    attempts: u64,
+    successes: u64,
+    failures: u64,
+    zero_tvl_filter_events: u64,
+    zero_tvl_pools_filtered: u64,
+    total_latency_ms: u64,
+    max_latency_ms: u64,
+    failures_by_class: BTreeMap<MaterializationFailureClass, u64>,
+}
+
+impl MaterializationRunDiagnostics {
+    fn observe_latency(&mut self, latency_ms: u64) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.total_latency_ms = self.total_latency_ms.saturating_add(latency_ms);
+        self.max_latency_ms = self.max_latency_ms.max(latency_ms);
+    }
+
+    fn average_latency_ms(&self) -> u64 {
+        self.total_latency_ms
+            .checked_div(self.attempts)
+            .unwrap_or_default()
+    }
+}
 
 struct CachedRoute {
     route: MaterializedRoute,
@@ -291,6 +322,7 @@ async fn main() -> Result<()> {
         mpsc::channel::<MaterializationMessage>(config.warm_set_size.saturating_mul(2));
     let materialization_semaphore = Arc::new(Semaphore::new(config.materializer_concurrency));
     let mut materialization_state = MaterializationState::default();
+    let mut materialization_diagnostics = MaterializationRunDiagnostics::default();
     let mut recovery_generation = 0_u64;
     let mut replay_active = matches!(startup_mode, StartupMode::Replay { .. });
     let mut accept_swap_metrics = !replay_active;
@@ -396,7 +428,7 @@ async fn main() -> Result<()> {
                 }
             }
             materialization = materialization_receiver.recv() => {
-                let Some((target, generation, result)) = materialization else {
+                let Some((target, generation, latency_ms, result)) = materialization else {
                     break;
                 };
                 materialization_state.in_flight.remove(&target);
@@ -405,38 +437,69 @@ async fn main() -> Result<()> {
                 {
                     continue;
                 }
-                if let Ok(outcome) = result {
-                    let now = Instant::now();
-                    let cached_route = outcome.route.clone();
-                    if registry.apply_materialized_route(outcome.route) {
-                        materialization_state.materialized_at.insert(target, now);
-                        materialization_state.retry_after.remove(&target);
-                        materialization_state.failures_in_rank.remove(&target);
-                        materialization_state.cache.insert(target, CachedRoute {
-                            route: cached_route,
-                            cached_at: now,
-                        });
-                        let support_accounts = registry.support_account_addresses();
-                        subscription_sender.send_replace(SubscriptionPlan::targeted(
-                            recovery_generation,
-                            support_accounts,
-                        ));
-                        dirty_candidates.merge(DirtyImpact::Target(target));
-                        tracing::info!(
-                            zero_tvl_pools_filtered = outcome.diagnostics.zero_tvl_pairs,
-                            incompatible_pools = outcome.diagnostics.incompatible_pairs,
-                            "warm route materialized"
-                        );
+                materialization_diagnostics.observe_latency(latency_ms);
+                match result {
+                    Ok(outcome) => {
+                        materialization_diagnostics.successes =
+                            materialization_diagnostics.successes.saturating_add(1);
+                        if outcome.diagnostics.zero_tvl_pairs > 0 {
+                            materialization_diagnostics.zero_tvl_filter_events =
+                                materialization_diagnostics
+                                    .zero_tvl_filter_events
+                                    .saturating_add(1);
+                            materialization_diagnostics.zero_tvl_pools_filtered =
+                                materialization_diagnostics
+                                    .zero_tvl_pools_filtered
+                                    .saturating_add(
+                                        u64::try_from(outcome.diagnostics.zero_tvl_pairs)
+                                            .unwrap_or(u64::MAX),
+                                    );
+                        }
+                        let now = Instant::now();
+                        let cached_route = outcome.route.clone();
+                        if registry.apply_materialized_route(outcome.route) {
+                            materialization_state.materialized_at.insert(target, now);
+                            materialization_state.retry_after.remove(&target);
+                            materialization_state.failures_in_rank.remove(&target);
+                            materialization_state.cache.insert(target, CachedRoute {
+                                route: cached_route,
+                                cached_at: now,
+                            });
+                            let support_accounts = registry.support_account_addresses();
+                            subscription_sender.send_replace(SubscriptionPlan::targeted(
+                                recovery_generation,
+                                support_accounts,
+                            ));
+                            dirty_candidates.merge(DirtyImpact::Target(target));
+                            tracing::info!(
+                                zero_tvl_pools_filtered = outcome.diagnostics.zero_tvl_pairs,
+                                incompatible_pools = outcome.diagnostics.incompatible_pairs,
+                                "warm route materialized"
+                            );
+                        }
                     }
-                } else {
-                    registry.evict_materialized_target(target);
-                    materialization_state.failures_in_rank.insert(target);
-                    materialization_state.retry_after.insert(
-                        target,
-                        Instant::now() + Duration::from_secs(1),
-                    );
-                    dirty_candidates.merge(DirtyImpact::Target(target));
-                    tracing::warn!("warm route materialization failed closed");
+                    Err(class) => {
+                        materialization_diagnostics.failures =
+                            materialization_diagnostics.failures.saturating_add(1);
+                        let class_count = materialization_diagnostics
+                            .failures_by_class
+                            .entry(class)
+                            .or_default();
+                        *class_count = class_count.saturating_add(1);
+                        registry.evict_materialized_target(target);
+                        materialization_state.failures_in_rank.insert(target);
+                        materialization_state.retry_after.insert(
+                            target,
+                            Instant::now() + Duration::from_secs(1),
+                        );
+                        dirty_candidates.merge(DirtyImpact::Target(target));
+                        if *class_count == 1 {
+                            tracing::warn!(
+                                failure_class = ?class,
+                                "warm route materialization failed closed"
+                            );
+                        }
+                    }
                 }
             }
             recovery = recovery_receiver.recv(), if recovery_active => {
@@ -947,6 +1010,14 @@ async fn main() -> Result<()> {
                     token_owner_missing = ingestion_diagnostics.token_owner_missing,
                     stream_gaps = ingestion_diagnostics.gaps,
                     recovery_buffered_updates = recovery_buffer.len(),
+                    materialization_attempts = materialization_diagnostics.attempts,
+                    materialization_successes = materialization_diagnostics.successes,
+                    materialization_failures = materialization_diagnostics.failures,
+                    materialization_average_latency_ms = materialization_diagnostics.average_latency_ms(),
+                    materialization_max_latency_ms = materialization_diagnostics.max_latency_ms,
+                    zero_tvl_filter_events = materialization_diagnostics.zero_tvl_filter_events,
+                    zero_tvl_pools_filtered = materialization_diagnostics.zero_tvl_pools_filtered,
+                    materialization_failures_by_class = ?materialization_diagnostics.failures_by_class,
                     "searcher candidate pipeline has no publishable candidate"
                 );
             } else {
@@ -969,6 +1040,14 @@ async fn main() -> Result<()> {
                     activity_filtered = ranking_diagnostics.activity_filtered,
                     amplitude_filtered = ranking_diagnostics.amplitude_filtered,
                     fresh_candidates,
+                    materialization_attempts = materialization_diagnostics.attempts,
+                    materialization_successes = materialization_diagnostics.successes,
+                    materialization_failures = materialization_diagnostics.failures,
+                    materialization_average_latency_ms = materialization_diagnostics.average_latency_ms(),
+                    materialization_max_latency_ms = materialization_diagnostics.max_latency_ms,
+                    zero_tvl_filter_events = materialization_diagnostics.zero_tvl_filter_events,
+                    zero_tvl_pools_filtered = materialization_diagnostics.zero_tvl_pools_filtered,
+                    materialization_failures_by_class = ?materialization_diagnostics.failures_by_class,
                     "searcher candidate pipeline ready"
                 );
             }
@@ -1078,10 +1157,12 @@ fn reconcile_materializations(
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return;
             };
+            let started = Instant::now();
             let result = materializer::materialize(&reconciler, &request, policy)
                 .await
-                .map_err(|_| ());
-            let _ = sender.send((target, generation, result)).await;
+                .map_err(|error| materializer::classify_failure(&error));
+            let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+            let _ = sender.send((target, generation, latency_ms, result)).await;
         });
     }
 }

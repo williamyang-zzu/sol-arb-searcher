@@ -58,6 +58,77 @@ pub struct MaterializationOutcome {
     pub diagnostics: MaterializationDiagnostics,
 }
 
+/// Address-free failure categories for operational diagnostics. These classes
+/// deliberately exclude endpoint details, account addresses, and raw errors.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum MaterializationFailureClass {
+    RpcMinContextSlot,
+    RpcRateLimited,
+    RpcTimeout,
+    RpcTransport,
+    RpcResponse,
+    RpcOther,
+    PumpAccount,
+    PumpRelationship,
+    TargetMint,
+    UnsupportedTokenProgram,
+    NoMeteoraPair,
+    AllMeteoraPoolsZeroTvl,
+    NoUsableMeteoraPool,
+    BitmapExtensionUnavailable,
+    MissingRequiredBinArray,
+    NoKnownBinArray,
+    CoveragePolicyBudget,
+    CoverageExecutorCapability,
+    Other,
+}
+
+#[must_use]
+pub fn classify_failure(error: &anyhow::Error) -> MaterializationFailureClass {
+    let message = format!("{error:#}");
+    if message.contains("RPC error -32016") || message.contains("minimum context slot") {
+        MaterializationFailureClass::RpcMinContextSlot
+    } else if message.contains("HTTP 429") || message.contains("RPC error 429") {
+        MaterializationFailureClass::RpcRateLimited
+    } else if message.contains("transport failed (timeout/") {
+        MaterializationFailureClass::RpcTimeout
+    } else if message.contains("transport failed") {
+        MaterializationFailureClass::RpcTransport
+    } else if message.contains("response failed") || message.contains("response is missing") {
+        MaterializationFailureClass::RpcResponse
+    } else if message.contains("RPC error") || message.contains("returned HTTP") {
+        MaterializationFailureClass::RpcOther
+    } else if message.contains("Pump pool account is missing")
+        || message.contains("Pump pool is incompatible")
+    {
+        MaterializationFailureClass::PumpAccount
+    } else if message.contains("Pump relationship changed") {
+        MaterializationFailureClass::PumpRelationship
+    } else if message.contains("target mint account is missing") {
+        MaterializationFailureClass::TargetMint
+    } else if message.contains("unsupported token program") {
+        MaterializationFailureClass::UnsupportedTokenProgram
+    } else if message.contains("no Meteora pair reference") {
+        MaterializationFailureClass::NoMeteoraPair
+    } else if message.contains("all compatible Meteora pools have zero TVL") {
+        MaterializationFailureClass::AllMeteoraPoolsZeroTvl
+    } else if message.contains("no non-zero-TVL compatible Meteora pool") {
+        MaterializationFailureClass::NoUsableMeteoraPool
+    } else if message.contains("BitmapExtensionUnavailable") {
+        MaterializationFailureClass::BitmapExtensionUnavailable
+    } else if message.contains("MissingRequiredBinArray") {
+        MaterializationFailureClass::MissingRequiredBinArray
+    } else if message.contains("NoKnownBinArray") {
+        MaterializationFailureClass::NoKnownBinArray
+    } else if message.contains("ExceedsPolicyBudget") {
+        MaterializationFailureClass::CoveragePolicyBudget
+    } else if message.contains("ExceedsExecutorCapability") {
+        MaterializationFailureClass::CoverageExecutorCapability
+    } else {
+        MaterializationFailureClass::Other
+    }
+}
+
 /// Materializes one warm Token without performing a price or profit quote.
 ///
 /// # Errors
@@ -155,6 +226,7 @@ pub async fn materialize(
         .map(|account| (account.address, account))
         .collect();
 
+    let compatible_pair_count = pairs.len();
     let mut selectable = Vec::new();
     for pair in pairs {
         let Some(reserve_x) = reserve_accounts.get(&pair.reserve_x) else {
@@ -192,6 +264,12 @@ pub async fn materialize(
             reserve_y_amount,
             fee_rate,
         });
+    }
+    if selectable.is_empty()
+        && compatible_pair_count > 0
+        && diagnostics.zero_tvl_pairs == compatible_pair_count
+    {
+        return Err(anyhow!("all compatible Meteora pools have zero TVL"));
     }
     let selected = select_best_pair(selectable)
         .context("no non-zero-TVL compatible Meteora pool could be materialized")?;
@@ -377,5 +455,41 @@ mod tests {
         let pair = pair(1, 1);
         let addresses = support_addresses(&pair, CoveragePolicy::default());
         assert!(addresses.len() <= 4);
+    }
+
+    #[test]
+    fn failure_classification_is_address_free_and_specific() {
+        assert_eq!(
+            classify_failure(&anyhow!("getMultipleAccounts RPC error -32016")),
+            MaterializationFailureClass::RpcMinContextSlot
+        );
+        assert_eq!(
+            classify_failure(&anyhow!(
+                "warm Meteora coverage is incomplete: MissingRequiredBinArray"
+            )),
+            MaterializationFailureClass::MissingRequiredBinArray
+        );
+        assert_eq!(
+            classify_failure(&anyhow!(
+                "no non-zero-TVL compatible Meteora pool could be materialized"
+            )),
+            MaterializationFailureClass::NoUsableMeteoraPool
+        );
+        assert_eq!(
+            classify_failure(&anyhow!(
+                "getMultipleAccounts transport failed (timeout/other) [endpoint redacted]"
+            )),
+            MaterializationFailureClass::RpcTimeout
+        );
+        assert_eq!(
+            classify_failure(&anyhow!(
+                "getMultipleAccounts returned HTTP 429 Too Many Requests"
+            )),
+            MaterializationFailureClass::RpcRateLimited
+        );
+        assert_eq!(
+            classify_failure(&anyhow!("all compatible Meteora pools have zero TVL")),
+            MaterializationFailureClass::AllMeteoraPoolsZeroTvl
+        );
     }
 }
