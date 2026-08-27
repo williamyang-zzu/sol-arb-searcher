@@ -5,7 +5,7 @@ use std::{
     error::Error as _,
     str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -23,6 +23,7 @@ const ACTIVE_ARRAY_DELTAS: [i64; 5] = [0, -1, 1, -2, 2];
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReconciliationDiagnostics {
     pub pump_pools: usize,
+    pub unsupported_pump_pools: usize,
     pub meteora_pairs: usize,
     pub matched_mints: usize,
     pub matched_pairs: usize,
@@ -94,7 +95,9 @@ impl RpcReconciler {
     /// # Errors
     ///
     /// Returns an error for transport, RPC, decoding, or relationship failures.
+    #[allow(clippy::too_many_lines)] // Keep the fenced snapshot stages visible in one auditable path.
     pub async fn bootstrap(&self) -> Result<ReconciliationSnapshot> {
+        let mut stage_started = Instant::now();
         let fence_slot = self.snapshot_slot().await?;
         let global = pump_global_config_address();
         let (global_slot, mut accounts) = self
@@ -103,23 +106,49 @@ impl RpcReconciler {
         if accounts.len() != 1 || pump::parse_global_config(&accounts[0]).is_err() {
             return Err(anyhow!("Pump global config is missing or incompatible"));
         }
+        tracing::info!(
+            elapsed_ms = elapsed_ms(stage_started),
+            "snapshot stage completed: Pump global"
+        );
+        stage_started = Instant::now();
 
         let (pump_slot, pump_accounts) = self
             .program_accounts(
                 pump::program_id(),
                 pump::POOL_DISCRIMINATOR,
                 pump::POOL_PREFIX_LEN,
-                Some(pump::POOL_PREFIX_LEN),
+                None,
                 fence_slot,
                 &[(pump::POOL_QUOTE_MINT_OFFSET, wsol_address())],
             )
             .await
             .map_err(|error| anyhow!("Pump WSOL pool directory snapshot failed: {error}"))?;
-        let pump_pools = pump_accounts
-            .iter()
-            .map(pump::parse_pool)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("filtered Pump pool snapshot is incompatible")?;
+        let mut compatible_pump_accounts = Vec::with_capacity(pump_accounts.len());
+        let mut pump_pools = Vec::with_capacity(pump_accounts.len());
+        let mut unsupported_pump_pools = 0_usize;
+        for account in pump_accounts {
+            match pump::parse_pool(&account) {
+                Ok(pool) => {
+                    compatible_pump_accounts.push(account);
+                    pump_pools.push(pool);
+                }
+                Err(_) => {
+                    unsupported_pump_pools = unsupported_pump_pools.saturating_add(1);
+                }
+            }
+        }
+        if pump_pools.is_empty() {
+            return Err(anyhow!(
+                "Pump WSOL pool directory contains no compatible account"
+            ));
+        }
+        tracing::info!(
+            elapsed_ms = elapsed_ms(stage_started),
+            compatible_pump_pools = pump_pools.len(),
+            unsupported_pump_pools,
+            "snapshot stage completed: Pump WSOL directory"
+        );
+        stage_started = Instant::now();
 
         let (meteora_directory_slot, meteora_directory_accounts) = self
             .meteora_wsol_directory_accounts(fence_slot)
@@ -130,6 +159,12 @@ impl RpcReconciler {
             .map(meteora::parse_pair_directory)
             .collect::<std::result::Result<Vec<_>, _>>()
             .context("filtered Meteora pair snapshot is incompatible")?;
+        tracing::info!(
+            elapsed_ms = elapsed_ms(stage_started),
+            meteora_wsol_pairs = meteora_directory.len(),
+            "snapshot stage completed: Meteora WSOL directory"
+        );
+        stage_started = Instant::now();
 
         let plan = build_bootstrap_plan(&pump_pools, &meteora_directory);
         let (matched_pair_slot, matched_pair_accounts) = self
@@ -145,9 +180,22 @@ impl RpcReconciler {
             .collect::<std::result::Result<Vec<_>, _>>()
             .context("matched Meteora pair snapshot is incompatible")?;
         validate_matched_pairs(&plan, &meteora_pairs)?;
+        tracing::info!(
+            elapsed_ms = elapsed_ms(stage_started),
+            matched_mints = plan.target_mints.len(),
+            matched_pairs = meteora_pairs.len(),
+            "snapshot stage completed: cross-DEX relationship join"
+        );
+        stage_started = Instant::now();
         let (owner_slot, mint_owners) = self
             .snapshot_account_owners(plan.target_mints.clone(), Some(fence_slot))
             .await?;
+        tracing::info!(
+            elapsed_ms = elapsed_ms(stage_started),
+            mint_owners = mint_owners.len(),
+            "snapshot stage completed: token owners"
+        );
+        stage_started = Instant::now();
         let support_addresses = support_account_addresses(&meteora_pairs);
         let support_account_count = support_addresses.len();
         let (support_slot, support_accounts) = self
@@ -157,8 +205,13 @@ impl RpcReconciler {
                 Some(fence_slot),
             )
             .await?;
+        tracing::info!(
+            elapsed_ms = elapsed_ms(stage_started),
+            support_accounts = support_accounts.len(),
+            "snapshot stage completed: Meteora support accounts"
+        );
 
-        accounts.extend(pump_accounts);
+        accounts.extend(compatible_pump_accounts);
         accounts.extend(matched_pair_accounts);
         accounts.extend(support_accounts);
         let context_slot = global_slot
@@ -174,6 +227,7 @@ impl RpcReconciler {
             context_slot,
             diagnostics: ReconciliationDiagnostics {
                 pump_pools: pump_pools.len(),
+                unsupported_pump_pools,
                 meteora_pairs: meteora_directory.len(),
                 matched_mints: plan.target_mints.len(),
                 matched_pairs: plan.matched_pair_addresses.len(),
@@ -476,6 +530,10 @@ impl RpcReconciler {
     }
 }
 
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+}
+
 fn reqwest_cause_class(error: &reqwest::Error) -> &'static str {
     let mut source = error.source();
     while let Some(cause) = source {
@@ -739,11 +797,11 @@ mod tests {
     }
 
     #[test]
-    fn program_account_filter_is_pinned_and_context_fenced() {
+    fn pump_directory_filter_accepts_append_only_account_extensions() {
         let config = program_accounts_config(
             pump::POOL_DISCRIMINATOR,
             pump::POOL_PREFIX_LEN,
-            Some(pump::POOL_PREFIX_LEN),
+            None,
             99,
             &[(pump::POOL_QUOTE_MINT_OFFSET, wsol_address())],
         );
@@ -755,15 +813,15 @@ mod tests {
             config["filters"][0]["memcmp"]["bytes"],
             bs58::encode(pump::POOL_DISCRIMINATOR).into_string()
         );
-        assert_eq!(config["filters"][1]["dataSize"], pump::POOL_PREFIX_LEN);
         assert_eq!(
-            config["filters"][2]["memcmp"]["offset"],
+            config["filters"][1]["memcmp"]["offset"],
             pump::POOL_QUOTE_MINT_OFFSET
         );
         assert_eq!(
-            config["filters"][2]["memcmp"]["bytes"],
+            config["filters"][1]["memcmp"]["bytes"],
             wsol_address().to_string()
         );
+        assert_eq!(config["filters"].as_array().unwrap().len(), 2);
     }
 
     #[test]

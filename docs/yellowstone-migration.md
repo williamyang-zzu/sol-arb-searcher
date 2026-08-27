@@ -286,6 +286,35 @@ published set remains bounded to ten unique target mints, with one executable
 Meteora route per mint. This update does not introduce an off-chain quote,
 profit estimate, signing action, or mainnet send.
 
+### Post-G4 Pump directory compatibility and scale correction
+
+Read-only revalidation on 2026-08-27 found that the earlier exact Pump pool
+`dataSize` filter admitted only a legacy account-length subset. Pump pool
+accounts retain a pinned compatible prefix while newer versions may append
+fields, so ADR-035 removes the exact-size predicate, retains discriminator and
+WSOL quote-mint filters, requests only the pinned prefix, and advances the
+checkpoint schema to reject incomplete historical directories. A controlled
+aggregate probe confirmed that successful Pump swap events decoded correctly
+but none belonged to the obsolete 418-pool checkpoint set.
+
+With prefix-compatible discovery, cold start observed 254,681 compatible Pump
+WSOL pools, excluded 43,713 incompatible legacy prefixes, read 113,925 Meteora
+WSOL directory entries, and joined 17,897 target mints across 38,774 pairs.
+After synchronization and a genuine 60-second warm-up, the local candidate
+feed published ten unique target mints with one Pump/Meteora route each. The
+Yellowstone stream remained gap-free and no transaction was built, signed, or
+broadcast.
+
+This run also invalidated the assumption that every joined route can be made
+execution-ready during cold start. Sequential support-account hydration took
+about 854 seconds, requested 232,644 derived addresses, found 98,437 accounts,
+and caused checkpoint persistence to fail its existing size bound. Until a
+separately reviewed change splits the complete relationship directory from a
+bounded active-route hydration set, full-scale cold-start/checkpoint acceptance
+remains open. The failure is operational and fail-closed; it does not justify
+truncating account coverage, silently dropping initialized BinArrays, or moving
+the Program's quote/profit authority off-chain.
+
 ## Probe command
 
 The endpoint must be supplied explicitly. Do not place a real authorization

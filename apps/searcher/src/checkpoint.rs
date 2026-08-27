@@ -18,7 +18,10 @@ use tokio::sync::mpsc;
 
 use crate::rpc::ReconciliationSnapshot;
 
-const CHECKPOINT_SCHEMA_VERSION: u32 = 2;
+// Version 3 invalidates directory snapshots produced with an exact Pump pool
+// account-size filter. Pump appends compatible extension fields, so those
+// snapshots omitted current pools even though their pinned prefix still parsed.
+const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
 const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CHECKPOINT_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CHECKPOINT_ACCOUNTS: usize = 200_000;

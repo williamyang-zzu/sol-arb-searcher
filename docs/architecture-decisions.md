@@ -558,6 +558,27 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   token-level movement and activity gates. The on-chain Program still selects
   direction, quotes current accounts, checks full fill, and enforces profit.
 
+## ADR-035: Discover append-compatible Pump pools by pinned prefix
+
+- Status: accepted
+- Decision: the Pump WSOL directory snapshot filters by the pinned account
+  discriminator and quote mint, and requests only the pinned prefix through an
+  RPC data slice. It does not require the complete account length to equal the
+  prefix length. The checkpoint schema is advanced whenever an earlier schema
+  may contain a directory built with the obsolete exact-size filter.
+- Rationale: Pump pool accounts may append extension fields while retaining a
+  compatible execution prefix. An exact `dataSize` filter excluded newer pools
+  before protocol decoding, causing the cold-start universe and successful-swap
+  stream to describe disjoint pool sets even though the required fields were
+  still compatible.
+- Consequence: appended fields do not enter Searcher state and cannot affect
+  execution-account derivation unless they are explicitly pinned later. Every
+  returned prefix still passes owner, discriminator, field and relationship
+  validation. Legacy or otherwise incompatible prefixes are excluded with an
+  aggregate count; an entirely incompatible directory fails closed. Removing
+  the exact-size filter can increase snapshot response volume, but restores
+  complete discovery without weakening layout checks.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

@@ -448,6 +448,7 @@ async fn main() -> Result<()> {
                     tracing::info!(
                         context_slot = registry.latest_slot(),
                         pump_pools = recovery_diagnostics.pump_pools,
+                        unsupported_pump_pools = recovery_diagnostics.unsupported_pump_pools,
                         meteora_pairs = recovery_diagnostics.meteora_pairs,
                         matched_mints = recovery_diagnostics.matched_mints,
                         matched_pairs = recovery_diagnostics.matched_pairs,

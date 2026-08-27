@@ -276,6 +276,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_pool_with_append_only_extension_bytes() {
+        let mut data = vec![0; POOL_PREFIX_LEN + 64];
+        data[..8].copy_from_slice(&POOL_DISCRIMINATOR);
+        put_address(&mut data, BASE_MINT_OFFSET, 1);
+        put_address(&mut data, POOL_QUOTE_MINT_OFFSET, 2);
+        put_address(&mut data, BASE_VAULT_OFFSET, 3);
+        put_address(&mut data, QUOTE_VAULT_OFFSET, 4);
+        put_address(&mut data, COIN_CREATOR_OFFSET, 5);
+        data[VIRTUAL_QUOTE_RESERVES_OFFSET..VIRTUAL_QUOTE_RESERVES_OFFSET + 16]
+            .copy_from_slice(&99_i128.to_le_bytes());
+
+        let parsed = parse_pool(&account(data)).expect("extended fixture must parse");
+        assert_eq!(parsed.base_mint, Address::new([1; 32]));
+        assert_eq!(parsed.quote_mint, Address::new([2; 32]));
+        assert_eq!(parsed.virtual_quote_reserves, 99);
+    }
+
+    #[test]
     fn rejects_foreign_owner() {
         let mut fixture = account(vec![0; VIRTUAL_QUOTE_RESERVES_OFFSET + 16]);
         fixture.owner = Address::new([1; 32]);

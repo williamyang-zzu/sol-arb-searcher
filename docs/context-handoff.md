@@ -203,3 +203,15 @@ data-plane acceptance, not a security audit, profitability claim, or authority
 to send a mainnet transaction. Detailed gates and evidence are in
 `docs/yellowstone-migration.md`. No credential is stored in repository
 artifacts.
+
+Read-only revalidation on 2026-08-27 corrected an obsolete exact-size Pump
+pool filter that had reduced cold-start discovery to a legacy subset. Prefix-
+compatible discovery and the rolling candidate feed now work against the full
+observed directory, but eagerly materializing execution support for every
+joined route took roughly fourteen minutes and exceeded the current checkpoint
+size bound. Therefore full-scale cold-start/checkpoint operational acceptance
+is temporarily reopened. The next reviewed architecture step should keep the
+complete relationship directory separate from a bounded set of active,
+execution-ready routes and hydrate token owners, full Meteora state, and
+BinArray support only for that bounded set. This is a measured scalability
+limitation, not permission to weaken account coverage or publish partial state.
