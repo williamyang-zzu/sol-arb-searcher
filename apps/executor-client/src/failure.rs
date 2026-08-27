@@ -2,7 +2,8 @@
 
 use serde_json::Value;
 
-pub const BEST_DIRECTION_QUOTE_INCOMPLETE: &str = "instruction-2-custom-6017";
+pub const BEST_DIRECTION_QUOTE_INCOMPLETE_CODE: u64 = 6016;
+pub const BEST_DIRECTION_QUOTE_INCOMPLETE: &str = "instruction-2-custom-6016";
 
 #[must_use]
 pub fn is_best_direction_quote_incomplete(error: &str) -> bool {
@@ -13,7 +14,7 @@ pub fn is_best_direction_quote_incomplete(error: &str) -> bool {
             .and_then(|parts| parts.get(1))
             .and_then(|detail| detail.get("Custom"))
             .and_then(Value::as_u64)
-    }) == Some(6017)
+    }) == Some(BEST_DIRECTION_QUOTE_INCOMPLETE_CODE)
 }
 
 #[must_use]
@@ -79,12 +80,19 @@ mod tests {
     #[test]
     fn classifies_structured_failures_without_raw_error_text() {
         assert_eq!(
-            classify_transaction_failure(r#"{"InstructionError":[2,{"Custom":6017}]}"#),
+            classify_transaction_failure(r#"{"InstructionError":[2,{"Custom":6016}]}"#),
             BEST_DIRECTION_QUOTE_INCOMPLETE
         );
         assert!(is_best_direction_quote_incomplete(
-            r#"{"InstructionError":[9,{"Custom":6017}]}"#
+            r#"{"InstructionError":[9,{"Custom":6016}]}"#
         ));
+        assert!(!is_best_direction_quote_incomplete(
+            r#"{"InstructionError":[2,{"Custom":6017}]}"#
+        ));
+        assert_eq!(
+            classify_transaction_failure(r#"{"InstructionError":[2,{"Custom":6017}]}"#),
+            "instruction-2-custom-6017"
+        );
         assert_eq!(
             classify_transaction_failure(r#"{"InstructionError":[1,"InvalidAccountData"]}"#),
             "instruction-1-invalidaccountdata"
@@ -93,5 +101,23 @@ mod tests {
             classify_transaction_failure("not-json"),
             "unclassified-transaction-error"
         );
+    }
+
+    #[test]
+    fn quote_incomplete_code_matches_the_pinned_executor_idl() {
+        let idl: Value =
+            serde_json::from_str(include_str!("../../../idl/sol_arb_executor.json")).unwrap();
+        let code = idl
+            .get("errors")
+            .and_then(Value::as_array)
+            .and_then(|errors| {
+                errors.iter().find(|error| {
+                    error.get("name").and_then(Value::as_str)
+                        == Some("BestDirectionQuoteIncomplete")
+                })
+            })
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_u64);
+        assert_eq!(code, Some(BEST_DIRECTION_QUOTE_INCOMPLETE_CODE));
     }
 }

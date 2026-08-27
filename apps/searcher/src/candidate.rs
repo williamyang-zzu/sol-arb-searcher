@@ -15,6 +15,8 @@ pub struct RankedCandidateSet {
     profile_id: ExecutionProfileId,
     ttl_slots: u64,
     max_total_fee_bps: u32,
+    excluded_target_mints: BTreeSet<arb_contracts::Address>,
+    max_routes_per_target: usize,
     weights: ScoreWeights,
 }
 
@@ -28,6 +30,7 @@ pub struct ScoreWeights {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RankingDiagnostics {
     pub input_candidates: usize,
+    pub target_filtered: usize,
     pub fee_filtered: usize,
     pub eligible_candidates: usize,
 }
@@ -45,6 +48,8 @@ impl RankedCandidateSet {
         profile_id: ExecutionProfileId,
         ttl_slots: u64,
         max_total_fee_bps: u32,
+        excluded_target_mints: BTreeSet<arb_contracts::Address>,
+        max_routes_per_target: usize,
         weights: ScoreWeights,
     ) -> Self {
         Self {
@@ -53,15 +58,25 @@ impl RankedCandidateSet {
             profile_id,
             ttl_slots,
             max_total_fee_bps,
+            excluded_target_mints,
+            max_routes_per_target,
             weights,
         }
     }
 
     pub fn replace(&mut self, candidates: Vec<CandidateContext>) -> RankingDiagnostics {
         let input_candidates = candidates.len();
+        let mut target_filtered = 0_usize;
         let mut fee_filtered = 0_usize;
         let mut next = HashMap::with_capacity(candidates.len());
         for context in candidates {
+            if self
+                .excluded_target_mints
+                .contains(&context.key.target_mint)
+            {
+                target_filtered = target_filtered.saturating_add(1);
+                continue;
+            }
             let total_fee = context.pump_fee_bps.saturating_add(context.meteora_fee_bps);
             if total_fee > self.max_total_fee_bps {
                 fee_filtered = fee_filtered.saturating_add(1);
@@ -95,6 +110,7 @@ impl RankedCandidateSet {
         self.entries = next;
         RankingDiagnostics {
             input_candidates,
+            target_filtered,
             fee_filtered,
             eligible_candidates: self.entries.len(),
         }
@@ -116,8 +132,16 @@ impl RankedCandidateSet {
                 true
             }
         });
+        let mut target_filtered = 0_usize;
         let mut fee_filtered = 0_usize;
         for context in candidates {
+            if self
+                .excluded_target_mints
+                .contains(&context.key.target_mint)
+            {
+                target_filtered = target_filtered.saturating_add(1);
+                continue;
+            }
             let total_fee = context.pump_fee_bps.saturating_add(context.meteora_fee_bps);
             if total_fee > self.max_total_fee_bps {
                 fee_filtered = fee_filtered.saturating_add(1);
@@ -149,6 +173,7 @@ impl RankedCandidateSet {
         }
         RankingDiagnostics {
             input_candidates,
+            target_filtered,
             fee_filtered,
             eligible_candidates: self.entries.len(),
         }
@@ -184,10 +209,17 @@ impl RankedCandidateSet {
                 .cmp(&left.priority)
                 .then_with(|| left_id.0.cmp(&right_id.0))
         });
-        entries
-            .into_iter()
-            .take(limit)
-            .map(|(candidate_id, entry)| CandidateUpdate {
+        let mut routes_per_target = HashMap::new();
+        let mut output = Vec::with_capacity(limit.min(entries.len()));
+        for (candidate_id, entry) in entries {
+            let target_count = routes_per_target
+                .entry(entry.context.key.target_mint)
+                .or_insert(0_usize);
+            if *target_count >= self.max_routes_per_target {
+                continue;
+            }
+            *target_count = target_count.saturating_add(1);
+            output.push(CandidateUpdate {
                 candidate_id: *candidate_id,
                 candidate_version: entry.version,
                 execution_profile_id: self.profile_id,
@@ -199,8 +231,12 @@ impl RankedCandidateSet {
                 },
                 valid_until_slot: entry.context.source_slot.saturating_add(self.ttl_slots),
                 market: entry.context.market.clone(),
-            })
-            .collect()
+            });
+            if output.len() == limit {
+                break;
+            }
+        }
+        output
     }
 }
 
@@ -219,11 +255,20 @@ mod tests {
     use super::*;
 
     fn candidate(byte: u8, activity: u64, fee: u32) -> CandidateContext {
+        candidate_route(byte, byte, activity, fee)
+    }
+
+    fn candidate_route(
+        target_byte: u8,
+        route_byte: u8,
+        activity: u64,
+        fee: u32,
+    ) -> CandidateContext {
         CandidateContext {
             key: CandidateKey {
-                target_mint: Address::new([byte; 32]),
-                pump_pool: Address::new([byte + 1; 32]),
-                meteora_pool: Address::new([byte + 2; 32]),
+                target_mint: Address::new([target_byte; 32]),
+                pump_pool: Address::new([route_byte.saturating_add(1); 32]),
+                meteora_pool: Address::new([route_byte.saturating_add(2); 32]),
             },
             source_slot: 100,
             pump_fee_bps: fee,
@@ -254,6 +299,8 @@ mod tests {
             ExecutionProfileId(1),
             32,
             500,
+            BTreeSet::new(),
+            1,
             ScoreWeights {
                 activity: 10,
                 movement: 2,
@@ -262,6 +309,7 @@ mod tests {
         );
         let diagnostics = set.replace(vec![candidate(1, 5, 20), candidate(30, 8, 600)]);
         assert_eq!(diagnostics.input_candidates, 2);
+        assert_eq!(diagnostics.target_filtered, 0);
         assert_eq!(diagnostics.fee_filtered, 1);
         assert_eq!(diagnostics.eligible_candidates, 1);
         assert_eq!(
@@ -276,6 +324,8 @@ mod tests {
             ExecutionProfileId(1),
             32,
             500,
+            BTreeSet::new(),
+            1,
             ScoreWeights {
                 activity: 10,
                 movement: 2,
@@ -294,6 +344,8 @@ mod tests {
             ExecutionProfileId(1),
             32,
             500,
+            BTreeSet::new(),
+            1,
             ScoreWeights {
                 activity: 10,
                 movement: 2,
@@ -311,6 +363,8 @@ mod tests {
             ExecutionProfileId(1),
             32,
             500,
+            BTreeSet::new(),
+            1,
             ScoreWeights {
                 activity: 10,
                 movement: 2,
@@ -333,6 +387,8 @@ mod tests {
             ExecutionProfileId(1),
             32,
             500,
+            BTreeSet::new(),
+            1,
             ScoreWeights {
                 activity: 10,
                 movement: 2,
@@ -348,5 +404,56 @@ mod tests {
         assert_eq!(top.len(), 2);
         assert_eq!(top[0].key.target_mint, Address::new([30; 32]));
         assert_eq!(top[1].key.target_mint, Address::new([60; 32]));
+    }
+
+    #[test]
+    fn filters_excluded_target_before_ranking() {
+        let excluded = Address::new([1; 32]);
+        let mut set = RankedCandidateSet::new(
+            ExecutionProfileId(1),
+            32,
+            500,
+            BTreeSet::from([excluded]),
+            1,
+            ScoreWeights {
+                activity: 10,
+                movement: 2,
+                fees: 1,
+            },
+        );
+        let diagnostics = set.replace(vec![candidate(1, 100, 1), candidate(30, 5, 20)]);
+        assert_eq!(diagnostics.input_candidates, 2);
+        assert_eq!(diagnostics.target_filtered, 1);
+        assert_eq!(diagnostics.eligible_candidates, 1);
+        assert_eq!(
+            set.best(10, 100).unwrap().key.target_mint,
+            Address::new([30; 32])
+        );
+    }
+
+    #[test]
+    fn limits_published_routes_per_target_without_reducing_global_limit() {
+        let mut set = RankedCandidateSet::new(
+            ExecutionProfileId(1),
+            32,
+            500,
+            BTreeSet::new(),
+            1,
+            ScoreWeights {
+                activity: 10,
+                movement: 2,
+                fees: 1,
+            },
+        );
+        set.replace(vec![
+            candidate_route(1, 1, 10, 20),
+            candidate_route(1, 2, 9, 20),
+            candidate_route(30, 30, 8, 20),
+        ]);
+
+        let top = set.top(10, 100, 2);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].key.target_mint, Address::new([1; 32]));
+        assert_eq!(top[1].key.target_mint, Address::new([30; 32]));
     }
 }

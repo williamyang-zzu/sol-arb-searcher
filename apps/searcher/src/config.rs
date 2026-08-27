@@ -1,9 +1,13 @@
-use std::{env, fmt, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
+use std::{
+    collections::BTreeSet, env, fmt, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration,
+};
 
 use anyhow::{bail, Context, Result};
-use arb_contracts::ExecutionProfileId;
+use arb_contracts::{Address, ExecutionProfileId, MAX_CANDIDATES_PER_UPDATE};
 
 use crate::coverage::CoveragePolicy;
+
+const DEFAULT_EXCLUDED_TARGET_MINTS: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IngestionTransport {
@@ -57,6 +61,8 @@ pub struct SearcherConfig {
     pub activity_window: Duration,
     pub evaluation_interval: Duration,
     pub max_total_fee_bps: u32,
+    pub excluded_target_mints: BTreeSet<Address>,
+    pub max_routes_per_target: usize,
     pub score_activity_weight: i128,
     pub score_movement_weight: i128,
     pub score_fee_weight: i128,
@@ -115,6 +121,16 @@ impl SearcherConfig {
         let activity_window = Duration::from_secs(parse("SEARCHER_ACTIVITY_WINDOW_SECS", "120")?);
         let evaluation_interval =
             Duration::from_millis(parse("SEARCHER_EVALUATION_INTERVAL_MS", "50")?);
+        let excluded_target_mints = parse_address_set(
+            "SEARCHER_EXCLUDED_TARGET_MINTS",
+            DEFAULT_EXCLUDED_TARGET_MINTS,
+        )?;
+        let max_routes_per_target = parse("SEARCHER_MAX_ROUTES_PER_TARGET", "1")?;
+        if max_routes_per_target == 0 || max_routes_per_target > MAX_CANDIDATES_PER_UPDATE {
+            bail!(
+                "SEARCHER_MAX_ROUTES_PER_TARGET must be between 1 and {MAX_CANDIDATES_PER_UPDATE}"
+            );
+        }
         let rpc_timeout = Duration::from_millis(parse("SEARCHER_RPC_TIMEOUT_MS", "15000")?);
         let grpc_connect_timeout =
             Duration::from_millis(parse("SEARCHER_GRPC_CONNECT_TIMEOUT_MS", "10000")?);
@@ -181,6 +197,8 @@ impl SearcherConfig {
             activity_window,
             evaluation_interval,
             max_total_fee_bps: parse("SEARCHER_MAX_TOTAL_FEE_BPS", "500")?,
+            excluded_target_mints,
+            max_routes_per_target,
             score_activity_weight,
             score_movement_weight,
             score_fee_weight,
@@ -232,4 +250,14 @@ where
         .unwrap_or_else(|_| default.to_owned())
         .parse()
         .with_context(|| format!("invalid value for {name}"))
+}
+
+fn parse_address_set(name: &'static str, default: &'static str) -> Result<BTreeSet<Address>> {
+    env::var(name)
+        .unwrap_or_else(|_| default.to_owned())
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| Address::from_str(value).with_context(|| format!("invalid address in {name}")))
+        .collect()
 }

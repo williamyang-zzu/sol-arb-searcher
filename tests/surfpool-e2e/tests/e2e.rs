@@ -1,4 +1,4 @@
-use std::{env, path::Path, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, env, path::Path, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
 use arb_candidate_feed::{
@@ -413,6 +413,8 @@ fn candidate_from_fixture(fixture: &RuntimeFixture) -> Result<CandidateUpdate> {
         ExecutionProfileId(1),
         10_000,
         20_000,
+        BTreeSet::new(),
+        1,
         ScoreWeights {
             activity: 1,
             movement: 1,

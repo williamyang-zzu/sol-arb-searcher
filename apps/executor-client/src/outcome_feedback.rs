@@ -117,7 +117,7 @@ mod tests {
 
     #[test]
     fn quote_incomplete_class_is_pinned_to_executor_error() {
-        let error = r#"{"InstructionError":[2,{"Custom":6017}]}"#;
+        let error = r#"{"InstructionError":[2,{"Custom":6016}]}"#;
         assert_eq!(
             classify_transaction_failure(error),
             BEST_DIRECTION_QUOTE_INCOMPLETE
@@ -140,7 +140,7 @@ mod tests {
         assert_eq!(
             quote_rejection(
                 &attempt,
-                &SignatureOutcome::Failed(r#"{"InstructionError":[2,{"Custom":6018}]}"#.to_owned())
+                &SignatureOutcome::Failed(r#"{"InstructionError":[2,{"Custom":6017}]}"#.to_owned())
             ),
             None
         );

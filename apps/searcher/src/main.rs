@@ -225,6 +225,8 @@ async fn main() -> Result<()> {
         config.profile_id,
         config.candidate_ttl_slots,
         config.max_total_fee_bps,
+        config.excluded_target_mints.clone(),
+        config.max_routes_per_target,
         ScoreWeights {
             activity: config.score_activity_weight,
             movement: config.score_movement_weight,
@@ -793,6 +795,7 @@ async fn main() -> Result<()> {
                     invalid_meteora_fee = registry_diagnostics.invalid_meteora_fee,
                     executable_candidates = registry_diagnostics.executable_candidates,
                     fee_filtered = ranking_diagnostics.fee_filtered,
+                    target_filtered = ranking_diagnostics.target_filtered,
                     eligible_candidates = ranking_diagnostics.eligible_candidates,
                     fresh_candidates,
                     stream_pump_pool_updates = ingestion_diagnostics.pump_pools,
@@ -825,6 +828,7 @@ async fn main() -> Result<()> {
                     coverage_over_policy = registry_diagnostics.coverage_over_policy,
                     coverage_over_capability = registry_diagnostics.coverage_over_capability,
                     fee_filtered = ranking_diagnostics.fee_filtered,
+                    target_filtered = ranking_diagnostics.target_filtered,
                     fresh_candidates,
                     "searcher candidate pipeline ready"
                 );
