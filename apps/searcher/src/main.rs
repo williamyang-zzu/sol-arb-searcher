@@ -1,7 +1,7 @@
 //! Market-data process entry point.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -19,13 +19,15 @@ use sol_arb_searcher::{
     ingestion::{
         ChainEvent, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan, WssRealtimeSource,
     },
+    materializer::{self, MaterializationOutcome, MaterializedRoute},
     pool_registry::{PoolRegistry, RegistryHealth},
     publisher::CandidatePublisher,
     recovery::RecoveryBuffer,
     rpc::{ReconciliationSnapshot, RpcReconciler, SupportReconciliationSnapshot},
+    universe::MarketUniverse,
     yellowstone::YellowstoneSource,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::MissedTickBehavior;
 use tonic::transport::Server;
 
@@ -108,6 +110,49 @@ impl DirtyCandidates {
     fn clear(&mut self) {
         self.all = false;
         self.targets.clear();
+    }
+}
+
+type MaterializationMessage = (Address, u64, Result<MaterializationOutcome, ()>);
+
+struct CachedRoute {
+    route: MaterializedRoute,
+    cached_at: Instant,
+}
+
+#[derive(Default)]
+struct MaterializationState {
+    desired: BTreeSet<Address>,
+    generations: HashMap<Address, u64>,
+    in_flight: BTreeSet<Address>,
+    materialized_at: HashMap<Address, Instant>,
+    retry_after: HashMap<Address, Instant>,
+    cache: HashMap<Address, CachedRoute>,
+    failures_in_rank: BTreeSet<Address>,
+}
+
+impl MaterializationState {
+    fn next_generation(&mut self, target: Address) -> u64 {
+        let generation = self.generations.entry(target).or_default();
+        *generation = generation.saturating_add(1);
+        *generation
+    }
+
+    fn invalidate_removed(&mut self, desired: &BTreeSet<Address>) {
+        let removed: Vec<_> = self.desired.difference(desired).copied().collect();
+        for target in removed {
+            self.next_generation(target);
+            self.in_flight.remove(&target);
+            self.materialized_at.remove(&target);
+            self.retry_after.remove(&target);
+            self.failures_in_rank.remove(&target);
+        }
+        self.desired.clone_from(desired);
+    }
+
+    fn prune_cache(&mut self, now: Instant, ttl: Duration) {
+        self.cache
+            .retain(|_, cached| now.duration_since(cached.cached_at) <= ttl);
     }
 }
 
@@ -194,13 +239,12 @@ async fn main() -> Result<()> {
     );
     let (slot_sender, mut slot_receiver) = watch::channel(0_u64);
     // Yellowstone keeps one stable discriminator-filtered wire subscription.
-    // A compatible checkpoint narrows replay locally from its first event;
-    // snapshot startup remains broad until reconciliation. Plan changes never
-    // replace provider filters.
-    let initial_subscription_plan = loaded_checkpoint.as_ref().map_or_else(
-        || SubscriptionPlan::bootstrap(0),
-        |checkpoint| SubscriptionPlan::targeted(0, checkpoint.support_accounts.clone()),
-    );
+    // Wire filters remain stable. Static directory accounts always pass the
+    // local filter; execution support begins empty for both replay and snapshot
+    // startup and is admitted only for bounded warm routes.
+    // Static Pump/Meteora directory accounts are always forwarded. Dynamic
+    // support accounts begin empty and are added only for warm routes.
+    let initial_subscription_plan = SubscriptionPlan::targeted(0, Vec::new());
     let (subscription_sender, subscription_receiver) = watch::channel(initial_subscription_plan);
     let ingestion_sender = sender.clone();
     let (source_ready_sender, mut source_ready_receiver) = watch::channel(false);
@@ -243,12 +287,14 @@ async fn main() -> Result<()> {
     );
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
     let (support_refresh_sender, mut support_refresh_receiver) = mpsc::channel(1);
+    let (materialization_sender, mut materialization_receiver) =
+        mpsc::channel::<MaterializationMessage>(config.warm_set_size.saturating_mul(2));
+    let materialization_semaphore = Arc::new(Semaphore::new(config.materializer_concurrency));
+    let mut materialization_state = MaterializationState::default();
     let mut recovery_generation = 0_u64;
     let mut replay_active = matches!(startup_mode, StartupMode::Replay { .. });
     let mut accept_swap_metrics = !replay_active;
-    let mut replay_checkpoint_support = loaded_checkpoint
-        .as_ref()
-        .map(|checkpoint| checkpoint.support_accounts.clone());
+    let mut replay_checkpoint_support = loaded_checkpoint.as_ref().map(|_| Vec::new());
     let mut recovery_active = !replay_active;
     let mut support_refresh_active = false;
     let mut recovery_needed = false;
@@ -257,13 +303,7 @@ async fn main() -> Result<()> {
         let checkpoint = loaded_checkpoint
             .as_ref()
             .context("replay mode requires a validated checkpoint")?;
-        apply_public_state(
-            &mut registry,
-            &checkpoint.accounts,
-            &checkpoint.mint_owners,
-            checkpoint.slot,
-            unix_ms()?,
-        );
+        apply_checkpoint(&mut registry, checkpoint);
         registry.set_health(RegistryHealth::Recovering);
         tracing::info!(
             checkpoint_slot = checkpoint.slot,
@@ -289,7 +329,6 @@ async fn main() -> Result<()> {
     loop {
         let mut emit_diagnostics = false;
         let mut evaluation_due = false;
-        let mut publication_refresh_due = false;
         tokio::select! {
             swap = swap_receiver.recv() => {
                 let Some(swap) = swap else {
@@ -312,9 +351,8 @@ async fn main() -> Result<()> {
                     metrics_were_warm = metrics_are_warm;
                     dirty_candidates.merge(DirtyImpact::All);
                 }
-                if metrics_are_warm && ranked.refresh_source_slot(registry.latest_slot()) {
-                    publication_refresh_due = true;
-                }
+                // Candidate freshness advances only when the warm route is
+                // re-materialized or receives relevant account updates.
             }
             _ = evaluation_tick.tick() => {
                 evaluation_due = true;
@@ -357,6 +395,50 @@ async fn main() -> Result<()> {
                     recovery_needed = false;
                 }
             }
+            materialization = materialization_receiver.recv() => {
+                let Some((target, generation, result)) = materialization else {
+                    break;
+                };
+                materialization_state.in_flight.remove(&target);
+                if !materialization_state.desired.contains(&target)
+                    || materialization_state.generations.get(&target).copied() != Some(generation)
+                {
+                    continue;
+                }
+                if let Ok(outcome) = result {
+                    let now = Instant::now();
+                    let cached_route = outcome.route.clone();
+                    if registry.apply_materialized_route(outcome.route) {
+                        materialization_state.materialized_at.insert(target, now);
+                        materialization_state.retry_after.remove(&target);
+                        materialization_state.failures_in_rank.remove(&target);
+                        materialization_state.cache.insert(target, CachedRoute {
+                            route: cached_route,
+                            cached_at: now,
+                        });
+                        let support_accounts = registry.support_account_addresses();
+                        subscription_sender.send_replace(SubscriptionPlan::targeted(
+                            recovery_generation,
+                            support_accounts,
+                        ));
+                        dirty_candidates.merge(DirtyImpact::Target(target));
+                        tracing::info!(
+                            zero_tvl_pools_filtered = outcome.diagnostics.zero_tvl_pairs,
+                            incompatible_pools = outcome.diagnostics.incompatible_pairs,
+                            "warm route materialized"
+                        );
+                    }
+                } else {
+                    registry.evict_materialized_target(target);
+                    materialization_state.failures_in_rank.insert(target);
+                    materialization_state.retry_after.insert(
+                        target,
+                        Instant::now() + Duration::from_secs(1),
+                    );
+                    dirty_candidates.merge(DirtyImpact::Target(target));
+                    tracing::warn!("warm route materialization failed closed");
+                }
+            }
             recovery = recovery_receiver.recv(), if recovery_active => {
                 let Some((generation, snapshot)) = recovery else {
                     break;
@@ -368,7 +450,7 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     let recovery_diagnostics = snapshot.diagnostics;
-                    let snapshot_support_accounts = snapshot.support_accounts.clone();
+                    let snapshot_support_accounts = Vec::new();
                     apply_reconciliation(&mut registry, &snapshot, unix_ms()?);
                     if !checkpoint
                         .replace(CheckpointData::from_reconciliation(snapshot))
@@ -394,9 +476,6 @@ async fn main() -> Result<()> {
                     }
                     for (mint, program) in token_programs {
                         registry.set_token_program(mint, program);
-                        if !checkpoint.token_program(mint, program).await {
-                            tracing::warn!("checkpoint writer stopped accepting token state");
-                        }
                     }
                     let current_support_accounts = registry.support_account_addresses();
                     if config.ingestion_transport == IngestionTransport::Yellowstone
@@ -479,8 +558,9 @@ async fn main() -> Result<()> {
                 }
                 support_refresh_active = false;
                 if !*source_ready_receiver.borrow() {
-                    subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                    subscription_sender.send_replace(SubscriptionPlan::targeted(
                         recovery_generation,
+                        Vec::new(),
                     ));
                     recovery_needed = true;
                     continue;
@@ -523,9 +603,6 @@ async fn main() -> Result<()> {
                 }
                 for (mint, program) in token_programs {
                     registry.set_token_program(mint, program);
-                    if !checkpoint.token_program(mint, program).await {
-                        tracing::warn!("checkpoint writer stopped accepting token state");
-                    }
                 }
                 let current_support_accounts = registry.support_account_addresses();
                 registry.retain_support_accounts(&current_support_accounts);
@@ -621,8 +698,9 @@ async fn main() -> Result<()> {
                         support_refresh_active = false;
                         recovery_generation = recovery_generation.saturating_add(1);
                         let _ = checkpoint.recovering().await;
-                        subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                        subscription_sender.send_replace(SubscriptionPlan::targeted(
                             recovery_generation,
+                            Vec::new(),
                         ));
                         recovery_needed = true;
                         recovery_buffer.clear();
@@ -654,42 +732,16 @@ async fn main() -> Result<()> {
                         if impact.checkpoint_eligible && !checkpoint.account(account).await {
                             tracing::warn!("checkpoint writer stopped accepting account state");
                         }
-                        if impact.support_set_may_change
-                            && !replay_active
-                            && config.ingestion_transport == IngestionTransport::Yellowstone
-                        {
-                            let current_support_accounts = registry.support_account_addresses();
-                            if !local_filter_matches(
-                                &subscription_sender,
-                                &current_support_accounts,
-                            ) {
-                                let previous_support_accounts =
-                                    subscription_sender.borrow().support_accounts.clone();
-                                recovery_generation = recovery_generation.saturating_add(1);
-                                let _ = checkpoint.recovering().await;
-                                let added_support_accounts = added_support_accounts(
-                                    &previous_support_accounts,
-                                    &current_support_accounts,
-                                );
-                                subscription_sender.send_replace(SubscriptionPlan::targeted(
-                                    recovery_generation,
-                                    current_support_accounts.clone(),
-                                ));
-                                registry.set_health(RegistryHealth::Recovering);
-                                publisher.clear();
-                                recovery_buffer.clear();
-                                spawn_support_refresh(
-                                    reconciler.clone(),
-                                    support_refresh_sender.clone(),
-                                    recovery_generation,
-                                    current_support_accounts,
-                                    added_support_accounts,
-                                    registry.latest_slot(),
-                                    slot_receiver.clone(),
-                                );
-                                support_refresh_active = true;
-                                continue;
+                        if impact.support_set_may_change {
+                            if let DirtyImpact::Target(target) = impact.candidates {
+                                registry.evict_materialized_target(target);
+                                materialization_state.materialized_at.remove(&target);
+                                materialization_state.retry_after.remove(&target);
                             }
+                            subscription_sender.send_replace(SubscriptionPlan::targeted(
+                                recovery_generation,
+                                registry.support_account_addresses(),
+                            ));
                         }
                     }
                     ChainEvent::ReplayComplete { target_slot } => {
@@ -763,8 +815,9 @@ async fn main() -> Result<()> {
                         replay_checkpoint_support = None;
                         recovery_generation = recovery_generation.saturating_add(1);
                         let _ = checkpoint.recovering().await;
-                        subscription_sender.send_replace(SubscriptionPlan::bootstrap(
+                        subscription_sender.send_replace(SubscriptionPlan::targeted(
                             recovery_generation,
+                            Vec::new(),
                         ));
                         registry.set_health(RegistryHealth::Degraded);
                         publisher.clear();
@@ -786,9 +839,6 @@ async fn main() -> Result<()> {
                         ingestion_diagnostics.token_programs =
                             ingestion_diagnostics.token_programs.saturating_add(1);
                         registry.set_token_program(mint, program);
-                        if !checkpoint.token_program(mint, program).await {
-                            tracing::warn!("checkpoint writer stopped accepting token state");
-                        }
                         dirty_candidates.merge(DirtyImpact::Target(mint));
                     }
                     ChainEvent::TokenProgramLookupFailed => {
@@ -814,10 +864,21 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        if !(emit_diagnostics
-            || evaluation_due && dirty_candidates.is_dirty()
-            || publication_refresh_due)
+        if evaluation_due
+            && dirty_candidates.is_dirty()
+            && registry.health() == RegistryHealth::Synced
+            && registry.rolling_metrics_are_warm(Instant::now())
         {
+            reconcile_materializations(
+                &mut registry,
+                &config,
+                &reconciler,
+                &materialization_sender,
+                &materialization_semaphore,
+                &mut materialization_state,
+            );
+        }
+        if !(emit_diagnostics || evaluation_due && dirty_candidates.is_dirty()) {
             continue;
         }
         let now_ms = unix_ms()?;
@@ -932,6 +993,99 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn reconcile_materializations(
+    registry: &mut PoolRegistry,
+    config: &SearcherConfig,
+    reconciler: &RpcReconciler,
+    sender: &mpsc::Sender<MaterializationMessage>,
+    semaphore: &Arc<Semaphore>,
+    state: &mut MaterializationState,
+) {
+    const HARD_WARM_SET_CAP: usize = 64;
+    let now = Instant::now();
+    state.prune_cache(now, config.route_cache_ttl);
+    let backfill = state.failures_in_rank.intersection(&state.desired).count();
+    let desired_limit = config
+        .warm_set_size
+        .saturating_add(backfill)
+        .min(HARD_WARM_SET_CAP);
+    let ranked_targets = registry.warm_targets(
+        config.min_pump_swaps_1m,
+        config.min_pump_amplitude_1m_bps,
+        config.volatility_bucket_bps,
+        desired_limit.saturating_add(4).min(HARD_WARM_SET_CAP),
+    );
+    // A small rank buffer retains an already-warm route through boundary
+    // jitter, then fills remaining capacity in current rank order.
+    let hysteresis_window: BTreeSet<_> = ranked_targets.iter().copied().collect();
+    let mut desired: BTreeSet<_> = state
+        .desired
+        .intersection(&hysteresis_window)
+        .copied()
+        .take(desired_limit)
+        .collect();
+    for target in ranked_targets {
+        if desired.len() >= desired_limit {
+            break;
+        }
+        desired.insert(target);
+    }
+    state.invalidate_removed(&desired);
+    registry.retain_materialized_targets(&desired);
+
+    for target in desired {
+        if state.in_flight.contains(&target)
+            || state
+                .retry_after
+                .get(&target)
+                .is_some_and(|retry_after| *retry_after > now)
+        {
+            continue;
+        }
+        let refresh_due = state
+            .materialized_at
+            .get(&target)
+            .is_none_or(|materialized_at| {
+                now.duration_since(*materialized_at) >= config.materialization_refresh_interval
+            });
+        if !refresh_due {
+            continue;
+        }
+        if !registry.is_materialized(target) {
+            if let Some(cached) = state.cache.get(&target) {
+                let slot_is_fresh = cached
+                    .route
+                    .context_slot
+                    .saturating_add(config.candidate_ttl_slots)
+                    >= registry.latest_slot();
+                if slot_is_fresh && registry.apply_materialized_route(cached.route.clone()) {
+                    state.materialized_at.insert(target, now);
+                    continue;
+                }
+            }
+        }
+        let Some(request) = registry.materialization_request(target) else {
+            state.failures_in_rank.insert(target);
+            continue;
+        };
+        let generation = state.next_generation(target);
+        state.in_flight.insert(target);
+        let reconciler = reconciler.clone();
+        let sender = sender.clone();
+        let semaphore = Arc::clone(semaphore);
+        let policy = config.coverage_policy();
+        tokio::spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
+            let result = materializer::materialize(&reconciler, &request, policy)
+                .await
+                .map_err(|_| ());
+            let _ = sender.send((target, generation, result)).await;
+        });
+    }
+}
+
 async fn wait_for_source_ready(receiver: &mut watch::Receiver<bool>) -> Result<()> {
     while !*receiver.borrow_and_update() {
         receiver
@@ -947,29 +1101,17 @@ fn apply_account_update(
     event_time: u64,
     registry: &mut PoolRegistry,
     diagnostics: &mut IngestionDiagnostics,
-    reconciler: &RpcReconciler,
-    sender: &mpsc::Sender<ChainEvent>,
+    _reconciler: &RpcReconciler,
+    _sender: &mpsc::Sender<ChainEvent>,
 ) -> AccountImpact {
     if account.owner == pump::program_id() {
         if let Ok(pool) = pump::parse_pool(account) {
             diagnostics.pump_pools = diagnostics.pump_pools.saturating_add(1);
             let mint = pool.base_mint;
-            registry.upsert_pump(pool, event_time);
-            if !registry.has_token_program(mint) {
-                let reconciler = reconciler.clone();
-                let sender = sender.clone();
-                tokio::spawn(async move {
-                    let event = match reconciler.account_owner(mint).await {
-                        Ok(Some(program)) => ChainEvent::TokenProgram { mint, program },
-                        Ok(None) => ChainEvent::TokenProgramOwnerMissing,
-                        Err(_) => ChainEvent::TokenProgramLookupFailed,
-                    };
-                    let _ = sender.send(event).await;
-                });
-            }
+            registry.observe_pump_snapshot(pool, event_time);
             return AccountImpact {
                 candidates: DirtyImpact::Target(mint),
-                support_set_may_change: true,
+                support_set_may_change: false,
                 checkpoint_eligible: true,
             };
         }
@@ -987,12 +1129,13 @@ fn apply_account_update(
         if let Ok(pair) = meteora::parse_pair(account) {
             diagnostics.meteora_pairs = diagnostics.meteora_pairs.saturating_add(1);
             let pair_address = pair.address;
-            registry.upsert_meteora(pair, event_time);
+            let support_set_may_change = registry.is_materialized_pair(pair_address);
+            registry.observe_meteora_snapshot(pair, event_time);
             return AccountImpact {
                 candidates: registry
                     .target_mint_for_meteora_pair(pair_address)
                     .map_or(DirtyImpact::None, DirtyImpact::Target),
-                support_set_may_change: true,
+                support_set_may_change,
                 checkpoint_eligible: true,
             };
         }
@@ -1023,14 +1166,6 @@ fn apply_account_update(
         diagnostics.meteora_unrecognized = diagnostics.meteora_unrecognized.saturating_add(1);
     }
     AccountImpact::NONE
-}
-
-fn local_filter_matches(
-    sender: &watch::Sender<SubscriptionPlan>,
-    support_accounts: &[Address],
-) -> bool {
-    let current = sender.borrow();
-    !current.broad_support_accounts && current.support_accounts == support_accounts
 }
 
 fn added_support_accounts(previous: &[Address], current: &[Address]) -> Vec<Address> {
@@ -1117,49 +1252,35 @@ fn spawn_recovery(
 fn apply_reconciliation(
     registry: &mut PoolRegistry,
     snapshot: &ReconciliationSnapshot,
-    now_ms: u64,
+    _now_ms: u64,
 ) {
-    apply_public_state(
-        registry,
-        &snapshot.accounts,
-        &snapshot.mint_owners,
-        snapshot.context_slot,
-        now_ms,
-    );
+    registry.replace_universe(MarketUniverse::from_directories(
+        &snapshot.pump_pools,
+        &snapshot.meteora_pairs,
+        wsol_address(),
+    ));
+    if let Ok(global) = pump::parse_global_config(&snapshot.pump_global) {
+        registry.set_pump_global(global);
+    }
+    registry.observe_slot(snapshot.context_slot);
 }
 
-fn apply_public_state(
-    registry: &mut PoolRegistry,
-    accounts: &[arb_protocol_adapters::AccountSnapshot],
-    mint_owners: &[(Address, Address)],
-    context_slot: u64,
-    now_ms: u64,
-) {
-    let latest_slot = registry.latest_slot().max(context_slot);
-    let mut rebuilt = PoolRegistry::new(registry.coverage_policy());
-    rebuilt.set_health(RegistryHealth::Recovering);
-    rebuilt.observe_slot(latest_slot);
-    for account in accounts {
-        if account.owner == pump::program_id() {
-            if let Ok(pool) = pump::parse_pool(account) {
-                rebuilt.upsert_pump(pool, now_ms);
-            } else if let Ok(global) = pump::parse_global_config(account) {
-                rebuilt.set_pump_global(global);
-            }
-        } else if account.owner == meteora::program_id() {
-            if let Ok(pair) = meteora::parse_pair(account) {
-                rebuilt.upsert_meteora(pair, now_ms);
-            } else if let Ok(array) = meteora::parse_bin_array(account) {
-                rebuilt.upsert_bin_array(array);
-            } else if let Ok(bitmap) = meteora::parse_bitmap_extension(account) {
-                rebuilt.upsert_bitmap_extension(bitmap);
-            }
-        }
+fn apply_checkpoint(registry: &mut PoolRegistry, checkpoint: &CheckpointData) {
+    registry.replace_universe(MarketUniverse::from_directories(
+        &checkpoint.pump_pools,
+        &checkpoint.meteora_pairs,
+        wsol_address(),
+    ));
+    if let Ok(global) = pump::parse_global_config(&checkpoint.pump_global) {
+        registry.set_pump_global(global);
     }
-    for (mint, program) in mint_owners {
-        rebuilt.set_token_program(*mint, *program);
-    }
-    *registry = rebuilt;
+    registry.observe_slot(checkpoint.slot);
+}
+
+fn wsol_address() -> Address {
+    "So11111111111111111111111111111111111111112"
+        .parse()
+        .expect("hard-coded WSOL mint must be valid")
 }
 
 fn unix_ms() -> Result<u64> {
@@ -1204,6 +1325,21 @@ mod tests {
         assert_eq!(
             added_support_accounts(&[removed, retained], &[retained, added]),
             vec![added]
+        );
+    }
+
+    #[test]
+    fn leaving_warm_set_invalidates_in_flight_generation() {
+        let target = Address::new([4; 32]);
+        let mut state = MaterializationState::default();
+        state.desired.insert(target);
+        state.in_flight.insert(target);
+        let issued_generation = state.next_generation(target);
+        state.invalidate_removed(&BTreeSet::new());
+        assert!(!state.in_flight.contains(&target));
+        assert_ne!(
+            state.generations.get(&target).copied(),
+            Some(issued_generation)
         );
     }
 }

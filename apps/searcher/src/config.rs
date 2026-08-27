@@ -66,6 +66,10 @@ pub struct SearcherConfig {
     pub min_pump_amplitude_1m_bps: u32,
     pub min_pump_swap_quote_lamports: u64,
     pub volatility_bucket_bps: [u32; 4],
+    pub warm_set_size: usize,
+    pub materializer_concurrency: usize,
+    pub materialization_refresh_interval: Duration,
+    pub route_cache_ttl: Duration,
     pub rpc_timeout: Duration,
     pub snapshot_rpc_timeout: Duration,
     pub checkpoint_path: PathBuf,
@@ -134,6 +138,11 @@ impl SearcherConfig {
             &env::var("SEARCHER_VOLATILITY_BUCKET_BPS")
                 .unwrap_or_else(|_| "200,500,1000,2000".to_owned()),
         )?;
+        let warm_set_size = parse("SEARCHER_WARM_SET_SIZE", "32")?;
+        let materializer_concurrency = parse("SEARCHER_MATERIALIZER_CONCURRENCY", "4")?;
+        let materialization_refresh_interval =
+            Duration::from_secs(parse("SEARCHER_MATERIALIZATION_REFRESH_SECS", "5")?);
+        let route_cache_ttl = Duration::from_secs(parse("SEARCHER_ROUTE_CACHE_TTL_SECS", "180")?);
         let rpc_timeout = Duration::from_millis(parse("SEARCHER_RPC_TIMEOUT_MS", "15000")?);
         let grpc_connect_timeout =
             Duration::from_millis(parse("SEARCHER_GRPC_CONNECT_TIMEOUT_MS", "10000")?);
@@ -160,6 +169,19 @@ impl SearcherConfig {
         }
         if evaluation_interval > Duration::from_secs(1) {
             bail!("SEARCHER_EVALUATION_INTERVAL_MS must not exceed 1000");
+        }
+        if !(arb_contracts::MAX_CANDIDATES_PER_UPDATE..=64).contains(&warm_set_size) {
+            bail!("SEARCHER_WARM_SET_SIZE must be between 10 and 64");
+        }
+        if !(1..=16).contains(&materializer_concurrency) {
+            bail!("SEARCHER_MATERIALIZER_CONCURRENCY must be between 1 and 16");
+        }
+        if materialization_refresh_interval.is_zero()
+            || materialization_refresh_interval > Duration::from_secs(60)
+            || route_cache_ttl < materialization_refresh_interval
+            || route_cache_ttl > Duration::from_secs(600)
+        {
+            bail!("Searcher materialization refresh/cache timings are invalid");
         }
         if checkpoint_path.as_os_str().is_empty() {
             bail!("SEARCHER_CHECKPOINT_PATH must not be empty");
@@ -195,6 +217,10 @@ impl SearcherConfig {
             min_pump_amplitude_1m_bps: parse("SEARCHER_MIN_PUMP_AMPLITUDE_1M_BPS", "200")?,
             min_pump_swap_quote_lamports: parse("SEARCHER_MIN_PUMP_SWAP_QUOTE_LAMPORTS", "0")?,
             volatility_bucket_bps,
+            warm_set_size,
+            materializer_concurrency,
+            materialization_refresh_interval,
+            route_cache_ttl,
             rpc_timeout,
             snapshot_rpc_timeout,
             checkpoint_path,

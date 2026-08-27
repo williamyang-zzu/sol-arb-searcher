@@ -12,6 +12,8 @@ pub const GLOBAL_CONFIG_DISCRIMINATOR: [u8; 8] = [149, 8, 156, 202, 160, 252, 17
 pub const BUY_EVENT_DISCRIMINATOR: [u8; 8] = [103, 244, 82, 31, 44, 245, 119, 119];
 pub const SELL_EVENT_DISCRIMINATOR: [u8; 8] = [62, 47, 55, 10, 165, 3, 220, 42];
 pub const POOL_PREFIX_LEN: usize = 261;
+/// Immutable mint relationship required by the cold-start market directory.
+pub const POOL_DIRECTORY_PREFIX_LEN: usize = POOL_QUOTE_MINT_OFFSET + 32;
 pub const GLOBAL_CONFIG_PREFIX_LEN: usize = 675;
 const BASE_MINT_OFFSET: usize = 43;
 pub const POOL_QUOTE_MINT_OFFSET: usize = 75;
@@ -53,6 +55,13 @@ pub struct PumpPoolSnapshot {
     pub coin_creator: Address,
     pub is_cashback_coin: bool,
     pub virtual_quote_reserves: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PumpPoolDirectorySnapshot {
+    pub address: Address,
+    pub base_mint: Address,
+    pub quote_mint: Address,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,6 +158,22 @@ pub fn parse_pool(account: &AccountSnapshot) -> Result<PumpPoolSnapshot, PumpDec
         virtual_quote_reserves: virtual_reserves
             .try_into()
             .map_err(|_| PumpDecodeError::InvalidVirtualReserves)?,
+    })
+}
+
+/// Decodes only the immutable mint relationship required for a directory join.
+///
+/// # Errors
+///
+/// Returns [`PumpDecodeError`] for an owner, discriminator, or layout mismatch.
+pub fn parse_pool_directory(
+    account: &AccountSnapshot,
+) -> Result<PumpPoolDirectorySnapshot, PumpDecodeError> {
+    validate(account, program_id(), POOL_DISCRIMINATOR)?;
+    Ok(PumpPoolDirectorySnapshot {
+        address: account.address,
+        base_mint: read_address(&account.data, BASE_MINT_OFFSET)?,
+        quote_mint: read_address(&account.data, POOL_QUOTE_MINT_OFFSET)?,
     })
 }
 
@@ -291,6 +316,17 @@ mod tests {
         assert_eq!(parsed.base_mint, Address::new([1; 32]));
         assert_eq!(parsed.quote_mint, Address::new([2; 32]));
         assert_eq!(parsed.virtual_quote_reserves, 99);
+    }
+
+    #[test]
+    fn parses_directory_without_execution_fields() {
+        let mut data = vec![0; POOL_DIRECTORY_PREFIX_LEN];
+        data[..8].copy_from_slice(&POOL_DISCRIMINATOR);
+        put_address(&mut data, BASE_MINT_OFFSET, 1);
+        put_address(&mut data, POOL_QUOTE_MINT_OFFSET, 2);
+        let parsed = parse_pool_directory(&account(data)).expect("directory prefix must parse");
+        assert_eq!(parsed.base_mint, Address::new([1; 32]));
+        assert_eq!(parsed.quote_mint, Address::new([2; 32]));
     }
 
     #[test]

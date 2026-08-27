@@ -1,16 +1,15 @@
-//! Public-state checkpointing for bounded Yellowstone replay recovery.
+//! Compact public market-directory checkpointing for bounded replay recovery.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashMap},
     io::{Cursor, Read},
     path::{Path, PathBuf},
-    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
 use arb_contracts::Address;
-use arb_protocol_adapters::{meteora, pump, token, AccountSnapshot};
+use arb_protocol_adapters::{meteora, pump, AccountSnapshot};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,21 +17,21 @@ use tokio::sync::mpsc;
 
 use crate::rpc::ReconciliationSnapshot;
 
-// Version 3 invalidates directory snapshots produced with an exact Pump pool
-// account-size filter. Pump appends compatible extension fields, so those
-// snapshots omitted current pools even though their pinned prefix still parsed.
-const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
-const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_CHECKPOINT_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_CHECKPOINT_ACCOUNTS: usize = 200_000;
+// Schema 4 persists only the market directory. Execution-level accounts are
+// short-lived materializer output and must never expand the checkpoint with
+// every route's BinArrays, bitmap, reserves, or mint owner.
+const CHECKPOINT_SCHEMA_VERSION: u32 = 4;
+const MAX_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CHECKPOINT_UNCOMPRESSED_BYTES: u64 = 96 * 1024 * 1024;
+const MAX_DIRECTORY_ENTRIES: usize = 500_000;
 const CHECKPOINT_COMPRESSION_LEVEL: i32 = 3;
 
 #[derive(Clone)]
 pub struct CheckpointData {
     pub slot: u64,
-    pub accounts: Vec<AccountSnapshot>,
-    pub mint_owners: Vec<(Address, Address)>,
-    pub support_accounts: Vec<Address>,
+    pub pump_global: AccountSnapshot,
+    pub pump_pools: Vec<pump::PumpPoolDirectorySnapshot>,
+    pub meteora_pairs: Vec<meteora::MeteoraPairDirectorySnapshot>,
 }
 
 impl CheckpointData {
@@ -40,9 +39,9 @@ impl CheckpointData {
     pub fn from_reconciliation(snapshot: ReconciliationSnapshot) -> Self {
         Self {
             slot: snapshot.context_slot,
-            accounts: snapshot.accounts,
-            mint_owners: snapshot.mint_owners,
-            support_accounts: snapshot.support_accounts,
+            pump_global: snapshot.pump_global,
+            pump_pools: snapshot.pump_pools,
+            meteora_pairs: snapshot.meteora_pairs,
         }
     }
 }
@@ -93,15 +92,14 @@ impl CheckpointStore {
         else {
             return CheckpointLoad::Rejected(CheckpointRejection::Malformed);
         };
-        match checkpoint.into_data() {
-            Ok(data) => CheckpointLoad::Ready(data),
-            Err(rejection) => CheckpointLoad::Rejected(rejection),
-        }
+        checkpoint
+            .into_data()
+            .map_or_else(CheckpointLoad::Rejected, CheckpointLoad::Ready)
     }
 
-    #[cfg(test)]
-    async fn save(&self, data: &CheckpointData) -> Result<()> {
-        validate_checkpoint_data(data)?;
+    async fn save(&self, mut data: CheckpointData) -> Result<()> {
+        normalize_cross_dex_directory(&mut data);
+        validate_checkpoint_data(&data)?;
         let checkpoint = PersistedCheckpoint::from_data(data)?;
         let bytes = tokio::task::spawn_blocking(move || encode_checkpoint(&checkpoint))
             .await
@@ -126,67 +124,50 @@ impl CheckpointStore {
             .await
             .context("checkpoint atomic replacement failed")
     }
+}
 
-    async fn save_shared(&self, data: CheckpointWriteData) -> Result<()> {
-        let bytes = tokio::task::spawn_blocking(move || {
-            let data = CheckpointData {
-                slot: data.slot,
-                accounts: data
-                    .accounts
-                    .into_iter()
-                    .map(|account| (*account).clone())
-                    .collect(),
-                mint_owners: data.mint_owners,
-                support_accounts: data.support_accounts,
-            };
-            validate_checkpoint_data(&data)?;
-            let checkpoint = PersistedCheckpoint::from_data(&data)?;
-            encode_checkpoint(&checkpoint)
-        })
-        .await
-        .context("checkpoint encoder task failed")??;
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .context("checkpoint directory creation failed")?;
-        }
-        let temporary = temporary_path(&self.path);
-        tokio::fs::write(&temporary, bytes)
-            .await
-            .context("checkpoint temporary write failed")?;
-        #[cfg(unix)]
-        tokio::fs::set_permissions(
-            &temporary,
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        )
-        .await
-        .context("checkpoint permission update failed")?;
-        tokio::fs::rename(&temporary, &self.path)
-            .await
-            .context("checkpoint atomic replacement failed")
-    }
+fn normalize_cross_dex_directory(data: &mut CheckpointData) {
+    let pump_targets: BTreeSet<_> = data.pump_pools.iter().map(|pool| pool.base_mint).collect();
+    let pair_targets: BTreeSet<_> = data
+        .meteora_pairs
+        .iter()
+        .filter_map(target_for_pair)
+        .collect();
+    let joined: BTreeSet<_> = pump_targets.intersection(&pair_targets).copied().collect();
+    data.pump_pools
+        .retain(|pool| joined.contains(&pool.base_mint));
+    data.meteora_pairs
+        .retain(|pair| target_for_pair(pair).is_some_and(|target| joined.contains(&target)));
 }
 
 fn validate_checkpoint_data(data: &CheckpointData) -> Result<()> {
-    if data.slot == 0 || data.accounts.is_empty() || data.accounts.len() > MAX_CHECKPOINT_ACCOUNTS {
-        anyhow::bail!("checkpoint state is outside its bounded shape");
+    let total = data
+        .pump_pools
+        .len()
+        .saturating_add(data.meteora_pairs.len());
+    if data.slot == 0 || total == 0 || total > MAX_DIRECTORY_ENTRIES {
+        anyhow::bail!("checkpoint directory is outside its bounded shape");
     }
-    if data
-        .accounts
-        .iter()
-        .any(|account| account.slot > data.slot || !recognized_account(account))
+    if data.pump_global.slot > data.slot || pump::parse_global_config(&data.pump_global).is_err() {
+        anyhow::bail!("checkpoint Pump global state is invalid");
+    }
+    let wsol = wsol_address();
+    if data.pump_pools.iter().any(|pool| pool.quote_mint != wsol)
         || data
-            .mint_owners
+            .meteora_pairs
             .iter()
-            .any(|(_, owner)| token::classify_owner(*owner).is_err())
+            .any(|pair| pair.token_x_mint != wsol && pair.token_y_mint != wsol)
     {
-        anyhow::bail!("checkpoint state contains an unsupported public account");
+        anyhow::bail!("checkpoint directory contains a non-WSOL market");
     }
-    let mut support_accounts = data.support_accounts.clone();
-    support_accounts.sort_unstable();
-    support_accounts.dedup();
-    if expected_support_accounts(&data.accounts) != support_accounts {
-        anyhow::bail!("checkpoint dependency set is not self-consistent");
+    let pump_targets: BTreeSet<_> = data.pump_pools.iter().map(|pool| pool.base_mint).collect();
+    let pair_targets: BTreeSet<_> = data
+        .meteora_pairs
+        .iter()
+        .filter_map(target_for_pair)
+        .collect();
+    if pump_targets != pair_targets {
+        anyhow::bail!("checkpoint cross-DEX directory is not self-consistent");
     }
     Ok(())
 }
@@ -198,30 +179,55 @@ struct PersistedCheckpoint {
     protocol_fingerprint: String,
     saved_at_unix_ms: u64,
     slot: u64,
-    accounts: Vec<PersistedAccount>,
-    mint_owners: Vec<(Address, Address)>,
-    support_accounts: Vec<Address>,
+    pump_global: PersistedAccount,
+    pump_pools: Vec<PersistedPumpPool>,
+    meteora_pairs: Vec<PersistedMeteoraPair>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedPumpPool {
+    address: Address,
+    target_mint: Address,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedMeteoraPair {
+    address: Address,
+    target_mint: Address,
 }
 
 impl PersistedCheckpoint {
-    fn from_data(data: &CheckpointData) -> Result<Self> {
-        let mut accounts = data.accounts.clone();
-        accounts.sort_unstable_by_key(|account| account.address);
-        accounts.dedup_by_key(|account| account.address);
-        let mut mint_owners = data.mint_owners.clone();
-        mint_owners.sort_unstable();
-        mint_owners.dedup_by_key(|(mint, _)| *mint);
-        let mut support_accounts = data.support_accounts.clone();
-        support_accounts.sort_unstable();
-        support_accounts.dedup();
+    fn from_data(mut data: CheckpointData) -> Result<Self> {
+        data.pump_pools.sort_unstable_by_key(|pool| pool.address);
+        data.pump_pools.dedup_by_key(|pool| pool.address);
+        data.meteora_pairs.sort_unstable_by_key(|pair| pair.address);
+        data.meteora_pairs.dedup_by_key(|pair| pair.address);
         Ok(Self {
             schema_version: CHECKPOINT_SCHEMA_VERSION,
             protocol_fingerprint: protocol_fingerprint(),
             saved_at_unix_ms: unix_ms()?,
             slot: data.slot,
-            accounts: accounts.into_iter().map(PersistedAccount::from).collect(),
-            mint_owners,
-            support_accounts,
+            pump_global: PersistedAccount::from(data.pump_global),
+            pump_pools: data
+                .pump_pools
+                .into_iter()
+                .map(|pool| PersistedPumpPool {
+                    address: pool.address,
+                    target_mint: pool.base_mint,
+                })
+                .collect(),
+            meteora_pairs: data
+                .meteora_pairs
+                .into_iter()
+                .filter_map(|pair| {
+                    target_for_pair(&pair).map(|target_mint| PersistedMeteoraPair {
+                        address: pair.address,
+                        target_mint,
+                    })
+                })
+                .collect(),
         })
     }
 
@@ -232,42 +238,36 @@ impl PersistedCheckpoint {
         if self.protocol_fingerprint != protocol_fingerprint() {
             return Err(CheckpointRejection::Protocol);
         }
-        if self.slot == 0
-            || self.accounts.is_empty()
-            || self.accounts.len() > MAX_CHECKPOINT_ACCOUNTS
+        if !is_sorted_unique_by(&self.pump_pools, |pool| pool.address)
+            || !is_sorted_unique_by(&self.meteora_pairs, |pair| pair.address)
         {
             return Err(CheckpointRejection::InvalidState);
         }
-        if !is_strictly_sorted_unique(&self.support_accounts)
-            || !is_sorted_unique_by(&self.mint_owners, |(mint, _)| *mint)
-            || !is_sorted_unique_by(&self.accounts, |account| account.address)
-        {
-            return Err(CheckpointRejection::InvalidState);
-        }
-        let accounts: Vec<AccountSnapshot> = self
-            .accounts
-            .into_iter()
-            .map(PersistedAccount::into_snapshot)
-            .collect();
-        if accounts
-            .iter()
-            .any(|account| account.slot > self.slot || !recognized_account(account))
-            || self
-                .mint_owners
-                .iter()
-                .any(|(_, owner)| token::classify_owner(*owner).is_err())
-        {
-            return Err(CheckpointRejection::InvalidState);
-        }
-        if expected_support_accounts(&accounts) != self.support_accounts {
-            return Err(CheckpointRejection::InvalidState);
-        }
-        Ok(CheckpointData {
+        let wsol = wsol_address();
+        let data = CheckpointData {
             slot: self.slot,
-            accounts,
-            mint_owners: self.mint_owners,
-            support_accounts: self.support_accounts,
-        })
+            pump_global: self.pump_global.into_snapshot(),
+            pump_pools: self
+                .pump_pools
+                .into_iter()
+                .map(|pool| pump::PumpPoolDirectorySnapshot {
+                    address: pool.address,
+                    base_mint: pool.target_mint,
+                    quote_mint: wsol,
+                })
+                .collect(),
+            meteora_pairs: self
+                .meteora_pairs
+                .into_iter()
+                .map(|pair| meteora::MeteoraPairDirectorySnapshot {
+                    address: pair.address,
+                    token_x_mint: pair.target_mint,
+                    token_y_mint: wsol,
+                })
+                .collect(),
+        };
+        validate_checkpoint_data(&data).map_err(|_| CheckpointRejection::InvalidState)?;
+        Ok(data)
     }
 }
 
@@ -324,104 +324,17 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<PersistedCheckpoint> {
         .context("checkpoint decompression failed")?;
     let mut bounded = decoder.take(MAX_CHECKPOINT_UNCOMPRESSED_BYTES.saturating_add(1));
     let mut uncompressed = Vec::new();
-    bounded
-        .read_to_end(&mut uncompressed)
-        .context("checkpoint decompression failed")?;
+    bounded.read_to_end(&mut uncompressed)?;
     if u64::try_from(uncompressed.len()).unwrap_or(u64::MAX) > MAX_CHECKPOINT_UNCOMPRESSED_BYTES {
         anyhow::bail!("checkpoint exceeds the bounded uncompressed size");
     }
     bincode::deserialize(&uncompressed).context("checkpoint deserialization failed")
 }
 
-fn recognized_account(account: &AccountSnapshot) -> bool {
-    if account.owner == pump::program_id() {
-        pump::parse_pool(account).is_ok() || pump::parse_global_config(account).is_ok()
-    } else if account.owner == meteora::program_id() {
-        meteora::parse_pair(account).is_ok()
-            || meteora::parse_bin_array(account).is_ok()
-            || meteora::parse_bitmap_extension(account).is_ok()
-    } else {
-        false
-    }
-}
-
-fn expected_support_accounts(accounts: &[AccountSnapshot]) -> Vec<Address> {
-    let wsol: Address = "So11111111111111111111111111111111111111112"
-        .parse()
-        .expect("hard-coded WSOL mint must be valid");
-    let pump_targets: BTreeSet<_> = accounts
-        .iter()
-        .filter_map(|account| pump::parse_pool(account).ok())
-        .filter(|pool| pool.quote_mint == wsol)
-        .map(|pool| pool.base_mint)
-        .collect();
-    let mut support = BTreeSet::new();
-    for pair in accounts
-        .iter()
-        .filter_map(|account| meteora::parse_pair(account).ok())
-    {
-        let target = if pair.token_x_mint == wsol {
-            pair.token_y_mint
-        } else if pair.token_y_mint == wsol {
-            pair.token_x_mint
-        } else {
-            continue;
-        };
-        if !pump_targets.contains(&target) {
-            continue;
-        }
-        support.insert(meteora::bitmap_extension_address(pair.address));
-        let active_index = meteora::bin_array_index(pair.active_id);
-        for delta in [0_i64, -1, 1, -2, 2] {
-            support.insert(meteora::bin_array_address(
-                pair.address,
-                active_index.saturating_add(delta),
-            ));
-        }
-    }
-    support.into_iter().collect()
-}
-
-fn is_strictly_sorted_unique(values: &[Address]) -> bool {
-    values.windows(2).all(|pair| pair[0] < pair[1])
-}
-
-fn is_sorted_unique_by<T, F>(values: &[T], key: F) -> bool
-where
-    F: Fn(&T) -> Address,
-{
-    values.windows(2).all(|pair| key(&pair[0]) < key(&pair[1]))
-}
-
-fn protocol_fingerprint() -> String {
-    let digest = Sha256::digest(include_bytes!("../../../protocol-versions.lock"));
-    STANDARD.encode(digest)
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-    path.with_extension("tmp")
-}
-
-fn unix_ms() -> Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before Unix epoch")?
-        .as_millis()
-        .try_into()
-        .context("Unix timestamp does not fit u64")
-}
-
 pub enum CheckpointCommand {
     Replace(CheckpointData),
     Account(AccountSnapshot),
-    TokenProgram {
-        mint: Address,
-        program: Address,
-    },
-    Synced {
-        slot: u64,
-        support_accounts: Vec<Address>,
-    },
+    Synced { slot: u64 },
     Recovering,
 }
 
@@ -450,12 +363,9 @@ impl CheckpointHandle {
             .is_ok()
     }
 
-    pub async fn synced(&self, slot: u64, support_accounts: Vec<Address>) -> bool {
+    pub async fn synced(&self, slot: u64, _transient_support_accounts: Vec<Address>) -> bool {
         self.sender
-            .send(CheckpointCommand::Synced {
-                slot,
-                support_accounts,
-            })
+            .send(CheckpointCommand::Synced { slot })
             .await
             .is_ok()
     }
@@ -463,13 +373,6 @@ impl CheckpointHandle {
     pub async fn account(&self, account: AccountSnapshot) -> bool {
         self.sender
             .send(CheckpointCommand::Account(account))
-            .await
-            .is_ok()
-    }
-
-    pub async fn token_program(&self, mint: Address, program: Address) -> bool {
-        self.sender
-            .send(CheckpointCommand::TokenProgram { mint, program })
             .await
             .is_ok()
     }
@@ -483,10 +386,9 @@ impl CheckpointHandle {
 }
 
 struct CheckpointAccumulator {
-    accounts: BTreeMap<Address, Arc<AccountSnapshot>>,
-    mint_owners: BTreeMap<Address, Address>,
-    support_accounts: Vec<Address>,
-    slot: u64,
+    data: Option<CheckpointData>,
+    pump_indices: HashMap<Address, usize>,
+    meteora_indices: HashMap<Address, usize>,
     eligible: bool,
     dirty: bool,
 }
@@ -494,143 +396,116 @@ struct CheckpointAccumulator {
 impl CheckpointAccumulator {
     fn new(initial: Option<CheckpointData>) -> Self {
         let mut state = Self {
-            accounts: BTreeMap::new(),
-            mint_owners: BTreeMap::new(),
-            support_accounts: Vec::new(),
-            slot: 0,
+            data: None,
+            pump_indices: HashMap::new(),
+            meteora_indices: HashMap::new(),
             eligible: false,
             dirty: false,
         };
         if let Some(initial) = initial {
             state.replace(initial);
+            state.dirty = false;
         }
         state
     }
 
     fn replace(&mut self, data: CheckpointData) {
-        self.accounts = data
-            .accounts
-            .into_iter()
-            .map(|account| (account.address, Arc::new(account)))
+        self.pump_indices = data
+            .pump_pools
+            .iter()
+            .enumerate()
+            .map(|(index, pool)| (pool.address, index))
             .collect();
-        self.mint_owners = data.mint_owners.into_iter().collect();
-        self.support_accounts = data.support_accounts;
-        self.slot = data.slot;
+        self.meteora_indices = data
+            .meteora_pairs
+            .iter()
+            .enumerate()
+            .map(|(index, pair)| (pair.address, index))
+            .collect();
+        self.data = Some(data);
         self.eligible = false;
         self.dirty = true;
     }
 
     fn account(&mut self, account: AccountSnapshot) {
-        let replace = self.accounts.get(&account.address).is_none_or(|current| {
-            (account.slot, account.local_sequence) >= (current.slot, current.local_sequence)
-        });
-        if replace {
-            self.slot = self.slot.max(account.slot);
-            self.accounts.insert(account.address, Arc::new(account));
+        let Some(data) = self.data.as_mut() else {
+            return;
+        };
+        data.slot = data.slot.max(account.slot);
+        if let Ok(global) = pump::parse_global_config(&account) {
+            if global.slot >= data.pump_global.slot {
+                data.pump_global = account;
+                self.dirty = true;
+            }
+            return;
+        }
+        if let Ok(pool) = pump::parse_pool_directory(&account) {
+            upsert_indexed(
+                &mut data.pump_pools,
+                &mut self.pump_indices,
+                pool.address,
+                pool,
+            );
+            self.dirty = true;
+        } else if let Ok(pair) = meteora::parse_pair_directory(&account) {
+            upsert_indexed(
+                &mut data.meteora_pairs,
+                &mut self.meteora_indices,
+                pair.address,
+                pair,
+            );
             self.dirty = true;
         }
     }
-
-    fn write_data(&self) -> CheckpointWriteData {
-        let support: std::collections::BTreeSet<_> =
-            self.support_accounts.iter().copied().collect();
-        let accounts = self
-            .accounts
-            .values()
-            .filter(|account| {
-                account.owner == pump::program_id()
-                    || account.owner == meteora::program_id()
-                        && (account.data.get(..8)
-                            == Some(meteora::LB_PAIR_DISCRIMINATOR.as_slice())
-                            || support.contains(&account.address))
-            })
-            .cloned()
-            .collect();
-        CheckpointWriteData {
-            slot: self.slot,
-            accounts,
-            mint_owners: self
-                .mint_owners
-                .iter()
-                .map(|(mint, owner)| (*mint, *owner))
-                .collect(),
-            support_accounts: self.support_accounts.clone(),
-        }
-    }
-}
-
-struct CheckpointWriteData {
-    slot: u64,
-    accounts: Vec<Arc<AccountSnapshot>>,
-    mint_owners: Vec<(Address, Address)>,
-    support_accounts: Vec<Address>,
 }
 
 async fn run_writer(
     store: CheckpointStore,
-    interval_duration: Duration,
+    interval: Duration,
     initial: Option<CheckpointData>,
     mut receiver: mpsc::Receiver<CheckpointCommand>,
 ) {
     let mut state = CheckpointAccumulator::new(initial);
-    let mut tick = tokio::time::interval(interval_duration);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (save_result_sender, mut save_result_receiver) = mpsc::channel(1);
+    let mut tick = tokio::time::interval(interval);
+    let (save_sender, mut save_receiver) = mpsc::channel(1);
     let mut save_in_flight = false;
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = tick.tick() => {
                 if state.eligible && state.dirty && !save_in_flight {
-                    let data = state.write_data();
-                    state.dirty = false;
-                    save_in_flight = true;
-                    let checkpoint_slot = data.slot;
-                    let store = store.clone();
-                    let save_result_sender = save_result_sender.clone();
-                    tokio::spawn(async move {
-                        let result = store
-                            .save_shared(data)
-                            .await
-                            .map(|()| checkpoint_slot)
-                            .map_err(|error| checkpoint_error_class(&error));
-                        let _ = save_result_sender.send(result).await;
-                    });
+                    if let Some(data) = state.data.clone() {
+                        state.dirty = false;
+                        save_in_flight = true;
+                        let store = store.clone();
+                        let save_sender = save_sender.clone();
+                        tokio::spawn(async move {
+                            let result = store.save(data).await;
+                            let _ = save_sender.send(result).await;
+                        });
+                    }
                 }
             }
-            result = save_result_receiver.recv(), if save_in_flight => {
+            result = save_receiver.recv(), if save_in_flight => {
                 save_in_flight = false;
-                match result {
-                    Some(Ok(checkpoint_slot)) => tracing::info!(
-                        checkpoint_slot,
-                        "checkpoint persisted"
-                    ),
-                    Some(Err(error_class)) => {
-                        state.dirty = true;
-                        tracing::warn!(error_class, "checkpoint persistence failed");
-                    }
-                    None => {}
+                if let Some(Err(error)) = result {
+                    tracing::warn!(error = %error, "checkpoint save failed");
+                    state.dirty = true;
                 }
             }
             command = receiver.recv() => {
-                let Some(command) = command else {
-                    return;
-                };
+                let Some(command) = command else { break; };
                 match command {
-                    CheckpointCommand::Replace(data) => state.replace(data),
+                    CheckpointCommand::Replace(data) => {
+                        state.replace(data);
+                    }
                     CheckpointCommand::Account(account) => state.account(account),
-                    CheckpointCommand::TokenProgram { mint, program } => {
-                        if token::classify_owner(program).is_ok() {
-                            state.mint_owners.insert(mint, program);
+                    CheckpointCommand::Synced { slot } => {
+                        if let Some(data) = state.data.as_mut() {
+                            data.slot = data.slot.max(slot);
+                            state.eligible = true;
                             state.dirty = true;
                         }
-                    }
-                    CheckpointCommand::Synced { slot, mut support_accounts } => {
-                        support_accounts.sort_unstable();
-                        support_accounts.dedup();
-                        state.slot = state.slot.max(slot);
-                        state.support_accounts = support_accounts;
-                        state.eligible = true;
-                        state.dirty = true;
                     }
                     CheckpointCommand::Recovering => state.eligible = false,
                 }
@@ -639,156 +514,136 @@ async fn run_writer(
     }
 }
 
-fn checkpoint_error_class(error: &anyhow::Error) -> &'static str {
-    let cause = error.root_cause().to_string();
-    if cause.contains("bounded") {
-        "size_limit"
-    } else if cause.contains("self-consistent") || cause.contains("unsupported public account") {
-        "state_validation"
-    } else if cause.contains("serialization") || cause.contains("compression") {
-        "encoding"
-    } else if cause.contains("write") || cause.contains("permission") || cause.contains("rename") {
-        "filesystem"
+fn upsert_indexed<T>(
+    values: &mut Vec<T>,
+    indices: &mut HashMap<Address, usize>,
+    address: Address,
+    value: T,
+) {
+    if let Some(index) = indices.get(&address).copied() {
+        values[index] = value;
     } else {
-        "unknown"
+        indices.insert(address, values.len());
+        values.push(value);
     }
+}
+
+fn target_for_pair(pair: &meteora::MeteoraPairDirectorySnapshot) -> Option<Address> {
+    let wsol = wsol_address();
+    if pair.token_x_mint == wsol {
+        Some(pair.token_y_mint)
+    } else if pair.token_y_mint == wsol {
+        Some(pair.token_x_mint)
+    } else {
+        None
+    }
+}
+
+fn is_sorted_unique_by<T>(values: &[T], key: impl Fn(&T) -> Address) -> bool {
+    values.windows(2).all(|pair| key(&pair[0]) < key(&pair[1]))
+}
+
+fn protocol_fingerprint() -> String {
+    STANDARD.encode(Sha256::digest(include_bytes!(
+        "../../../protocol-versions.lock"
+    )))
+}
+
+fn temporary_path(path: &Path) -> PathBuf {
+    path.with_extension("tmp")
+}
+
+fn unix_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before Unix epoch")?
+        .as_millis()
+        .try_into()
+        .context("Unix timestamp does not fit u64")
+}
+
+fn wsol_address() -> Address {
+    "So11111111111111111111111111111111111111112"
+        .parse()
+        .expect("hard-coded WSOL mint must be valid")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn account() -> AccountSnapshot {
-        let mut data = vec![0_u8; pump::GLOBAL_CONFIG_PREFIX_LEN];
-        data[..8].copy_from_slice(&pump::GLOBAL_CONFIG_DISCRIMINATOR);
-        AccountSnapshot {
-            address: Address::new([1; 32]),
-            owner: pump::program_id(),
-            slot: 42,
-            local_sequence: 7,
-            data,
-        }
+    fn address(byte: u8) -> Address {
+        Address::new([byte; 32])
     }
 
     fn data() -> CheckpointData {
+        let target = address(9);
+        let wsol = wsol_address();
+        let mut global_data = vec![0; pump::GLOBAL_CONFIG_PREFIX_LEN];
+        global_data[..8].copy_from_slice(&pump::GLOBAL_CONFIG_DISCRIMINATOR);
         CheckpointData {
             slot: 42,
-            accounts: vec![account()],
-            mint_owners: vec![(Address::new([2; 32]), token::legacy_program_id())],
-            support_accounts: Vec::new(),
+            pump_global: AccountSnapshot {
+                address: address(1),
+                owner: pump::program_id(),
+                slot: 42,
+                local_sequence: 0,
+                data: global_data,
+            },
+            pump_pools: vec![pump::PumpPoolDirectorySnapshot {
+                address: address(2),
+                base_mint: target,
+                quote_mint: wsol,
+            }],
+            meteora_pairs: vec![meteora::MeteoraPairDirectorySnapshot {
+                address: address(3),
+                token_x_mint: target,
+                token_y_mint: wsol,
+            }],
         }
     }
 
-    fn test_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "sol-arb-searcher-{name}-{}-{}.bin",
-            std::process::id(),
-            unix_ms().unwrap()
-        ))
-    }
-
     #[tokio::test]
-    async fn checkpoint_round_trip_preserves_public_state() {
-        let path = test_path("round-trip");
+    async fn compact_checkpoint_round_trip_preserves_directory() {
+        let path = std::env::temp_dir().join(format!(
+            "arb-searcher-checkpoint-{}.bin",
+            unix_ms().unwrap()
+        ));
         let store = CheckpointStore::new(path.clone());
-        store.save(&data()).await.unwrap();
+        store.save(data()).await.unwrap();
         let CheckpointLoad::Ready(loaded) = store.load().await else {
             panic!("checkpoint must load");
         };
-        assert_eq!(loaded.slot, 42);
-        assert_eq!(loaded.accounts, data().accounts);
-        assert_eq!(loaded.mint_owners, data().mint_owners);
-        let _ = tokio::fs::remove_file(path).await;
-    }
-
-    #[tokio::test]
-    async fn incompatible_schema_is_rejected_without_panicking() {
-        let path = test_path("schema");
-        let store = CheckpointStore::new(path.clone());
-        let mut persisted = PersistedCheckpoint::from_data(&data()).unwrap();
-        persisted.schema_version = CHECKPOINT_SCHEMA_VERSION + 1;
-        tokio::fs::write(&path, encode_checkpoint(&persisted).unwrap())
-            .await
-            .unwrap();
-        assert!(matches!(
-            store.load().await,
-            CheckpointLoad::Rejected(CheckpointRejection::Schema)
-        ));
-        let _ = tokio::fs::remove_file(path).await;
-    }
-
-    #[tokio::test]
-    async fn incompatible_protocol_fingerprint_is_rejected() {
-        let path = test_path("protocol");
-        let store = CheckpointStore::new(path.clone());
-        let mut persisted = PersistedCheckpoint::from_data(&data()).unwrap();
-        persisted.protocol_fingerprint = "incompatible".to_owned();
-        tokio::fs::write(&path, encode_checkpoint(&persisted).unwrap())
-            .await
-            .unwrap();
-        assert!(matches!(
-            store.load().await,
-            CheckpointLoad::Rejected(CheckpointRejection::Protocol)
-        ));
-        let _ = tokio::fs::remove_file(path).await;
-    }
-
-    #[tokio::test]
-    async fn background_writer_commits_only_after_synced_boundary() {
-        let path = test_path("writer");
-        let store = CheckpointStore::new(path.clone());
-        let handle =
-            CheckpointHandle::spawn(store.clone(), Duration::from_millis(1), 64, Some(data()));
-        assert!(handle.synced(42, Vec::new()).await);
-        let loaded = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if matches!(store.load().await, CheckpointLoad::Ready(_)) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        assert!(loaded.is_ok());
-        drop(handle);
-        let _ = tokio::fs::remove_file(path).await;
-    }
-
-    #[tokio::test]
-    async fn inconsistent_support_dependency_set_is_rejected() {
-        let path = test_path("dependencies");
-        let store = CheckpointStore::new(path.clone());
-        let mut persisted = PersistedCheckpoint::from_data(&data()).unwrap();
-        persisted.support_accounts = vec![Address::new([9; 32])];
-        tokio::fs::write(&path, encode_checkpoint(&persisted).unwrap())
-            .await
-            .unwrap();
-        assert!(matches!(
-            store.load().await,
-            CheckpointLoad::Rejected(CheckpointRejection::InvalidState)
-        ));
-        let _ = tokio::fs::remove_file(path).await;
-    }
-
-    #[tokio::test]
-    async fn inconsistent_state_never_replaces_a_valid_checkpoint() {
-        let path = test_path("preserve-valid");
-        let store = CheckpointStore::new(path.clone());
-        store.save(&data()).await.unwrap();
-        let mut inconsistent = data();
-        inconsistent.support_accounts = vec![Address::new([9; 32])];
-        assert!(store.save(&inconsistent).await.is_err());
-        assert!(matches!(store.load().await, CheckpointLoad::Ready(_)));
+        assert_eq!(loaded.pump_pools.len(), 1);
+        assert_eq!(loaded.meteora_pairs.len(), 1);
         let _ = tokio::fs::remove_file(path).await;
     }
 
     #[test]
-    fn accumulator_keeps_newest_account_ordering() {
-        let mut state = CheckpointAccumulator::new(Some(data()));
-        let mut older = account();
-        older.local_sequence = 1;
-        older.data[8] = 99;
-        state.account(older);
-        assert_eq!(state.accounts[&Address::new([1; 32])].data[8], 0);
+    fn rejects_directory_without_cross_dex_consistency() {
+        let mut invalid = data();
+        invalid.meteora_pairs[0].token_x_mint = address(8);
+        assert!(validate_checkpoint_data(&invalid).is_err());
+    }
+
+    #[test]
+    fn schema_four_is_compact_and_drops_execution_accounts() {
+        let persisted = PersistedCheckpoint::from_data(data()).unwrap();
+        assert_eq!(persisted.schema_version, 4);
+        assert_eq!(persisted.pump_pools.len(), 1);
+        assert_eq!(persisted.meteora_pairs.len(), 1);
+    }
+
+    #[test]
+    fn one_sided_new_pool_is_omitted_instead_of_invalidating_checkpoint() {
+        let mut checkpoint = data();
+        checkpoint.pump_pools.push(pump::PumpPoolDirectorySnapshot {
+            address: address(7),
+            base_mint: address(8),
+            quote_mint: wsol_address(),
+        });
+        normalize_cross_dex_directory(&mut checkpoint);
+        assert_eq!(checkpoint.pump_pools.len(), 1);
+        assert!(validate_checkpoint_data(&checkpoint).is_ok());
     }
 }

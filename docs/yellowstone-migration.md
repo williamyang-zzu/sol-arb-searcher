@@ -315,6 +315,25 @@ remains open. The failure is operational and fail-closed; it does not justify
 truncating account coverage, silently dropping initialized BinArrays, or moving
 the Program's quote/profit authority off-chain.
 
+### Post-G4 bounded warm-route materialization
+
+ADR-036 implements the reviewed scale correction. Cold start now stops after a
+compact cross-DEX relationship join. Checkpoint schema 4 stores that directory,
+Pump global state, and the committed slot; it omits mint owners, reserves,
+complete pair state, `BinArray`/bitmap accounts, and rolling metrics. Yellowstone
+observation proceeds independently while a bounded, concurrent materializer
+prepares only warm routes. Stale generations are discarded and route failures
+backfill within a hard bounded warm set.
+
+For each warm Token, the materializer fetches complete state only for referenced
+pools, reads both Meteora reserve token-account balances, filters an individual
+pool only when both balances are zero, and continues evaluating the Token's
+other pools. It then reuses ADR-032's full bidirectional drift-aware coverage
+planner for the selected pool. No off-chain quote, direction, fill, or profit
+decision was introduced. Workspace tests and strict Clippy pass; full-scale
+read-only mainnet observation is still required before closing the reopened
+operational acceptance gate.
+
 ## Probe command
 
 The endpoint must be supplied explicitly. Do not place a real authorization

@@ -1,0 +1,381 @@
+//! Bounded, on-demand preparation of execution accounts for warm candidates.
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::{anyhow, Context, Result};
+use arb_contracts::Address;
+use arb_protocol_adapters::{
+    meteora::{self, BinArraySnapshot, BitmapExtensionSnapshot, MeteoraPairSnapshot},
+    pump::{self, PumpPoolSnapshot},
+    token,
+};
+
+use crate::{
+    coverage::{self, CoveragePlan, CoveragePolicy},
+    rpc::RpcReconciler,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PairMaterializationRef {
+    pub address: Address,
+    pub swap_count_1m: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaterializationRequest {
+    pub target_mint: Address,
+    pub pump_pool: Address,
+    pub meteora_pairs: Vec<PairMaterializationRef>,
+    pub min_context_slot: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaterializedRoute {
+    pub target_mint: Address,
+    pub target_token_program: Address,
+    pub pump: PumpPoolSnapshot,
+    pub meteora_pair: MeteoraPairSnapshot,
+    pub reserve_x_amount: u64,
+    pub reserve_y_amount: u64,
+    pub bin_arrays: BTreeMap<i64, BinArraySnapshot>,
+    pub bitmap_extension: Option<BitmapExtensionSnapshot>,
+    pub coverage: CoveragePlan,
+    pub context_slot: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaterializationDiagnostics {
+    pub pair_references: usize,
+    pub incompatible_pairs: usize,
+    pub missing_reserve_accounts: usize,
+    pub zero_tvl_pairs: usize,
+    pub invalid_fee_pairs: usize,
+}
+
+#[derive(Debug)]
+pub struct MaterializationOutcome {
+    pub route: MaterializedRoute,
+    pub diagnostics: MaterializationDiagnostics,
+}
+
+/// Materializes one warm Token without performing a price or profit quote.
+///
+/// # Errors
+///
+/// Fails closed when relationships changed, public accounts are incomplete,
+/// all Meteora pools are unusable/zero-TVL, or complete bounded `BinArray`
+/// coverage cannot be assembled.
+#[allow(clippy::similar_names, clippy::too_many_lines)] // Keep the fail-closed staged fetch visible.
+pub async fn materialize(
+    rpc: &RpcReconciler,
+    request: &MaterializationRequest,
+    policy: CoveragePolicy,
+) -> Result<MaterializationOutcome> {
+    if request.meteora_pairs.is_empty() {
+        return Err(anyhow!("warm route has no Meteora pair reference"));
+    }
+    let mut context_slot = request.min_context_slot;
+    let (slot, pump_accounts) = rpc
+        .accounts(
+            vec![request.pump_pool],
+            Some(pump::POOL_PREFIX_LEN),
+            Some(request.min_context_slot),
+        )
+        .await?;
+    context_slot = context_slot.max(slot);
+    let pump = pump_accounts
+        .first()
+        .context("warm Pump pool account is missing")
+        .and_then(|account| pump::parse_pool(account).context("warm Pump pool is incompatible"))?;
+    if pump.address != request.pump_pool
+        || pump.base_mint != request.target_mint
+        || pump.quote_mint != wsol_address()
+    {
+        return Err(anyhow!("warm Pump relationship changed"));
+    }
+
+    let target_token_program = rpc
+        .account_owner(request.target_mint)
+        .await?
+        .context("warm target mint account is missing")?;
+    token::classify_owner(target_token_program)
+        .context("warm target mint uses an unsupported token program")?;
+
+    let pair_addresses: Vec<_> = request
+        .meteora_pairs
+        .iter()
+        .map(|pair| pair.address)
+        .collect();
+    let (slot, pair_accounts) = rpc
+        .accounts(
+            pair_addresses,
+            Some(meteora::LB_PAIR_PREFIX_LEN),
+            Some(request.min_context_slot),
+        )
+        .await?;
+    context_slot = context_slot.max(slot);
+    let mut diagnostics = MaterializationDiagnostics {
+        pair_references: request.meteora_pairs.len(),
+        ..MaterializationDiagnostics::default()
+    };
+    let activity: HashMap<_, _> = request
+        .meteora_pairs
+        .iter()
+        .map(|pair| (pair.address, pair.swap_count_1m))
+        .collect();
+    let mut pairs = Vec::new();
+    for account in &pair_accounts {
+        let Ok(pair) = meteora::parse_pair(account) else {
+            diagnostics.incompatible_pairs = diagnostics.incompatible_pairs.saturating_add(1);
+            continue;
+        };
+        if target_mint_for_pair(&pair) != Some(request.target_mint)
+            || !activity.contains_key(&pair.address)
+        {
+            diagnostics.incompatible_pairs = diagnostics.incompatible_pairs.saturating_add(1);
+            continue;
+        }
+        pairs.push(pair);
+    }
+
+    let reserve_addresses: Vec<_> = pairs
+        .iter()
+        .flat_map(|pair| [pair.reserve_x, pair.reserve_y])
+        .collect();
+    let (slot, reserve_accounts) = rpc
+        .accounts(
+            reserve_addresses,
+            Some(token::TOKEN_ACCOUNT_AMOUNT_PREFIX_LEN),
+            Some(request.min_context_slot),
+        )
+        .await?;
+    context_slot = context_slot.max(slot);
+    let reserve_accounts: HashMap<_, _> = reserve_accounts
+        .iter()
+        .map(|account| (account.address, account))
+        .collect();
+
+    let mut selectable = Vec::new();
+    for pair in pairs {
+        let Some(reserve_x) = reserve_accounts.get(&pair.reserve_x) else {
+            diagnostics.missing_reserve_accounts =
+                diagnostics.missing_reserve_accounts.saturating_add(1);
+            continue;
+        };
+        let Some(reserve_y) = reserve_accounts.get(&pair.reserve_y) else {
+            diagnostics.missing_reserve_accounts =
+                diagnostics.missing_reserve_accounts.saturating_add(1);
+            continue;
+        };
+        let (Ok(reserve_x_amount), Ok(reserve_y_amount)) = (
+            token::token_account_amount(reserve_x),
+            token::token_account_amount(reserve_y),
+        ) else {
+            diagnostics.missing_reserve_accounts =
+                diagnostics.missing_reserve_accounts.saturating_add(1);
+            continue;
+        };
+        // Zero TVL is a property of this pool, not of the Token. Keep trying
+        // the mint's remaining Meteora pools.
+        if pool_has_zero_tvl(reserve_x_amount, reserve_y_amount) {
+            diagnostics.zero_tvl_pairs = diagnostics.zero_tvl_pairs.saturating_add(1);
+            continue;
+        }
+        let Ok(fee_rate) = pair.fee_parameters.total_rate() else {
+            diagnostics.invalid_fee_pairs = diagnostics.invalid_fee_pairs.saturating_add(1);
+            continue;
+        };
+        selectable.push(SelectablePair {
+            swap_count_1m: activity.get(&pair.address).copied().unwrap_or_default(),
+            pair,
+            reserve_x_amount,
+            reserve_y_amount,
+            fee_rate,
+        });
+    }
+    let selected = select_best_pair(selectable)
+        .context("no non-zero-TVL compatible Meteora pool could be materialized")?;
+
+    let support_addresses = support_addresses(&selected.pair, policy);
+    let (slot, support_accounts) = rpc
+        .accounts(
+            support_addresses,
+            Some(meteora::SUPPORT_ACCOUNT_PREFIX_LEN),
+            Some(request.min_context_slot),
+        )
+        .await?;
+    context_slot = context_slot.max(slot);
+    let mut arrays = BTreeMap::new();
+    let mut bitmap_extension = None;
+    for account in &support_accounts {
+        if let Ok(array) = meteora::parse_bin_array(account) {
+            if array.lb_pair == selected.pair.address {
+                arrays.insert(array.index, array);
+            }
+        } else if let Ok(bitmap) = meteora::parse_bitmap_extension(account) {
+            if bitmap.lb_pair == selected.pair.address {
+                bitmap_extension = Some(bitmap);
+            }
+        }
+    }
+    let coverage = coverage::plan(&selected.pair, bitmap_extension.as_ref(), &arrays, policy)
+        .map_err(|error| anyhow!("warm Meteora coverage is incomplete: {error:?}"))?;
+    context_slot = context_slot.max(coverage.source_slot);
+
+    Ok(MaterializationOutcome {
+        route: MaterializedRoute {
+            target_mint: request.target_mint,
+            target_token_program,
+            pump,
+            meteora_pair: selected.pair,
+            reserve_x_amount: selected.reserve_x_amount,
+            reserve_y_amount: selected.reserve_y_amount,
+            bin_arrays: arrays,
+            bitmap_extension,
+            coverage,
+            context_slot,
+        },
+        diagnostics,
+    })
+}
+
+struct SelectablePair {
+    pair: MeteoraPairSnapshot,
+    reserve_x_amount: u64,
+    reserve_y_amount: u64,
+    fee_rate: u128,
+    swap_count_1m: u64,
+}
+
+fn pool_has_zero_tvl(first_reserve_amount: u64, second_reserve_amount: u64) -> bool {
+    first_reserve_amount == 0 && second_reserve_amount == 0
+}
+
+fn select_best_pair(pairs: Vec<SelectablePair>) -> Option<SelectablePair> {
+    pairs.into_iter().min_by(|left, right| {
+        left.fee_rate
+            .cmp(&right.fee_rate)
+            .then_with(|| right.swap_count_1m.cmp(&left.swap_count_1m))
+            .then_with(|| left.pair.address.cmp(&right.pair.address))
+    })
+}
+
+fn support_addresses(pair: &MeteoraPairSnapshot, policy: CoveragePolicy) -> Vec<Address> {
+    let mut addresses: Vec<_> = coverage::coverage_array_indices(pair.active_id, policy)
+        .into_iter()
+        .map(|index| meteora::bin_array_address(pair.address, index))
+        .collect();
+    if coverage::coverage_array_indices(pair.active_id, policy)
+        .iter()
+        .any(|index| !(-512..=511).contains(index))
+    {
+        addresses.push(meteora::bitmap_extension_address(pair.address));
+    }
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+fn target_mint_for_pair(pair: &MeteoraPairSnapshot) -> Option<Address> {
+    let wsol = wsol_address();
+    if pair.token_x_mint == wsol {
+        Some(pair.token_y_mint)
+    } else if pair.token_y_mint == wsol {
+        Some(pair.token_x_mint)
+    } else {
+        None
+    }
+}
+
+fn wsol_address() -> Address {
+    "So11111111111111111111111111111111111111112"
+        .parse()
+        .expect("hard-coded WSOL mint must be valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use arb_protocol_adapters::meteora::FeeParameters;
+
+    use super::*;
+
+    fn address(byte: u8) -> Address {
+        Address::new([byte; 32])
+    }
+
+    fn pair(address_byte: u8, fee: u16) -> MeteoraPairSnapshot {
+        MeteoraPairSnapshot {
+            address: address(address_byte),
+            slot: 1,
+            local_sequence: 0,
+            token_x_mint: address(9),
+            token_y_mint: wsol_address(),
+            reserve_x: address(address_byte.saturating_add(20)),
+            reserve_y: address(address_byte.saturating_add(30)),
+            oracle: address(address_byte.saturating_add(40)),
+            active_id: 0,
+            bitmap: [0; 16],
+            fee_parameters: FeeParameters {
+                bin_step: 1,
+                base_factor: fee,
+                base_fee_power_factor: 0,
+                variable_fee_control: 0,
+                volatility_accumulator: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn zero_tvl_is_pool_scoped_and_nonzero_alternative_wins() {
+        let zero = SelectablePair {
+            pair: pair(1, 1),
+            reserve_x_amount: 0,
+            reserve_y_amount: 0,
+            fee_rate: 1,
+            swap_count_1m: 10,
+        };
+        let live = SelectablePair {
+            pair: pair(2, 2),
+            reserve_x_amount: 1,
+            reserve_y_amount: 0,
+            fee_rate: 2,
+            swap_count_1m: 1,
+        };
+        let selectable: Vec<_> = [zero, live]
+            .into_iter()
+            .filter(|pair| !pool_has_zero_tvl(pair.reserve_x_amount, pair.reserve_y_amount))
+            .collect();
+        let selected = select_best_pair(selectable).unwrap();
+        assert_eq!(selected.pair.address, address(2));
+        assert!(pool_has_zero_tvl(0, 0));
+        assert!(!pool_has_zero_tvl(1, 0));
+        assert!(!pool_has_zero_tvl(0, 1));
+    }
+
+    #[test]
+    fn fee_precedes_activity_when_selecting_one_pool_per_token() {
+        let cheap = SelectablePair {
+            pair: pair(1, 1),
+            reserve_x_amount: 1,
+            reserve_y_amount: 1,
+            fee_rate: 10,
+            swap_count_1m: 1,
+        };
+        let active_but_expensive = SelectablePair {
+            pair: pair(2, 2),
+            reserve_x_amount: 1,
+            reserve_y_amount: 1,
+            fee_rate: 20,
+            swap_count_1m: 1_000,
+        };
+        let selected = select_best_pair(vec![active_but_expensive, cheap]).unwrap();
+        assert_eq!(selected.pair.address, address(1));
+    }
+
+    #[test]
+    fn support_plan_is_bounded_to_the_coverage_window() {
+        let pair = pair(1, 1);
+        let addresses = support_addresses(&pair, CoveragePolicy::default());
+        assert!(addresses.len() <= 4);
+    }
+}

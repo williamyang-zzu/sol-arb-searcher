@@ -205,13 +205,13 @@ to send a mainnet transaction. Detailed gates and evidence are in
 artifacts.
 
 Read-only revalidation on 2026-08-27 corrected an obsolete exact-size Pump
-pool filter that had reduced cold-start discovery to a legacy subset. Prefix-
-compatible discovery and the rolling candidate feed now work against the full
-observed directory, but eagerly materializing execution support for every
-joined route took roughly fourteen minutes and exceeded the current checkpoint
-size bound. Therefore full-scale cold-start/checkpoint operational acceptance
-is temporarily reopened. The next reviewed architecture step should keep the
-complete relationship directory separate from a bounded set of active,
-execution-ready routes and hydrate token owners, full Meteora state, and
-BinArray support only for that bounded set. This is a measured scalability
-limitation, not permission to weaken account coverage or publish partial state.
+pool filter and exposed the cost of eagerly materializing every joined route.
+ADR-036 now separates the complete compact relationship universe from a bounded
+warm execution set. Token owners, complete Pump/Meteora state, reserve balances,
+and `BinArray`/bitmap coverage are loaded asynchronously only for warm routes;
+checkpoint schema 4 persists only the compact directory and Pump global state.
+A Meteora pool whose two reserve balances are zero is excluded at pool scope,
+without excluding another viable pool for the same Token. Deterministic local
+tests and strict linting cover the new boundary; a full read-only mainnet scale
+observation remains the next operational acceptance gate. This is not permission
+to weaken account coverage or publish partially materialized state.

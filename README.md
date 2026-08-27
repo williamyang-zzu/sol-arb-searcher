@@ -41,21 +41,23 @@ deferred choices, and minimum verification requirements.
 1. `sol-arb-searcher` opens Yellowstone gRPC account, successful-transaction,
    and slot
    streams before taking discriminator-filtered Pump Pool and Meteora Pair
-   directory snapshots. It joins directories by mint, fetches only matched
-   routes' token owners and active BinArray/Bitmap support accounts, replays
+   directory snapshots. It joins directories by mint into a compact relationship
+   universe without hydrating execution accounts for every route, replays
    coalesced updates by `(slot, write_version)`, and publishes nothing until the
-   registry is synchronized. A compatible public-state checkpoint may instead
+   directory is synchronized. A compatible compact public-state checkpoint may instead
    resume through a provider-covered bounded `from_slot` interval; every unsafe
    or incomplete case falls back to the fenced full snapshot. WSS remains an
    explicit rollback transport. `SEARCHER_SNAPSHOT_RPC_URL` may isolate
    directory reads from ordinary RPC with no silent provider fallback. A
-   successful swaps are normalized into a separate bounded lane so transaction
+   Successful swaps are normalized into a separate bounded lane so transaction
    bursts cannot block authoritative account-state recovery. Standard WSS is
    not accepted by the production ranker because Anchor self-CPI event payloads
    are not guaranteed to appear in logs.
-2. It joins WSOL markets by target mint, keeps only supported token Programs,
-   derives relevant DLMM Bin Arrays, and maintains an immediately preceding
-   60-second Pump activity/price-movement window from successful swaps. After
+2. It maintains an immediately preceding 60-second Pump
+   activity/price-movement window from successful swaps. Only a bounded warm
+   candidate set resolves supported token Programs, complete pool/reserve state,
+   and drift-aware DLMM Bin Array coverage. A zero-liquidity Meteora pool is
+   excluded individually while other pools for the same token remain eligible. After
    warm-up, affected mints are reranked incrementally; each mint contributes
    one executable Pump/Meteora route, and an ordered set of at most ten current
    candidates is exposed over internal gRPC. This stage prepares account

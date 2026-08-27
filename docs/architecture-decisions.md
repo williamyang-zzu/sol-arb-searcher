@@ -503,7 +503,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-033: Keep provider filters stable and narrow support accounts locally
 
-- Status: accepted
+- Status: superseded by ADR-036 for cold-start and dynamic-support ownership
 - Decision: keep one Yellowstone wire subscription containing the five pinned
   Pump/Meteora discriminator filters for the lifetime of each connection. Use
   the canonical support dependency set as an in-process allow-list for BinArray
@@ -578,6 +578,44 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   aggregate count; an entirely incompatible directory fails closed. Removing
   the exact-size filter can increase snapshot response volume, but restores
   complete discovery without weakening layout checks.
+
+## ADR-036: Separate the complete market directory from bounded execution materialization
+
+- Status: accepted
+- Decision: cold start builds a compact `PumpSwap ∩ Meteora` relationship
+  universe containing only target mints and pool addresses. It does not fetch
+  every matched mint owner, complete pair account, reserve account, `BinArray`,
+  or bitmap extension. The rolling observation lane ranks this cheap universe;
+  only a bounded warm set is asynchronously materialized into execution-ready
+  routes. A materialization generation makes stale worker results inapplicable,
+  concurrency and retries are bounded, and cached dynamic routes may be reused
+  only while their slot freshness remains valid. The published candidate set
+  and its internal gRPC contract remain unchanged.
+- Decision: one warm Token may reference several Meteora pools. Materialization
+  validates every fetched relationship, reads both reserve token accounts, and
+  removes only a pool whose two reserve balances are both zero. A zero-liquidity
+  pool does not remove the Token or its other pools. Among remaining compatible
+  pools, fee is the primary route selector, with recent activity and address as
+  deterministic tie-breakers. Missing/malformed reserve state fails that pool
+  closed. Complete bidirectional drift-aware account coverage is then planned
+  only for the selected pool; over-budget or incomplete coverage is not sent.
+- Decision: checkpoint schema 4 stores the compact cross-DEX directory, Pump
+  global state, and committed slot. Execution materialization, reserve balances,
+  token owners, rolling metrics, and support accounts are not checkpointed.
+  Static protocol accounts continue through the real-time stream while the
+  local support allow-list contains only currently materialized routes.
+- Rationale: full-scale observation measured tens of thousands of joined routes,
+  while eagerly hydrating execution accounts required hundreds of thousands of
+  derived reads, delayed startup, and exceeded the checkpoint bound. Directory
+  discovery answers what markets exist; only currently active markets justify
+  execution-level RPC and memory cost.
+- Consequence: startup and gap recovery can synchronize the complete directory
+  without making the entire market immediately executable. Candidate
+  publication waits for both the rolling warm-up and a fresh, fully materialized
+  route. Materializer delay or failure cannot block Yellowstone ingestion and
+  causes route backfill or fail-closed suppression. This remains account
+  coverage—not off-chain price, direction, fill, profit, signing, or broadcast
+  logic; the Program retains those execution decisions.
 
 ## Decision update rule
 

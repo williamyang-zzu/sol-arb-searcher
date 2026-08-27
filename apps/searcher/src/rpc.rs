@@ -18,7 +18,6 @@ use solana_pubkey::Pubkey;
 
 const TOKEN_OWNER_BATCH_SIZE: usize = 100;
 const SUPPORT_ACCOUNT_BATCH_SIZE: usize = 100;
-const ACTIVE_ARRAY_DELTAS: [i64; 5] = [0, -1, 1, -2, 2];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReconciliationDiagnostics {
@@ -31,10 +30,9 @@ pub struct ReconciliationDiagnostics {
 }
 
 pub struct ReconciliationSnapshot {
-    pub accounts: Vec<AccountSnapshot>,
-    pub mint_owners: Vec<(Address, Address)>,
-    /// Meteora support accounts selected by the cold-start relationship join.
-    pub support_accounts: Vec<Address>,
+    pub pump_global: AccountSnapshot,
+    pub pump_pools: Vec<pump::PumpPoolDirectorySnapshot>,
+    pub meteora_pairs: Vec<meteora::MeteoraPairDirectorySnapshot>,
     pub context_slot: u64,
     pub diagnostics: ReconciliationDiagnostics,
 }
@@ -89,8 +87,9 @@ impl RpcReconciler {
         })
     }
 
-    /// Fetches the fixed state required before the live account stream can
-    /// incrementally assemble active markets.
+    /// Builds only the compact cross-DEX directory required before live
+    /// observation. Execution accounts are deliberately left for warm-set
+    /// materialization.
     ///
     /// # Errors
     ///
@@ -100,12 +99,15 @@ impl RpcReconciler {
         let mut stage_started = Instant::now();
         let fence_slot = self.snapshot_slot().await?;
         let global = pump_global_config_address();
-        let (global_slot, mut accounts) = self
+        let (global_slot, mut global_accounts) = self
             .snapshot_accounts(vec![global], None, Some(fence_slot))
             .await?;
-        if accounts.len() != 1 || pump::parse_global_config(&accounts[0]).is_err() {
+        if global_accounts.len() != 1 || pump::parse_global_config(&global_accounts[0]).is_err() {
             return Err(anyhow!("Pump global config is missing or incompatible"));
         }
+        let pump_global = global_accounts
+            .pop()
+            .ok_or_else(|| anyhow!("Pump global config is missing"))?;
         tracing::info!(
             elapsed_ms = elapsed_ms(stage_started),
             "snapshot stage completed: Pump global"
@@ -116,20 +118,18 @@ impl RpcReconciler {
             .program_accounts(
                 pump::program_id(),
                 pump::POOL_DISCRIMINATOR,
-                pump::POOL_PREFIX_LEN,
+                pump::POOL_DIRECTORY_PREFIX_LEN,
                 None,
                 fence_slot,
                 &[(pump::POOL_QUOTE_MINT_OFFSET, wsol_address())],
             )
             .await
             .map_err(|error| anyhow!("Pump WSOL pool directory snapshot failed: {error}"))?;
-        let mut compatible_pump_accounts = Vec::with_capacity(pump_accounts.len());
         let mut pump_pools = Vec::with_capacity(pump_accounts.len());
         let mut unsupported_pump_pools = 0_usize;
         for account in pump_accounts {
-            match pump::parse_pool(&account) {
+            match pump::parse_pool_directory(&account) {
                 Ok(pool) => {
-                    compatible_pump_accounts.push(account);
                     pump_pools.push(pool);
                 }
                 Err(_) => {
@@ -142,6 +142,7 @@ impl RpcReconciler {
                 "Pump WSOL pool directory contains no compatible account"
             ));
         }
+        let pump_pool_count = pump_pools.len();
         tracing::info!(
             elapsed_ms = elapsed_ms(stage_started),
             compatible_pump_pools = pump_pools.len(),
@@ -159,6 +160,7 @@ impl RpcReconciler {
             .map(meteora::parse_pair_directory)
             .collect::<std::result::Result<Vec<_>, _>>()
             .context("filtered Meteora pair snapshot is incompatible")?;
+        let meteora_pair_count = meteora_directory.len();
         tracing::info!(
             elapsed_ms = elapsed_ms(stage_started),
             meteora_wsol_pairs = meteora_directory.len(),
@@ -167,73 +169,69 @@ impl RpcReconciler {
         stage_started = Instant::now();
 
         let plan = build_bootstrap_plan(&pump_pools, &meteora_directory);
-        let (matched_pair_slot, matched_pair_accounts) = self
-            .snapshot_accounts(
-                plan.matched_pair_addresses.clone(),
-                Some(meteora::LB_PAIR_PREFIX_LEN),
-                Some(fence_slot),
-            )
-            .await?;
-        let meteora_pairs = matched_pair_accounts
-            .iter()
-            .map(meteora::parse_pair)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("matched Meteora pair snapshot is incompatible")?;
-        validate_matched_pairs(&plan, &meteora_pairs)?;
+        let targets: BTreeSet<_> = plan.target_mints.iter().copied().collect();
+        let matched_pairs: Vec<_> = meteora_directory
+            .into_iter()
+            .filter(|pair| {
+                target_mint_for_directory_pair(pair).is_some_and(|target| targets.contains(&target))
+            })
+            .collect();
+        let matched_pair_addresses: BTreeSet<_> =
+            plan.matched_pair_addresses.iter().copied().collect();
+        if matched_pairs.len() != matched_pair_addresses.len()
+            || matched_pairs
+                .iter()
+                .any(|pair| !matched_pair_addresses.contains(&pair.address))
+        {
+            return Err(anyhow!("matched Meteora directory join is incomplete"));
+        }
+        let matched_pumps: Vec<_> = pump_pools
+            .into_iter()
+            .filter(|pool| targets.contains(&pool.base_mint))
+            .collect();
         tracing::info!(
             elapsed_ms = elapsed_ms(stage_started),
             matched_mints = plan.target_mints.len(),
-            matched_pairs = meteora_pairs.len(),
+            matched_pairs = matched_pairs.len(),
             "snapshot stage completed: cross-DEX relationship join"
         );
-        stage_started = Instant::now();
-        let (owner_slot, mint_owners) = self
-            .snapshot_account_owners(plan.target_mints.clone(), Some(fence_slot))
-            .await?;
-        tracing::info!(
-            elapsed_ms = elapsed_ms(stage_started),
-            mint_owners = mint_owners.len(),
-            "snapshot stage completed: token owners"
-        );
-        stage_started = Instant::now();
-        let support_addresses = support_account_addresses(&meteora_pairs);
-        let support_account_count = support_addresses.len();
-        let (support_slot, support_accounts) = self
-            .snapshot_accounts(
-                support_addresses.clone(),
-                Some(meteora::SUPPORT_ACCOUNT_PREFIX_LEN),
-                Some(fence_slot),
-            )
-            .await?;
-        tracing::info!(
-            elapsed_ms = elapsed_ms(stage_started),
-            support_accounts = support_accounts.len(),
-            "snapshot stage completed: Meteora support accounts"
-        );
-
-        accounts.extend(compatible_pump_accounts);
-        accounts.extend(matched_pair_accounts);
-        accounts.extend(support_accounts);
-        let context_slot = global_slot
-            .max(pump_slot)
-            .max(meteora_directory_slot)
-            .max(matched_pair_slot)
-            .max(owner_slot)
-            .max(support_slot);
+        let context_slot = global_slot.max(pump_slot).max(meteora_directory_slot);
         Ok(ReconciliationSnapshot {
-            accounts,
-            mint_owners,
-            support_accounts: support_addresses,
+            pump_global,
+            pump_pools: matched_pumps,
+            meteora_pairs: matched_pairs,
             context_slot,
             diagnostics: ReconciliationDiagnostics {
-                pump_pools: pump_pools.len(),
+                pump_pools: pump_pool_count,
                 unsupported_pump_pools,
-                meteora_pairs: meteora_directory.len(),
+                meteora_pairs: meteora_pair_count,
                 matched_mints: plan.target_mints.len(),
                 matched_pairs: plan.matched_pair_addresses.len(),
-                support_accounts: support_account_count,
+                support_accounts: 0,
             },
         })
+    }
+
+    /// Fetches current account data behind an optional slot fence. This is the
+    /// bounded primitive used by warm-route materialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, context-fence, or malformed responses.
+    pub async fn accounts(
+        &self,
+        addresses: Vec<Address>,
+        prefix_len: Option<usize>,
+        min_context_slot: Option<u64>,
+    ) -> Result<(u64, Vec<AccountSnapshot>)> {
+        self.accounts_with(
+            &self.client,
+            &self.endpoint,
+            addresses,
+            prefix_len,
+            min_context_slot,
+        )
+        .await
     }
 
     /// Fetches and classifies the owner of one account.
@@ -308,20 +306,6 @@ impl RpcReconciler {
     ) -> Result<(u64, Vec<(Address, Address)>)> {
         self.account_owners_with(&self.client, &self.endpoint, addresses, min_context_slot)
             .await
-    }
-
-    async fn snapshot_account_owners(
-        &self,
-        addresses: Vec<Address>,
-        min_context_slot: Option<u64>,
-    ) -> Result<(u64, Vec<(Address, Address)>)> {
-        self.account_owners_with(
-            &self.snapshot_client,
-            &self.snapshot_endpoint,
-            addresses,
-            min_context_slot,
-        )
-        .await
     }
 
     async fn account_owners_with(
@@ -593,7 +577,7 @@ fn reqwest_error_class(error: &reqwest::Error) -> &'static str {
 }
 
 fn build_bootstrap_plan(
-    pump_pools: &[pump::PumpPoolSnapshot],
+    pump_pools: &[pump::PumpPoolDirectorySnapshot],
     meteora_pairs: &[meteora::MeteoraPairDirectorySnapshot],
 ) -> BootstrapPlan {
     let wsol = wsol_address();
@@ -623,28 +607,14 @@ fn build_bootstrap_plan(
     }
 }
 
-fn validate_matched_pairs(
-    plan: &BootstrapPlan,
-    pairs: &[meteora::MeteoraPairSnapshot],
-) -> Result<()> {
-    let expected: BTreeSet<_> = plan.matched_pair_addresses.iter().copied().collect();
-    let targets: BTreeSet<_> = plan.target_mints.iter().copied().collect();
-    if pairs.len() != expected.len() {
-        return Err(anyhow!("matched Meteora pair snapshot is incomplete"));
+fn target_mint_for_directory_pair(pair: &meteora::MeteoraPairDirectorySnapshot) -> Option<Address> {
+    if pair.token_x_mint == wsol_address() {
+        Some(pair.token_y_mint)
+    } else if pair.token_y_mint == wsol_address() {
+        Some(pair.token_x_mint)
+    } else {
+        None
     }
-    for pair in pairs {
-        let target = if pair.token_x_mint == wsol_address() {
-            pair.token_y_mint
-        } else if pair.token_y_mint == wsol_address() {
-            pair.token_x_mint
-        } else {
-            return Err(anyhow!("matched Meteora pair no longer contains WSOL"));
-        };
-        if !expected.contains(&pair.address) || !targets.contains(&target) {
-            return Err(anyhow!("matched Meteora pair relationship changed"));
-        }
-    }
-    Ok(())
 }
 
 fn merge_program_accounts(
@@ -661,21 +631,6 @@ fn merge_program_accounts(
         }
     }
     merged.into_values().collect()
-}
-
-fn support_account_addresses(pairs: &[meteora::MeteoraPairSnapshot]) -> Vec<Address> {
-    let mut addresses = BTreeSet::new();
-    for pair in pairs {
-        addresses.insert(meteora::bitmap_extension_address(pair.address));
-        let active_index = meteora::bin_array_index(pair.active_id);
-        for delta in ACTIVE_ARRAY_DELTAS {
-            addresses.insert(meteora::bin_array_address(
-                pair.address,
-                active_index.saturating_add(delta),
-            ));
-        }
-    }
-    addresses.into_iter().collect()
 }
 
 fn account_read_config(prefix_len: Option<usize>, min_context_slot: Option<u64>) -> Value {
@@ -896,78 +851,18 @@ mod tests {
             .parse()
             .unwrap();
         let target = Address::new([1; 32]);
-        let pump_pool = pump::PumpPoolSnapshot {
+        let pump_pool = pump::PumpPoolDirectorySnapshot {
             address: Address::new([2; 32]),
-            slot: 1,
-            local_sequence: 0,
             base_mint: target,
             quote_mint: wsol,
-            base_vault: Address::new([3; 32]),
-            quote_vault: Address::new([4; 32]),
-            coin_creator: Address::new([5; 32]),
-            is_cashback_coin: false,
-            virtual_quote_reserves: 1,
         };
         let directory_pair = meteora::MeteoraPairDirectorySnapshot {
             address: Address::new([6; 32]),
             token_x_mint: target,
             token_y_mint: wsol,
         };
-        let pair = meteora::MeteoraPairSnapshot {
-            address: directory_pair.address,
-            slot: 1,
-            local_sequence: 0,
-            token_x_mint: directory_pair.token_x_mint,
-            token_y_mint: directory_pair.token_y_mint,
-            reserve_x: Address::new([7; 32]),
-            reserve_y: Address::new([8; 32]),
-            oracle: Address::new([9; 32]),
-            active_id: 70,
-            bitmap: [0; 16],
-            fee_parameters: meteora::FeeParameters {
-                bin_step: 1,
-                base_factor: 1,
-                base_fee_power_factor: 0,
-                variable_fee_control: 0,
-                volatility_accumulator: 0,
-            },
-        };
-
         let plan = build_bootstrap_plan(&[pump_pool], &[directory_pair]);
         assert_eq!(plan.target_mints, vec![target]);
         assert_eq!(plan.matched_pair_addresses, vec![Address::new([6; 32])]);
-        validate_matched_pairs(&plan, std::slice::from_ref(&pair)).unwrap();
-        assert_eq!(support_account_addresses(&[pair]).len(), 6);
-    }
-
-    #[test]
-    fn matched_pair_validation_fails_closed_on_relationship_change() {
-        let target = Address::new([1; 32]);
-        let pair_address = Address::new([2; 32]);
-        let plan = BootstrapPlan {
-            target_mints: vec![target],
-            matched_pair_addresses: vec![pair_address],
-        };
-        let pair = meteora::MeteoraPairSnapshot {
-            address: pair_address,
-            slot: 1,
-            local_sequence: 0,
-            token_x_mint: target,
-            token_y_mint: Address::new([3; 32]),
-            reserve_x: Address::new([4; 32]),
-            reserve_y: Address::new([5; 32]),
-            oracle: Address::new([6; 32]),
-            active_id: 0,
-            bitmap: [0; 16],
-            fee_parameters: meteora::FeeParameters {
-                bin_step: 1,
-                base_factor: 1,
-                base_fee_power_factor: 0,
-                variable_fee_control: 0,
-                volatility_accumulator: 0,
-            },
-        };
-
-        assert!(validate_matched_pairs(&plan, &[pair]).is_err());
     }
 }

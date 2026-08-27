@@ -15,8 +15,10 @@ use arb_protocol_adapters::{
 
 use crate::{
     coverage::{self, CoverageError, CoveragePolicy, SUPPORT_ACCOUNT_ARRAY_RADIUS},
+    materializer::{MaterializationRequest, MaterializedRoute, PairMaterializationRef},
     rolling_metrics::{PumpMetrics, RollingMetrics},
     swap_observation::SwapObservation,
+    universe::MarketUniverse,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,11 +80,13 @@ pub struct PoolRegistry {
     health: RegistryHealth,
     latest_slot: u64,
     pump_global: Option<PumpGlobalSnapshot>,
+    universe: MarketUniverse,
     pump_pools: HashMap<Address, PumpPoolSnapshot>,
     meteora_pairs: HashMap<Address, MeteoraPairSnapshot>,
     bin_arrays: HashMap<Address, BTreeMap<i64, BinArraySnapshot>>,
     bitmap_extensions: HashMap<Address, BitmapExtensionSnapshot>,
     token_programs: HashMap<Address, Address>,
+    materialized_slots: HashMap<Address, u64>,
     rolling_metrics: RollingMetrics,
 }
 
@@ -109,11 +113,13 @@ impl PoolRegistry {
             health: RegistryHealth::Bootstrapping,
             latest_slot: 0,
             pump_global: None,
+            universe: MarketUniverse::default(),
             pump_pools: HashMap::new(),
             meteora_pairs: HashMap::new(),
             bin_arrays: HashMap::new(),
             bitmap_extensions: HashMap::new(),
             token_programs: HashMap::new(),
+            materialized_slots: HashMap::new(),
             rolling_metrics: RollingMetrics::new(started_at, minimum_pump_quote_amount),
         }
     }
@@ -132,6 +138,11 @@ impl PoolRegistry {
         self.health = health;
     }
 
+    #[must_use]
+    pub fn health(&self) -> RegistryHealth {
+        self.health
+    }
+
     pub fn observe_slot(&mut self, slot: u64) {
         self.latest_slot = self.latest_slot.max(slot);
     }
@@ -144,6 +155,21 @@ impl PoolRegistry {
         {
             self.pump_global = Some(snapshot);
         }
+    }
+
+    pub fn replace_universe(&mut self, universe: MarketUniverse) {
+        self.universe = universe;
+        self.pump_pools.clear();
+        self.meteora_pairs.clear();
+        self.bin_arrays.clear();
+        self.bitmap_extensions.clear();
+        self.token_programs.clear();
+        self.materialized_slots.clear();
+    }
+
+    #[must_use]
+    pub fn universe(&self) -> &MarketUniverse {
+        &self.universe
     }
 
     pub fn set_token_program(&mut self, mint: Address, program: Address) {
@@ -189,14 +215,15 @@ impl PoolRegistry {
     }
 
     fn target_mint_for_pool(&self, pool: Address) -> Option<Address> {
-        self.pump_pools
-            .get(&pool)
-            .map(|snapshot| snapshot.base_mint)
-            .or_else(|| self.target_mint_for_meteora_pair(pool))
+        self.universe.target_for_pool(pool)
     }
 
     pub fn upsert_pump(&mut self, snapshot: PumpPoolSnapshot, _now_ms: u64) {
         self.observe_slot(snapshot.slot);
+        if snapshot.quote_mint == wsol_address() {
+            self.universe
+                .insert_pump(snapshot.address, snapshot.base_mint);
+        }
         let replace = self
             .pump_pools
             .get(&snapshot.address)
@@ -208,8 +235,25 @@ impl PoolRegistry {
         }
     }
 
+    /// Applies a live static-account update without promoting a cold universe
+    /// route into execution state.
+    pub fn observe_pump_snapshot(&mut self, snapshot: PumpPoolSnapshot, now_ms: u64) {
+        let is_materialized = self.pump_pools.contains_key(&snapshot.address);
+        self.observe_slot(snapshot.slot);
+        if snapshot.quote_mint == wsol_address() {
+            self.universe
+                .insert_pump(snapshot.address, snapshot.base_mint);
+        }
+        if is_materialized {
+            self.upsert_pump(snapshot, now_ms);
+        }
+    }
+
     pub fn upsert_meteora(&mut self, snapshot: MeteoraPairSnapshot, _now_ms: u64) {
         self.observe_slot(snapshot.slot);
+        if let Some(target) = target_mint_for_pair(&snapshot) {
+            self.universe.insert_meteora(snapshot.address, target);
+        }
         let replace = self
             .meteora_pairs
             .get(&snapshot.address)
@@ -218,6 +262,19 @@ impl PoolRegistry {
             });
         if replace {
             self.meteora_pairs.insert(snapshot.address, snapshot);
+        }
+    }
+
+    /// Applies a live pair update only to an already materialized route while
+    /// keeping the compact relationship directory current for all pairs.
+    pub fn observe_meteora_snapshot(&mut self, snapshot: MeteoraPairSnapshot, now_ms: u64) {
+        let is_materialized = self.meteora_pairs.contains_key(&snapshot.address);
+        self.observe_slot(snapshot.slot);
+        if let Some(target) = target_mint_for_pair(&snapshot) {
+            self.universe.insert_meteora(snapshot.address, target);
+        }
+        if is_materialized {
+            self.upsert_meteora(snapshot, now_ms);
         }
     }
 
@@ -256,6 +313,153 @@ impl PoolRegistry {
             .retain(|_, bitmap| addresses.contains(&bitmap.address));
     }
 
+    #[must_use]
+    pub fn materialization_request(&self, target: Address) -> Option<MaterializationRequest> {
+        let entry = self.universe.entry(target)?;
+        let pump_pool = entry.pump_pools.iter().copied().max_by(|left, right| {
+            compare_primary_pump(
+                self.rolling_metrics.pump(*left),
+                *left,
+                self.rolling_metrics.pump(*right),
+                *right,
+            )
+        })?;
+        let meteora_pairs = entry
+            .meteora_pairs
+            .iter()
+            .map(|address| PairMaterializationRef {
+                address: *address,
+                swap_count_1m: self.rolling_metrics.meteora_swap_count(*address),
+            })
+            .collect();
+        Some(MaterializationRequest {
+            target_mint: target,
+            pump_pool,
+            meteora_pairs,
+            min_context_slot: self.latest_slot,
+        })
+    }
+
+    pub fn apply_materialized_route(&mut self, route: MaterializedRoute) -> bool {
+        let Some(entry) = self.universe.entry(route.target_mint) else {
+            return false;
+        };
+        if !entry.pump_pools.contains(&route.pump.address)
+            || !entry.meteora_pairs.contains(&route.meteora_pair.address)
+            || target_mint_for_pair(&route.meteora_pair) != Some(route.target_mint)
+        {
+            return false;
+        }
+        self.evict_materialized_target(route.target_mint);
+        self.observe_slot(route.context_slot);
+        self.set_token_program(route.target_mint, route.target_token_program);
+        self.materialized_slots
+            .insert(route.target_mint, route.context_slot);
+        self.upsert_pump(route.pump, 0);
+        let pair_address = route.meteora_pair.address;
+        self.upsert_meteora(route.meteora_pair, 0);
+        self.bin_arrays.insert(pair_address, route.bin_arrays);
+        if let Some(bitmap) = route.bitmap_extension {
+            self.bitmap_extensions.insert(pair_address, bitmap);
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn is_materialized(&self, target: Address) -> bool {
+        self.token_programs.contains_key(&target)
+            && self
+                .pump_pools
+                .values()
+                .any(|pool| pool.base_mint == target)
+            && self
+                .meteora_pairs
+                .values()
+                .any(|pair| target_mint_for_pair(pair) == Some(target))
+    }
+
+    #[must_use]
+    pub fn is_materialized_pair(&self, pair: Address) -> bool {
+        self.meteora_pairs.contains_key(&pair)
+    }
+
+    pub fn retain_materialized_targets(&mut self, targets: &BTreeSet<Address>) {
+        let removed: Vec<_> = self
+            .token_programs
+            .keys()
+            .filter(|target| !targets.contains(target))
+            .copied()
+            .collect();
+        for target in removed {
+            self.evict_materialized_target(target);
+        }
+    }
+
+    pub fn evict_materialized_target(&mut self, target: Address) {
+        self.pump_pools.retain(|_, pool| pool.base_mint != target);
+        let removed_pairs: BTreeSet<_> = self
+            .meteora_pairs
+            .iter()
+            .filter_map(|(address, pair)| {
+                (target_mint_for_pair(pair) == Some(target)).then_some(*address)
+            })
+            .collect();
+        self.meteora_pairs
+            .retain(|address, _| !removed_pairs.contains(address));
+        self.bin_arrays
+            .retain(|address, _| !removed_pairs.contains(address));
+        self.bitmap_extensions
+            .retain(|address, _| !removed_pairs.contains(address));
+        self.token_programs.remove(&target);
+        self.materialized_slots.remove(&target);
+    }
+
+    /// Returns the cheap observation ranking used to form the warm set. No
+    /// execution accounts or fee state participate in this ordering.
+    #[must_use]
+    pub fn warm_targets(
+        &self,
+        min_swaps: u64,
+        min_amplitude_bps: u32,
+        volatility_bucket_bps: [u32; 4],
+        limit: usize,
+    ) -> Vec<Address> {
+        let mut targets: Vec<_> = self
+            .universe
+            .entries()
+            .filter_map(|entry| {
+                let metrics = entry
+                    .pump_pools
+                    .iter()
+                    .map(|pool| self.rolling_metrics.pump(*pool))
+                    .max_by(|left, right| {
+                        left.swap_count
+                            .cmp(&right.swap_count)
+                            .then_with(|| left.amplitude_bps.cmp(&right.amplitude_bps))
+                    })?;
+                (metrics.swap_count >= min_swaps && metrics.amplitude_bps >= min_amplitude_bps)
+                    .then_some(WarmRank {
+                        mint: entry.mint,
+                        bucket: u8::try_from(
+                            volatility_bucket_bps
+                                .iter()
+                                .take_while(|boundary| metrics.amplitude_bps >= **boundary)
+                                .count(),
+                        )
+                        .unwrap_or(u8::MAX),
+                        swap_count: metrics.swap_count,
+                        amplitude_bps: metrics.amplitude_bps,
+                    })
+            })
+            .collect();
+        targets.sort_unstable_by(|left, right| right.cmp(left));
+        targets
+            .into_iter()
+            .take(limit)
+            .map(|rank| rank.mint)
+            .collect()
+    }
+
     /// Builds executable candidates from synchronized supported pool state.
     ///
     /// # Panics
@@ -285,8 +489,7 @@ impl PoolRegistry {
     /// Resolves the target mint for a tracked WSOL Meteora pair.
     #[must_use]
     pub fn target_mint_for_meteora_pair(&self, pair: Address) -> Option<Address> {
-        let pair = self.meteora_pairs.get(&pair)?;
-        target_mint_for_pair(pair)
+        self.universe.target_for_pool(pair)
     }
 
     /// Derives the exact Meteora support-account set for currently joined
@@ -470,7 +673,11 @@ impl PoolRegistry {
                     pump_pool: pump.address,
                     meteora_pool: route.pair.address,
                 },
-                source_slot: self.latest_slot,
+                source_slot: self
+                    .materialized_slots
+                    .get(&target)
+                    .copied()
+                    .unwrap_or(self.latest_slot),
                 pump_fee_bps: global.fees.total_bps(),
                 meteora_fee_bps: route.fee_bps,
                 meteora_fee_rate: route.fee_rate,
@@ -497,9 +704,9 @@ impl PoolRegistry {
             health: self.health,
             latest_slot: self.latest_slot,
             pump_global_present: self.pump_global.is_some(),
-            pump_pools: self.pump_pools.len(),
+            pump_pools: self.universe.pump_pool_count(),
             pump_wsol_pools: 0,
-            meteora_pairs: self.meteora_pairs.len(),
+            meteora_pairs: self.universe.meteora_pair_count(),
             meteora_wsol_pairs: 0,
             bin_array_pairs: self.bin_arrays.len(),
             bin_arrays: self.bin_arrays.values().map(BTreeMap::len).sum(),
@@ -558,6 +765,15 @@ struct SelectedMeteoraRoute {
     swap_count: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct WarmRank {
+    bucket: u8,
+    swap_count: u64,
+    amplitude_bps: u32,
+    // Reverse stable tie-break in `warm_targets` by sorting descending.
+    mint: Address,
+}
+
 impl SelectedMeteoraRoute {
     fn is_better_than(&self, other: &Self) -> bool {
         self.fee_rate < other.fee_rate
@@ -612,7 +828,7 @@ fn target_mint_for_pair(pair: &MeteoraPairSnapshot) -> Option<Address> {
 
 #[cfg(test)]
 mod tests {
-    use arb_protocol_adapters::meteora::FeeParameters;
+    use arb_protocol_adapters::{meteora::FeeParameters, pump};
 
     use super::*;
 
@@ -948,5 +1164,62 @@ mod tests {
         assert_eq!(candidates[0].key.pump_pool, address(30));
         assert_eq!(candidates[0].pump_swap_count_1m, 2);
         assert_eq!(candidates[0].pump_amplitude_1m_bps, 1_000);
+    }
+
+    #[test]
+    fn warm_set_ranks_complete_universe_by_pump_observations_only() {
+        let wsol = wsol_address();
+        let first_target = address(40);
+        let second_target = address(41);
+        let first_pool = address(42);
+        let second_pool = address(43);
+        let pumps = vec![
+            pump::PumpPoolDirectorySnapshot {
+                address: first_pool,
+                base_mint: first_target,
+                quote_mint: wsol,
+            },
+            pump::PumpPoolDirectorySnapshot {
+                address: second_pool,
+                base_mint: second_target,
+                quote_mint: wsol,
+            },
+        ];
+        let pairs = vec![
+            meteora::MeteoraPairDirectorySnapshot {
+                address: address(44),
+                token_x_mint: first_target,
+                token_y_mint: wsol,
+            },
+            meteora::MeteoraPairDirectorySnapshot {
+                address: address(45),
+                token_x_mint: second_target,
+                token_y_mint: wsol,
+            },
+        ];
+        let now = Instant::now();
+        let mut registry = PoolRegistry::new_with_metrics(CoveragePolicy::default(), 0, now);
+        registry.replace_universe(MarketUniverse::from_directories(&pumps, &pairs, wsol));
+        for (pool, target_offset, swaps) in
+            [(first_pool, 0_u64, 3_u64), (second_pool, 1_u64, 2_u64)]
+        {
+            for sequence in 0..swaps {
+                registry.observe_swap(
+                    SwapObservation::Pump {
+                        slot: 1,
+                        signature: format!("{target_offset}-{sequence}"),
+                        pool,
+                        pool_base_token_reserves: 100,
+                        pool_quote_token_reserves: 100 + sequence * 10,
+                        user_quote_amount: 1,
+                    },
+                    now,
+                );
+            }
+        }
+        assert_eq!(
+            registry.warm_targets(1, 0, [200, 500, 1_000, 2_000], 2),
+            vec![first_target, second_target]
+        );
     }
 }
