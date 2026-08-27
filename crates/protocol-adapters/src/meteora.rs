@@ -11,6 +11,8 @@ use crate::AccountSnapshot;
 pub const LB_PAIR_DISCRIMINATOR: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 pub const BIN_ARRAY_DISCRIMINATOR: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
 pub const BITMAP_EXTENSION_DISCRIMINATOR: [u8; 8] = [80, 111, 124, 113, 55, 237, 18, 5];
+pub const SWAP_EVENT_DISCRIMINATOR: [u8; 8] = [81, 108, 227, 190, 205, 208, 10, 196];
+pub const SWAP2_EVENT_DISCRIMINATOR: [u8; 8] = [46, 116, 82, 215, 148, 27, 84, 77];
 pub const LB_PAIR_PREFIX_LEN: usize = 712;
 pub const LB_PAIR_DIRECTORY_PREFIX_LEN: usize = LB_PAIR_TOKEN_Y_OFFSET + 32;
 pub const BIN_ARRAY_PREFIX_LEN: usize = 56;
@@ -174,6 +176,37 @@ pub struct BitmapExtensionSnapshot {
     pub lb_pair: Address,
     pub positive_bitmap: [[u64; BITMAP_EXTENSION_WORDS_PER_CHUNK]; BITMAP_EXTENSION_CHUNKS],
     pub negative_bitmap: [[u64; BITMAP_EXTENSION_WORDS_PER_CHUNK]; BITMAP_EXTENSION_CHUNKS],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MeteoraSwapKind {
+    Swap,
+    Swap2,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MeteoraSwapEvent {
+    pub kind: MeteoraSwapKind,
+    pub lb_pair: Address,
+}
+
+/// Decodes the identity prefix shared by the pinned Meteora swap events.
+///
+/// Returning `Ok(None)` means the bytes belong to another Anchor event.
+///
+/// # Errors
+///
+/// Returns [`MeteoraDecodeError::DataTooShort`] when a matching event is truncated.
+pub fn parse_swap_event(data: &[u8]) -> Result<Option<MeteoraSwapEvent>, MeteoraDecodeError> {
+    let kind = match data.get(..8) {
+        Some(discriminator) if discriminator == SWAP_EVENT_DISCRIMINATOR => MeteoraSwapKind::Swap,
+        Some(discriminator) if discriminator == SWAP2_EVENT_DISCRIMINATOR => MeteoraSwapKind::Swap2,
+        _ => return Ok(None),
+    };
+    Ok(Some(MeteoraSwapEvent {
+        kind,
+        lb_pair: read_address(data, 8)?,
+    }))
 }
 
 /// Decodes the pinned DLMM pair layout.
@@ -455,6 +488,25 @@ mod tests {
         let parsed = parse_bin_array(&account(data)).expect("fixture must parse");
         assert_eq!(parsed.index, -7);
         assert_eq!(parsed.lb_pair, Address::new([4; 32]));
+    }
+
+    #[test]
+    fn parses_both_swap_event_prefixes() {
+        for (discriminator, expected_kind) in [
+            (SWAP_EVENT_DISCRIMINATOR, MeteoraSwapKind::Swap),
+            (SWAP2_EVENT_DISCRIMINATOR, MeteoraSwapKind::Swap2),
+        ] {
+            let mut data = vec![0; 40];
+            data[..8].copy_from_slice(&discriminator);
+            data[8..40].copy_from_slice(&[7; 32]);
+            assert_eq!(
+                parse_swap_event(&data).unwrap(),
+                Some(MeteoraSwapEvent {
+                    kind: expected_kind,
+                    lb_pair: Address::new([7; 32]),
+                })
+            );
+        }
     }
 
     #[test]

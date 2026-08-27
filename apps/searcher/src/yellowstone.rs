@@ -21,11 +21,15 @@ use yellowstone_grpc_proto::prelude::{
     subscribe_update::UpdateOneof, CommitmentLevel, SlotStatus, SubscribeRequest,
     SubscribeRequestAccountsDataSlice, SubscribeRequestFilterAccounts,
     SubscribeRequestFilterAccountsFilter, SubscribeRequestFilterAccountsFilterMemcmp,
-    SubscribeRequestFilterSlots, SubscribeRequestPing, SubscribeUpdateAccount,
+    SubscribeRequestFilterSlots, SubscribeRequestFilterTransactions, SubscribeRequestPing,
+    SubscribeUpdateAccount, SubscribeUpdateTransaction,
 };
 
 use crate::ingestion::{
     ChainEvent, ContinuityFailure, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan,
+};
+use crate::swap_observation::{
+    coalesce_swap_observations, decode_successful_swap_logs, decode_swap_cpi_event, SwapObservation,
 };
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -162,9 +166,11 @@ impl YellowstoneSource {
     }
 
     #[allow(clippy::too_many_lines)] // Keep one connection's replay and stream state transitions together.
+    #[allow(clippy::too_many_arguments)] // Mirrors independently bounded source/control lanes.
     async fn run_connection(
         &self,
         events: &mpsc::Sender<ChainEvent>,
+        swaps: &mpsc::Sender<SwapObservation>,
         slots: &watch::Sender<u64>,
         ready: &watch::Sender<bool>,
         subscriptions: &mut watch::Receiver<SubscriptionPlan>,
@@ -290,6 +296,11 @@ impl YellowstoneSource {
                                 try_emit(events, ChainEvent::Account(account))?;
                             }
                         }
+                        Some(UpdateOneof::Transaction(transaction)) => {
+                            for observation in normalize_transaction(&transaction)? {
+                                try_emit_swap(swaps, observation)?;
+                            }
+                        }
                         Some(UpdateOneof::Slot(slot)) => {
                             if let Some(failure) = slot_continuity_failure(slot.status) {
                                 try_emit(
@@ -324,8 +335,6 @@ impl YellowstoneSource {
                                 .await
                                 .context("Yellowstone ping response failed")?;
                         }
-                        // Program-wide transaction feeds are intentionally not part of the
-                        // state queue until a route-aware, independently bounded consumer exists.
                         Some(_) | None => {}
                     }
                 }
@@ -358,6 +367,7 @@ impl RealtimeSource for YellowstoneSource {
     async fn run(
         &self,
         events: mpsc::Sender<ChainEvent>,
+        swaps: mpsc::Sender<SwapObservation>,
         slots: watch::Sender<u64>,
         ready: watch::Sender<bool>,
         mut subscriptions: watch::Receiver<SubscriptionPlan>,
@@ -371,6 +381,7 @@ impl RealtimeSource for YellowstoneSource {
             if let Err(error) = self
                 .run_connection(
                     &events,
+                    &swaps,
                     &slots,
                     &ready,
                     &mut subscriptions,
@@ -472,7 +483,10 @@ fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
                 interslot_updates: Some(false),
             },
         )]),
-        transactions: HashMap::new(),
+        transactions: HashMap::from([
+            transaction_subscription("pump_swaps", pump::program_id()),
+            transaction_subscription("meteora_swaps", meteora::program_id()),
+        ]),
         transactions_status: HashMap::new(),
         blocks: HashMap::new(),
         blocks_meta: HashMap::new(),
@@ -485,6 +499,23 @@ fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
         ping: None,
         from_slot,
     }
+}
+
+fn transaction_subscription(
+    name: &str,
+    program: Address,
+) -> (String, SubscribeRequestFilterTransactions) {
+    (
+        name.to_owned(),
+        SubscribeRequestFilterTransactions {
+            vote: Some(false),
+            failed: Some(false),
+            signature: None,
+            account_include: vec![program.to_string()],
+            account_exclude: Vec::new(),
+            account_required: Vec::new(),
+        },
+    )
 }
 
 fn account_subscription(
@@ -540,45 +571,59 @@ pub(crate) fn normalize_account(update: SubscribeUpdateAccount) -> Result<Accoun
     })
 }
 
-#[cfg(test)]
-fn normalize_transaction(
-    filters: &[String],
-    update: &yellowstone_grpc_proto::prelude::SubscribeUpdateTransaction,
-) -> Result<Vec<ChainEvent>> {
+fn normalize_transaction(update: &SubscribeUpdateTransaction) -> Result<Vec<SwapObservation>> {
     let info = update
         .transaction
         .as_ref()
         .ok_or_else(|| anyhow!("Yellowstone transaction update is missing transaction data"))?;
+    let Some(meta) = info.meta.as_ref() else {
+        return Ok(Vec::new());
+    };
+    if meta.err.is_some() {
+        return Ok(Vec::new());
+    }
     let signature = bs58::encode(&info.signature).into_string();
-    let message = info
+    let mut observations = if meta.log_messages_none {
+        Vec::new()
+    } else {
+        decode_successful_swap_logs(update.slot, &signature, &meta.log_messages)?
+    };
+    let Some(message) = info
         .transaction
         .as_ref()
-        .and_then(|transaction| transaction.message.as_ref());
-    let has_program = |program: Address, filter: &str| {
-        filters.iter().any(|value| value == filter)
-            || message.is_some_and(|message| {
-                message
-                    .account_keys
-                    .iter()
-                    .any(|key| key.as_slice() == program.to_bytes())
-            })
+        .and_then(|transaction| transaction.message.as_ref())
+    else {
+        return Ok(observations);
     };
-    let mut events = Vec::with_capacity(2);
-    if has_program(pump::program_id(), "pump_activity") {
-        events.push(ChainEvent::Activity {
-            slot: update.slot,
-            signature: signature.clone(),
-            program: pump::program_id(),
-        });
+    let account_keys: Vec<&[u8]> = message
+        .account_keys
+        .iter()
+        .chain(&meta.loaded_writable_addresses)
+        .chain(&meta.loaded_readonly_addresses)
+        .map(Vec::as_slice)
+        .collect();
+    for group in &meta.inner_instructions {
+        for instruction in &group.instructions {
+            let Ok(program_index) = usize::try_from(instruction.program_id_index) else {
+                continue;
+            };
+            let Some(program_bytes) = account_keys.get(program_index) else {
+                continue;
+            };
+            let Ok(program_bytes) = <[u8; 32]>::try_from(*program_bytes) else {
+                continue;
+            };
+            if let Some(observation) = decode_swap_cpi_event(
+                update.slot,
+                &signature,
+                Address::new(program_bytes),
+                &instruction.data,
+            )? {
+                observations.push(observation);
+            }
+        }
     }
-    if has_program(meteora::program_id(), "meteora_activity") {
-        events.push(ChainEvent::Activity {
-            slot: update.slot,
-            signature,
-            program: meteora::program_id(),
-        });
-    }
-    Ok(events)
+    Ok(coalesce_swap_observations(observations))
 }
 
 fn parse_address(bytes: &[u8], field: &str) -> Result<Address> {
@@ -595,10 +640,17 @@ fn try_emit(sender: &mpsc::Sender<ChainEvent>, event: ChainEvent) -> Result<()> 
     })
 }
 
+fn try_emit_swap(sender: &mpsc::Sender<SwapObservation>, event: SwapObservation) -> Result<()> {
+    sender.try_send(event).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => anyhow!("normalized swap queue overflow"),
+        mpsc::error::TrySendError::Closed(_) => anyhow!("normalized swap receiver closed"),
+    })
+}
+
 fn classify_error(error: &anyhow::Error) -> &'static str {
     match error.root_cause().to_string().as_str() {
-        "normalized event queue overflow" => "queue_overflow",
-        "normalized event receiver closed" => "receiver_closed",
+        "normalized event queue overflow" | "normalized swap queue overflow" => "queue_overflow",
+        "normalized event receiver closed" | "normalized swap receiver closed" => "receiver_closed",
         _ => "transport_or_protocol",
     }
 }
@@ -618,16 +670,22 @@ fn continuity_failure_for_error(error: &anyhow::Error) -> ContinuityFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use yellowstone_grpc_proto::prelude::{
-        Message, SubscribeUpdateAccountInfo, SubscribeUpdateTransaction,
-        SubscribeUpdateTransactionInfo, Transaction,
+        InnerInstruction, InnerInstructions, Message, SubscribeUpdateAccountInfo,
+        SubscribeUpdateTransaction, SubscribeUpdateTransactionInfo, Transaction, TransactionError,
+        TransactionStatusMeta,
     };
 
     #[test]
     fn builds_pinned_static_subscription() {
         let request = subscription_request(None);
         assert_eq!(request.accounts.len(), 5);
-        assert!(request.transactions.is_empty());
+        assert_eq!(request.transactions.len(), 2);
+        assert_eq!(
+            request.transactions["pump_swaps"].account_include,
+            vec![pump::program_id().to_string()]
+        );
         assert_eq!(request.slots.len(), 1);
         assert_eq!(
             request.accounts_data_slice[0].length,
@@ -783,7 +841,49 @@ mod tests {
     }
 
     #[test]
-    fn detects_activity_from_transaction_message_without_filter_labels() {
+    fn decodes_successful_swap_from_transaction_logs() {
+        let pool = Address::new([7; 32]);
+        let mut event = vec![0; 40];
+        event[..8].copy_from_slice(&meteora::SWAP_EVENT_DISCRIMINATOR);
+        event[8..40].copy_from_slice(&pool.to_bytes());
+        let update = SubscribeUpdateTransaction {
+            transaction: Some(SubscribeUpdateTransactionInfo {
+                signature: vec![9; 64],
+                is_vote: false,
+                transaction: None,
+                meta: Some(TransactionStatusMeta {
+                    log_messages: vec![
+                        format!("Program {} invoke [1]", meteora::program_id()),
+                        format!(
+                            "Program data: {}",
+                            base64::engine::general_purpose::STANDARD.encode(event)
+                        ),
+                        format!("Program {} success", meteora::program_id()),
+                    ],
+                    ..TransactionStatusMeta::default()
+                }),
+                index: 0,
+            }),
+            slot: 99,
+        };
+        let events = normalize_transaction(&update).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            SwapObservation::Meteora { slot: 99, pool: observed, .. } if *observed == pool
+        ));
+    }
+
+    #[test]
+    fn decodes_anchor_self_cpi_swap_from_inner_instruction_data() {
+        let pool = Address::new([7; 32]);
+        let mut event = vec![0; 40];
+        event[..8].copy_from_slice(&meteora::SWAP2_EVENT_DISCRIMINATOR);
+        event[8..40].copy_from_slice(&pool.to_bytes());
+        let instruction_data: Vec<_> = crate::swap_observation::ANCHOR_EVENT_CPI_TAG
+            .into_iter()
+            .chain(event)
+            .collect();
         let update = SubscribeUpdateTransaction {
             transaction: Some(SubscribeUpdateTransactionInfo {
                 signature: vec![9; 64],
@@ -792,24 +892,57 @@ mod tests {
                     signatures: Vec::new(),
                     message: Some(Message {
                         header: None,
-                        account_keys: vec![meteora::program_id().to_bytes().to_vec()],
+                        account_keys: vec![Address::new([1; 32]).to_bytes().to_vec()],
                         recent_blockhash: Vec::new(),
                         instructions: Vec::new(),
-                        versioned: false,
+                        versioned: true,
                         address_table_lookups: Vec::new(),
                     }),
                 }),
-                meta: None,
+                meta: Some(TransactionStatusMeta {
+                    log_messages_none: true,
+                    inner_instructions: vec![InnerInstructions {
+                        index: 0,
+                        instructions: vec![InnerInstruction {
+                            // Static keys are followed by loaded writable keys.
+                            program_id_index: 1,
+                            accounts: Vec::new(),
+                            data: instruction_data,
+                            stack_height: Some(2),
+                        }],
+                    }],
+                    loaded_writable_addresses: vec![meteora::program_id().to_bytes().to_vec()],
+                    ..TransactionStatusMeta::default()
+                }),
                 index: 0,
             }),
             slot: 99,
         };
-        let events = normalize_transaction(&[], &update).unwrap();
+        let events = normalize_transaction(&update).unwrap();
         assert_eq!(events.len(), 1);
         assert!(matches!(
             &events[0],
-            ChainEvent::Activity { slot: 99, program, .. } if *program == meteora::program_id()
+            SwapObservation::Meteora { slot: 99, pool: observed, .. } if *observed == pool
         ));
+    }
+
+    #[test]
+    fn failed_transaction_never_produces_swap_observations() {
+        let update = SubscribeUpdateTransaction {
+            transaction: Some(SubscribeUpdateTransactionInfo {
+                signature: vec![9; 64],
+                is_vote: false,
+                transaction: None,
+                meta: Some(TransactionStatusMeta {
+                    err: Some(TransactionError::default()),
+                    log_messages: vec!["Program data: ignored".to_owned()],
+                    ..TransactionStatusMeta::default()
+                }),
+                index: 0,
+            }),
+            slot: 99,
+        };
+        assert!(normalize_transaction(&update).unwrap().is_empty());
     }
 
     #[test]

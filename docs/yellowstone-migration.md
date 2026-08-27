@@ -7,16 +7,18 @@ ranking rules and execution strategy.
 
 ## Target boundary
 
-- External Yellowstone gRPC is the primary real-time source for account and
-  slot updates. Program-wide transactions remain disabled until a route-aware,
-  independently bounded consumer exists.
+- External Yellowstone gRPC is the primary real-time source for account,
+  successful-transaction, and slot updates. Transaction updates are normalized
+  into their own bounded swap-observation lane; they never share the
+  authoritative account-state queue.
 - HTTP RPC remains the source for filtered directory snapshots, bounded
   enrichment/calibration reads, simulation/submission, and status queries.
 - The Searcher-to-Executor candidate feed is an independent internal gRPC API.
 - Signing, broadcasting, wallet access, and transaction monitoring remain
   outside Searcher ingestion.
-- WSS is an explicit rollback transport during migration. It is never selected
-  silently and is not run active-active in the first production version.
+- The legacy WSS account decoder remains available for isolated parity tests,
+  but production candidate ranking fails closed unless transaction metadata
+  containing Anchor self-CPI event instruction data is available.
 
 ## Invariants
 
@@ -36,6 +38,9 @@ ranking rules and execution strategy.
    outside the replay range, or followed by a detected gap.
 7. Provider endpoints and authorization tokens are runtime configuration and
    must be redacted from logs, reports, and test artifacts.
+8. Successful transaction observations provide activity and reserve-derived
+   price samples only. Account updates remain authoritative for executable pool
+   state, while price/profit quoting remains inside the on-chain executor.
 
 ## Phase gates
 
@@ -260,6 +265,26 @@ remained synchronized for a further 88 seconds. The event loop now avoids
 recomputing the complete dependency set for BinArray and bitmap-only writes;
 only pool/pair updates that can change dependencies enter that path. These were
 read-only observations: no Executor Client or transaction broadcast was used.
+
+### Post-G4 rolling-candidate update
+
+The Searcher now consumes successful PumpSwap and Meteora transaction metadata
+through a separate bounded Yellowstone lane. It decodes both ordinary Anchor
+event logs and `emit_cpi!` inner-instruction payloads, rejects failed
+transactions, and deduplicates activity by transaction signature and pool.
+Pump post-swap reserves maintain an exact rolling 60-second price envelope;
+startup and every continuity reset require a fresh warm-up instead of inventing
+pre-start history. Account snapshots continue to build the complete
+Pump/WSOL-to-Meteora/WSOL universe and remain the only source of executable
+account state.
+
+Candidate work is event-driven after synchronization. A successful swap or a
+relevant account change dirties only its target mint, a one-second expiration
+tick removes samples that leave the rolling window, and a once-per-minute full
+pass is retained only as reconciliation and aggregate diagnostics. The
+published set remains bounded to ten unique target mints, with one executable
+Meteora route per mint. This update does not introduce an off-chain quote,
+profit estimate, signing action, or mainnet send.
 
 ## Probe command
 

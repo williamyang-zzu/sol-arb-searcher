@@ -17,6 +17,8 @@ use tokio::{
     sync::{mpsc, watch},
     time::sleep,
 };
+
+use crate::swap_observation::{decode_successful_swap_logs, SwapObservation};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,9 +107,11 @@ pub trait RealtimeSource: Send + Sync {
     /// # Errors
     ///
     /// Returns an error only when the source supervisor cannot continue.
+    #[allow(clippy::too_many_arguments)] // Explicit bounded lanes keep source ownership auditable.
     async fn run(
         &self,
         events: mpsc::Sender<ChainEvent>,
+        swaps: mpsc::Sender<SwapObservation>,
         slots: watch::Sender<u64>,
         ready: watch::Sender<bool>,
         subscriptions: watch::Receiver<SubscriptionPlan>,
@@ -134,6 +138,7 @@ impl RealtimeSource for WssRealtimeSource {
     async fn run(
         &self,
         events: mpsc::Sender<ChainEvent>,
+        swaps: mpsc::Sender<SwapObservation>,
         slots: watch::Sender<u64>,
         ready: watch::Sender<bool>,
         _subscriptions: watch::Receiver<SubscriptionPlan>,
@@ -144,7 +149,7 @@ impl RealtimeSource for WssRealtimeSource {
         let slot_source = HeliusSlotSource::new(self.endpoint.clone());
         startup_mode.send_replace(StartupMode::Snapshot);
         tokio::select! {
-            result = event_source.run(events, ready) => result,
+            result = event_source.run(events, swaps, ready) => result,
             () = slot_source.run(slots) => Err(anyhow!("WSS slot source stopped unexpectedly")),
         }
     }
@@ -232,12 +237,13 @@ impl HeliusWssSource {
     pub async fn run(
         &self,
         sender: mpsc::Sender<ChainEvent>,
+        swaps: mpsc::Sender<SwapObservation>,
         ready: watch::Sender<bool>,
     ) -> Result<()> {
         let mut reconnect_delay = Duration::from_millis(250);
         loop {
             ready.send_replace(false);
-            match self.run_connection(&sender, &ready).await {
+            match self.run_connection(&sender, &swaps, &ready).await {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     ready.send_replace(false);
@@ -261,6 +267,7 @@ impl HeliusWssSource {
     async fn run_connection(
         &self,
         sender: &mpsc::Sender<ChainEvent>,
+        swaps: &mpsc::Sender<SwapObservation>,
         ready: &watch::Sender<bool>,
     ) -> Result<()> {
         let (stream, _) = connect_async(&self.endpoint)
@@ -286,6 +293,16 @@ impl HeliusWssSource {
                             .send(event)
                             .await
                             .map_err(|_| anyhow!("ingestion receiver closed"))?;
+                    }
+                    for observation in Self::parse_swap_message(&value)? {
+                        swaps.try_send(observation).map_err(|error| match error {
+                            mpsc::error::TrySendError::Full(_) => {
+                                anyhow!("normalized swap queue overflow")
+                            }
+                            mpsc::error::TrySendError::Closed(_) => {
+                                anyhow!("normalized swap receiver closed")
+                            }
+                        })?;
                     }
                 }
                 Message::Ping(payload) => sink.send(Message::Pong(payload)).await?,
@@ -364,6 +381,33 @@ impl HeliusWssSource {
             }
             _ => Ok(None),
         }
+    }
+
+    fn parse_swap_message(message: &Value) -> Result<Vec<SwapObservation>> {
+        if message.get("method").and_then(Value::as_str) != Some("logsNotification") {
+            return Ok(Vec::new());
+        }
+        let result = &message["params"]["result"];
+        if !result["value"]["err"].is_null() {
+            return Ok(Vec::new());
+        }
+        let slot = result["context"]["slot"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("logs notification is missing slot"))?;
+        let signature = result["value"]["signature"]
+            .as_str()
+            .ok_or_else(|| anyhow!("logs notification is missing signature"))?;
+        let logs = result["value"]["logs"]
+            .as_array()
+            .ok_or_else(|| anyhow!("logs notification is missing logs"))?
+            .iter()
+            .map(|line| {
+                line.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!("logs notification contains a non-string log"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        decode_successful_swap_logs(slot, signature, &logs)
     }
 }
 

@@ -1,9 +1,9 @@
 //! Maintains supported pool relationships, snapshots, and freshness metadata.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap},
     str::FromStr,
-    time::Duration,
+    time::Instant,
 };
 
 use arb_contracts::{Address, CandidateKey, MarketExecutionContext};
@@ -13,7 +13,11 @@ use arb_protocol_adapters::{
     token,
 };
 
-use crate::coverage::{self, CoverageError, CoveragePolicy, SUPPORT_ACCOUNT_ARRAY_RADIUS};
+use crate::{
+    coverage::{self, CoverageError, CoveragePolicy, SUPPORT_ACCOUNT_ARRAY_RADIUS},
+    rolling_metrics::{PumpMetrics, RollingMetrics},
+    swap_observation::SwapObservation,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegistryHealth {
@@ -29,8 +33,9 @@ pub struct CandidateContext {
     pub source_slot: u64,
     pub pump_fee_bps: u32,
     pub meteora_fee_bps: u32,
-    pub activity_count: u64,
-    pub active_bin_delta: u64,
+    pub meteora_fee_rate: u128,
+    pub pump_swap_count_1m: u64,
+    pub pump_amplitude_1m_bps: u32,
     pub market: MarketExecutionContext,
 }
 
@@ -68,37 +73,6 @@ pub struct CandidateEvaluation {
     pub diagnostics: CandidateDiagnostics,
 }
 
-#[derive(Default)]
-struct ActivityWindow {
-    events: VecDeque<(u64, i32)>,
-}
-
-impl ActivityWindow {
-    fn record(&mut self, unix_ms: u64, active_id: i32) {
-        self.events.push_back((unix_ms, active_id));
-    }
-
-    fn summarize(&mut self, now_ms: u64, window: Duration) -> (u64, u64) {
-        let cutoff = now_ms.saturating_sub(window.as_millis().try_into().unwrap_or(u64::MAX));
-        while self
-            .events
-            .front()
-            .is_some_and(|(timestamp, _)| *timestamp < cutoff)
-        {
-            self.events.pop_front();
-        }
-        let activity = self.events.len().try_into().unwrap_or(u64::MAX);
-        let delta = self
-            .events
-            .iter()
-            .map(|(_, active_id)| *active_id)
-            .min()
-            .zip(self.events.iter().map(|(_, active_id)| *active_id).max())
-            .map_or(0, |(minimum, maximum)| u64::from(maximum.abs_diff(minimum)));
-        (activity, delta)
-    }
-}
-
 pub struct PoolRegistry {
     coverage_policy: CoveragePolicy,
     health: RegistryHealth,
@@ -109,7 +83,7 @@ pub struct PoolRegistry {
     bin_arrays: HashMap<Address, BTreeMap<i64, BinArraySnapshot>>,
     bitmap_extensions: HashMap<Address, BitmapExtensionSnapshot>,
     token_programs: HashMap<Address, Address>,
-    activity: HashMap<Address, ActivityWindow>,
+    rolling_metrics: RollingMetrics,
 }
 
 impl Default for PoolRegistry {
@@ -121,6 +95,15 @@ impl Default for PoolRegistry {
 impl PoolRegistry {
     #[must_use]
     pub fn new(coverage_policy: CoveragePolicy) -> Self {
+        Self::new_with_metrics(coverage_policy, 0, Instant::now())
+    }
+
+    #[must_use]
+    pub fn new_with_metrics(
+        coverage_policy: CoveragePolicy,
+        minimum_pump_quote_amount: u64,
+        started_at: Instant,
+    ) -> Self {
         Self {
             coverage_policy,
             health: RegistryHealth::Bootstrapping,
@@ -131,7 +114,7 @@ impl PoolRegistry {
             bin_arrays: HashMap::new(),
             bitmap_extensions: HashMap::new(),
             token_programs: HashMap::new(),
-            activity: HashMap::new(),
+            rolling_metrics: RollingMetrics::new(started_at, minimum_pump_quote_amount),
         }
     }
 
@@ -174,7 +157,45 @@ impl PoolRegistry {
         self.token_programs.contains_key(&mint)
     }
 
-    pub fn upsert_pump(&mut self, snapshot: PumpPoolSnapshot, now_ms: u64) {
+    pub fn reset_rolling_metrics(&mut self, now: Instant) {
+        self.rolling_metrics.reset(now);
+    }
+
+    #[must_use]
+    pub fn rolling_metrics_are_warm(&self, now: Instant) -> bool {
+        self.rolling_metrics.is_warm(now)
+    }
+
+    #[must_use]
+    pub fn rolling_warmup_remaining(&self, now: Instant) -> std::time::Duration {
+        self.rolling_metrics.warmup_remaining(now)
+    }
+
+    pub fn observe_swap(
+        &mut self,
+        observation: SwapObservation,
+        observed_at: Instant,
+    ) -> Option<Address> {
+        let pool = self.rolling_metrics.observe(observation, observed_at)?;
+        self.target_mint_for_pool(pool)
+    }
+
+    pub fn expire_rolling_metrics(&mut self, now: Instant) -> BTreeSet<Address> {
+        self.rolling_metrics
+            .expire(now)
+            .into_iter()
+            .filter_map(|pool| self.target_mint_for_pool(pool))
+            .collect()
+    }
+
+    fn target_mint_for_pool(&self, pool: Address) -> Option<Address> {
+        self.pump_pools
+            .get(&pool)
+            .map(|snapshot| snapshot.base_mint)
+            .or_else(|| self.target_mint_for_meteora_pair(pool))
+    }
+
+    pub fn upsert_pump(&mut self, snapshot: PumpPoolSnapshot, _now_ms: u64) {
         self.observe_slot(snapshot.slot);
         let replace = self
             .pump_pools
@@ -183,15 +204,11 @@ impl PoolRegistry {
                 (snapshot.slot, snapshot.local_sequence) >= (current.slot, current.local_sequence)
             });
         if replace {
-            self.activity
-                .entry(snapshot.address)
-                .or_default()
-                .record(now_ms, 0);
             self.pump_pools.insert(snapshot.address, snapshot);
         }
     }
 
-    pub fn upsert_meteora(&mut self, snapshot: MeteoraPairSnapshot, now_ms: u64) {
+    pub fn upsert_meteora(&mut self, snapshot: MeteoraPairSnapshot, _now_ms: u64) {
         self.observe_slot(snapshot.slot);
         let replace = self
             .meteora_pairs
@@ -200,10 +217,6 @@ impl PoolRegistry {
                 (snapshot.slot, snapshot.local_sequence) >= (current.slot, current.local_sequence)
             });
         if replace {
-            self.activity
-                .entry(snapshot.address)
-                .or_default()
-                .record(now_ms, snapshot.active_id);
             self.meteora_pairs.insert(snapshot.address, snapshot);
         }
     }
@@ -248,8 +261,9 @@ impl PoolRegistry {
     /// # Panics
     ///
     /// Panics only if the compile-time pinned WSOL address is malformed.
-    pub fn candidates(&mut self, now_ms: u64, activity_window: Duration) -> Vec<CandidateContext> {
-        self.evaluate_candidates(now_ms, activity_window).candidates
+    #[must_use]
+    pub fn candidates(&self) -> Vec<CandidateContext> {
+        self.evaluate_candidates().candidates
     }
 
     /// Builds candidates together with an address-free diagnostic snapshot.
@@ -257,23 +271,15 @@ impl PoolRegistry {
     /// # Panics
     ///
     /// Panics only if the compile-time pinned WSOL address is malformed.
-    pub fn evaluate_candidates(
-        &mut self,
-        now_ms: u64,
-        activity_window: Duration,
-    ) -> CandidateEvaluation {
-        self.evaluate_candidates_filtered(now_ms, activity_window, None)
+    #[must_use]
+    pub fn evaluate_candidates(&self) -> CandidateEvaluation {
+        self.evaluate_candidates_filtered(None)
     }
 
     /// Rebuilds only routes whose target mint is dirty.
-    pub fn candidates_for_targets(
-        &mut self,
-        targets: &BTreeSet<Address>,
-        now_ms: u64,
-        activity_window: Duration,
-    ) -> Vec<CandidateContext> {
-        self.evaluate_candidates_filtered(now_ms, activity_window, Some(targets))
-            .candidates
+    #[must_use]
+    pub fn candidates_for_targets(&self, targets: &BTreeSet<Address>) -> Vec<CandidateContext> {
+        self.evaluate_candidates_filtered(Some(targets)).candidates
     }
 
     /// Resolves the target mint for a tracked WSOL Meteora pair.
@@ -324,9 +330,7 @@ impl PoolRegistry {
 
     #[allow(clippy::too_many_lines)] // Keep the fail-closed join pipeline visible in one path.
     fn evaluate_candidates_filtered(
-        &mut self,
-        now_ms: u64,
-        activity_window: Duration,
+        &self,
         targets: Option<&BTreeSet<Address>>,
     ) -> CandidateEvaluation {
         let mut diagnostics = self.candidate_diagnostics();
@@ -343,7 +347,20 @@ impl PoolRegistry {
             };
         };
         let wsol = wsol_address();
-        let pump_pools: Vec<_> = self.pump_pools.values().cloned().collect();
+        let mut pumps_by_target: HashMap<Address, Vec<PumpPoolSnapshot>> = HashMap::new();
+        for pump in self.pump_pools.values() {
+            if pump.quote_mint != wsol {
+                continue;
+            }
+            if targets.is_some_and(|targets| !targets.contains(&pump.base_mint)) {
+                continue;
+            }
+            diagnostics.pump_wsol_pools = diagnostics.pump_wsol_pools.saturating_add(1);
+            pumps_by_target
+                .entry(pump.base_mint)
+                .or_default()
+                .push(pump.clone());
+        }
         let mut pairs_by_target: HashMap<Address, Vec<MeteoraPairSnapshot>> = HashMap::new();
         for pair in self.meteora_pairs.values() {
             let Some(target) = target_mint_for_pair(pair) else {
@@ -359,24 +376,29 @@ impl PoolRegistry {
                 .push(pair.clone());
         }
         let mut output = Vec::new();
-        for pump in pump_pools {
-            if pump.quote_mint != wsol {
-                continue;
-            }
-            if targets.is_some_and(|targets| !targets.contains(&pump.base_mint)) {
-                continue;
-            }
-            diagnostics.pump_wsol_pools = diagnostics.pump_wsol_pools.saturating_add(1);
-            let Some(token_program) = self.token_programs.get(&pump.base_mint).copied() else {
+        for (target, pump_pools) in pumps_by_target {
+            let Some(token_program) = self.token_programs.get(&target).copied() else {
                 diagnostics.missing_token_program =
                     diagnostics.missing_token_program.saturating_add(1);
                 continue;
             };
-            let Some(meteora_pairs) = pairs_by_target.get(&pump.base_mint) else {
+            let Some(meteora_pairs) = pairs_by_target.get(&target) else {
                 diagnostics.missing_meteora_pair =
                     diagnostics.missing_meteora_pair.saturating_add(1);
                 continue;
             };
+            let Some(pump) = pump_pools.into_iter().max_by(|left, right| {
+                compare_primary_pump(
+                    self.rolling_metrics.pump(left.address),
+                    left.address,
+                    self.rolling_metrics.pump(right.address),
+                    right.address,
+                )
+            }) else {
+                continue;
+            };
+            let pump_metrics = self.rolling_metrics.pump(pump.address);
+            let mut best_route: Option<SelectedMeteoraRoute> = None;
             for pair in meteora_pairs {
                 diagnostics.joined_routes = diagnostics.joined_routes.saturating_add(1);
                 let Some(known_arrays) = self.bin_arrays.get(&pair.address) else {
@@ -417,45 +439,51 @@ impl PoolRegistry {
                     }
                 };
                 record_coverage_count(&mut diagnostics, coverage.required_count);
-                let pump_activity = self
-                    .activity
-                    .entry(pump.address)
-                    .or_default()
-                    .summarize(now_ms, activity_window);
-                let meteora_activity = self
-                    .activity
-                    .entry(pair.address)
-                    .or_default()
-                    .summarize(now_ms, activity_window);
-                let Ok(meteora_fee_bps) = pair.fee_parameters.total_bps_ceil() else {
+                let (Ok(meteora_fee_rate), Ok(meteora_fee_bps)) = (
+                    pair.fee_parameters.total_rate(),
+                    pair.fee_parameters.total_bps_ceil(),
+                ) else {
                     diagnostics.invalid_meteora_fee =
                         diagnostics.invalid_meteora_fee.saturating_add(1);
                     continue;
                 };
-                output.push(CandidateContext {
-                    key: CandidateKey {
-                        target_mint: pump.base_mint,
-                        pump_pool: pump.address,
-                        meteora_pool: pair.address,
-                    },
-                    // Account write slots describe when a pool last changed, not how fresh our
-                    // continuously observed chain view is. Candidate validity is anchored to the
-                    // latest slot observed by the registry; stream-gap handling separately marks
-                    // the registry unhealthy and suppresses candidates.
-                    source_slot: self.latest_slot,
-                    pump_fee_bps: global.fees.total_bps(),
-                    meteora_fee_bps,
-                    activity_count: pump_activity.0.saturating_add(meteora_activity.0),
-                    active_bin_delta: meteora_activity.1,
-                    market: self.market_context(
-                        token_program,
-                        &pump,
-                        &global,
-                        pair,
-                        coverage.provided_bin_arrays,
-                    ),
-                });
+                let route = SelectedMeteoraRoute {
+                    pair: pair.clone(),
+                    provided_bin_arrays: coverage.provided_bin_arrays,
+                    fee_rate: meteora_fee_rate,
+                    fee_bps: meteora_fee_bps,
+                    swap_count: self.rolling_metrics.meteora_swap_count(pair.address),
+                };
+                if best_route
+                    .as_ref()
+                    .is_none_or(|current| route.is_better_than(current))
+                {
+                    best_route = Some(route);
+                }
             }
+            let Some(route) = best_route else {
+                continue;
+            };
+            output.push(CandidateContext {
+                key: CandidateKey {
+                    target_mint: target,
+                    pump_pool: pump.address,
+                    meteora_pool: route.pair.address,
+                },
+                source_slot: self.latest_slot,
+                pump_fee_bps: global.fees.total_bps(),
+                meteora_fee_bps: route.fee_bps,
+                meteora_fee_rate: route.fee_rate,
+                pump_swap_count_1m: pump_metrics.swap_count,
+                pump_amplitude_1m_bps: pump_metrics.amplitude_bps,
+                market: self.market_context(
+                    token_program,
+                    &pump,
+                    &global,
+                    &route.pair,
+                    route.provided_bin_arrays,
+                ),
+            });
         }
         diagnostics.executable_candidates = output.len();
         CandidateEvaluation {
@@ -520,6 +548,37 @@ impl PoolRegistry {
             meteora_bin_arrays: arrays,
         }
     }
+}
+
+struct SelectedMeteoraRoute {
+    pair: MeteoraPairSnapshot,
+    provided_bin_arrays: Vec<Address>,
+    fee_rate: u128,
+    fee_bps: u32,
+    swap_count: u64,
+}
+
+impl SelectedMeteoraRoute {
+    fn is_better_than(&self, other: &Self) -> bool {
+        self.fee_rate < other.fee_rate
+            || self.fee_rate == other.fee_rate
+                && (self.swap_count > other.swap_count
+                    || self.swap_count == other.swap_count
+                        && self.pair.address < other.pair.address)
+    }
+}
+
+fn compare_primary_pump(
+    left: PumpMetrics,
+    left_address: Address,
+    right: PumpMetrics,
+    right_address: Address,
+) -> std::cmp::Ordering {
+    left.swap_count
+        .cmp(&right.swap_count)
+        .then_with(|| left.quote_volume.cmp(&right.quote_volume))
+        .then_with(|| left.latest_quote_reserve.cmp(&right.latest_quote_reserve))
+        .then_with(|| right_address.cmp(&left_address))
 }
 
 fn record_coverage_count(diagnostics: &mut CandidateDiagnostics, required: usize) {
@@ -633,8 +692,8 @@ mod tests {
 
     #[test]
     fn unhealthy_registry_does_not_publish_candidates() {
-        let mut registry = PoolRegistry::default();
-        let evaluation = registry.evaluate_candidates(0, Duration::from_secs(60));
+        let registry = PoolRegistry::default();
+        let evaluation = registry.evaluate_candidates();
         assert!(evaluation.candidates.is_empty());
         assert_eq!(evaluation.diagnostics.health, RegistryHealth::Bootstrapping);
         assert!(!evaluation.diagnostics.pump_global_present);
@@ -704,7 +763,7 @@ mod tests {
         });
         assert_eq!(registry.support_account_addresses().len(), 6);
         registry.observe_slot(100);
-        let candidates = registry.candidates(1_000, Duration::from_secs(60));
+        let candidates = registry.candidates();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].key.target_mint, target);
         assert_eq!(candidates[0].source_slot, 100);
@@ -743,7 +802,7 @@ mod tests {
             1_000,
         );
 
-        let evaluation = registry.evaluate_candidates(1_000, Duration::from_secs(60));
+        let evaluation = registry.evaluate_candidates();
         assert!(evaluation.candidates.is_empty());
         assert_eq!(evaluation.diagnostics.pump_pools, 1);
         assert_eq!(evaluation.diagnostics.pump_wsol_pools, 1);
@@ -770,7 +829,7 @@ mod tests {
             });
         }
 
-        let evaluation = registry.evaluate_candidates(1_000, Duration::from_secs(60));
+        let evaluation = registry.evaluate_candidates();
         assert!(evaluation.candidates.is_empty());
         assert_eq!(evaluation.diagnostics.coverage_required_3, 1);
         assert_eq!(evaluation.diagnostics.coverage_over_policy, 1);
@@ -821,24 +880,73 @@ mod tests {
 
     #[test]
     fn target_evaluation_excludes_unrelated_mints() {
-        let mut registry = PoolRegistry::default();
+        let registry = PoolRegistry::default();
         let targets = BTreeSet::from([address(99)]);
-        assert!(registry
-            .candidates_for_targets(&targets, 0, Duration::from_secs(60))
-            .is_empty());
+        assert!(registry.candidates_for_targets(&targets).is_empty());
     }
 
     #[test]
     fn normalized_source_replay_orders_converge_to_the_same_registry_output() {
-        let mut wss_order = normalized_replay_fixture(false);
-        let mut yellowstone_order = normalized_replay_fixture(true);
-        assert_eq!(
-            wss_order.candidates(1_000, Duration::from_secs(60)),
-            yellowstone_order.candidates(1_000, Duration::from_secs(60))
-        );
+        let wss_order = normalized_replay_fixture(false);
+        let yellowstone_order = normalized_replay_fixture(true);
+        assert_eq!(wss_order.candidates(), yellowstone_order.candidates());
         assert_eq!(
             wss_order.support_account_addresses(),
             yellowstone_order.support_account_addresses()
         );
+    }
+
+    #[test]
+    fn one_mint_selects_only_the_lowest_fee_executable_meteora_pool() {
+        let mut registry = normalized_replay_fixture(false);
+        let original_pair = registry.meteora_pairs[&address(9)].clone();
+        let mut lower_fee_pair = original_pair;
+        lower_fee_pair.address = address(20);
+        lower_fee_pair.reserve_x = address(21);
+        lower_fee_pair.reserve_y = address(22);
+        lower_fee_pair.oracle = address(23);
+        lower_fee_pair.fee_parameters.base_factor = 100;
+        registry.upsert_meteora(lower_fee_pair, 1_001);
+        registry.upsert_bin_array(BinArraySnapshot {
+            address: address(24),
+            slot: 12,
+            local_sequence: 1,
+            index: 0,
+            lb_pair: address(20),
+        });
+
+        let candidates = registry.candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].key.meteora_pool, address(20));
+    }
+
+    #[test]
+    fn primary_pump_pool_uses_real_rolling_swap_activity() {
+        let mut registry = normalized_replay_fixture(false);
+        let mut active_pump = registry.pump_pools[&address(5)].clone();
+        active_pump.address = address(30);
+        active_pump.base_vault = address(31);
+        active_pump.quote_vault = address(32);
+        registry.upsert_pump(active_pump, 1_001);
+        let now = Instant::now();
+        for (signature, quote) in [("first", 100_u64), ("second", 110_u64)] {
+            registry.observe_swap(
+                SwapObservation::Pump {
+                    slot: 100,
+                    signature: signature.to_owned(),
+                    pool: address(30),
+                    pool_base_token_reserves: 100,
+                    pool_quote_token_reserves: quote,
+                    user_quote_amount: 10,
+                },
+                now,
+            );
+        }
+
+        let candidates = registry.candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].key.pump_pool, address(30));
+        assert_eq!(candidates[0].pump_swap_count_1m, 2);
+        assert_eq!(candidates[0].pump_amplitude_1m_bps, 1_000);
     }
 }

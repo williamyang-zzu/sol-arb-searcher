@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeSet,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -13,7 +13,7 @@ use arb_candidate_feed::{
 use arb_contracts::Address;
 use arb_protocol_adapters::{meteora, pump};
 use sol_arb_searcher::{
-    candidate::{RankedCandidateSet, ScoreWeights},
+    candidate::{RankedCandidateSet, RankingPolicy},
     checkpoint::{CheckpointData, CheckpointHandle, CheckpointLoad, CheckpointStore},
     config::{IngestionTransport, SearcherConfig},
     ingestion::{
@@ -29,7 +29,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use tonic::transport::Server;
 
-const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
+// A complete universe pass is a low-frequency reconciliation/diagnostics
+// safety net. Ordinary ranking changes are driven only by dirty target mints.
+const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_DIRTY_TARGETS: usize = 1_024;
 const MAX_PUBLISHED_CANDIDATES: usize = arb_contracts::MAX_CANDIDATES_PER_UPDATE;
 const SUPPORT_FILTER_SETTLE_SLOTS: u64 = 2;
@@ -166,6 +168,7 @@ async fn main() -> Result<()> {
         config.snapshot_rpc_timeout,
     )?;
     let (sender, mut receiver) = mpsc::channel(config.event_channel_capacity);
+    let (swap_sender, mut swap_receiver) = mpsc::channel(config.swap_event_channel_capacity);
     let source: Arc<dyn RealtimeSource> = match config.ingestion_transport {
         IngestionTransport::Yellowstone => Arc::new(YellowstoneSource::new(
             config
@@ -206,6 +209,7 @@ async fn main() -> Result<()> {
         if let Err(error) = source
             .run(
                 ingestion_sender,
+                swap_sender,
                 slot_sender,
                 source_ready_sender,
                 subscription_receiver,
@@ -220,23 +224,28 @@ async fn main() -> Result<()> {
     wait_for_source_ready(&mut source_ready_receiver).await?;
     let startup_mode = *startup_mode_receiver.borrow();
 
-    let mut registry = PoolRegistry::new(config.coverage_policy());
+    let metrics_started_at = Instant::now();
+    let mut registry = PoolRegistry::new_with_metrics(
+        config.coverage_policy(),
+        config.min_pump_swap_quote_lamports,
+        metrics_started_at,
+    );
     let mut ranked = RankedCandidateSet::new(
         config.profile_id,
         config.candidate_ttl_slots,
         config.max_total_fee_bps,
         config.excluded_target_mints.clone(),
-        config.max_routes_per_target,
-        ScoreWeights {
-            activity: config.score_activity_weight,
-            movement: config.score_movement_weight,
-            fees: config.score_fee_weight,
+        RankingPolicy {
+            min_pump_swaps_1m: config.min_pump_swaps_1m,
+            min_pump_amplitude_1m_bps: config.min_pump_amplitude_1m_bps,
+            volatility_bucket_bps: config.volatility_bucket_bps,
         },
     );
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
     let (support_refresh_sender, mut support_refresh_receiver) = mpsc::channel(1);
     let mut recovery_generation = 0_u64;
     let mut replay_active = matches!(startup_mode, StartupMode::Replay { .. });
+    let mut accept_swap_metrics = !replay_active;
     let mut replay_checkpoint_support = loaded_checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.support_accounts.clone());
@@ -273,11 +282,40 @@ async fn main() -> Result<()> {
     diagnostics_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut evaluation_tick = tokio::time::interval(config.evaluation_interval);
     evaluation_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut expiration_tick = tokio::time::interval(Duration::from_secs(1));
+    expiration_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut metrics_were_warm = false;
     let mut dirty_candidates = DirtyCandidates::default();
     loop {
         let mut emit_diagnostics = false;
         let mut evaluation_due = false;
+        let mut publication_refresh_due = false;
         tokio::select! {
+            swap = swap_receiver.recv() => {
+                let Some(swap) = swap else {
+                    break;
+                };
+                if accept_swap_metrics {
+                    registry.observe_slot(swap.slot());
+                    if let Some(target) = registry.observe_swap(swap, Instant::now()) {
+                        dirty_candidates.merge(DirtyImpact::Target(target));
+                    }
+                }
+            }
+            _ = expiration_tick.tick() => {
+                let now = Instant::now();
+                for target in registry.expire_rolling_metrics(now) {
+                    dirty_candidates.merge(DirtyImpact::Target(target));
+                }
+                let metrics_are_warm = registry.rolling_metrics_are_warm(now);
+                if metrics_are_warm != metrics_were_warm {
+                    metrics_were_warm = metrics_are_warm;
+                    dirty_candidates.merge(DirtyImpact::All);
+                }
+                if metrics_are_warm && ranked.refresh_source_slot(registry.latest_slot()) {
+                    publication_refresh_due = true;
+                }
+            }
             _ = evaluation_tick.tick() => {
                 evaluation_due = true;
             }
@@ -290,13 +328,23 @@ async fn main() -> Result<()> {
                     break;
                 }
                 registry.observe_slot(*slot_receiver.borrow_and_update());
-                dirty_candidates.merge(DirtyImpact::All);
             }
             changed = source_ready_receiver.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                if *source_ready_receiver.borrow_and_update()
+                let source_ready = *source_ready_receiver.borrow_and_update();
+                if !source_ready {
+                    accept_swap_metrics = false;
+                    registry.reset_rolling_metrics(Instant::now());
+                    metrics_were_warm = false;
+                    publisher.clear();
+                } else if !replay_active {
+                    registry.reset_rolling_metrics(Instant::now());
+                    metrics_were_warm = false;
+                    accept_swap_metrics = true;
+                }
+                if source_ready
                     && recovery_needed
                     && !recovery_active
                 {
@@ -380,6 +428,11 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     registry.set_health(RegistryHealth::Synced);
+                    if !accept_swap_metrics {
+                        registry.reset_rolling_metrics(Instant::now());
+                        metrics_were_warm = false;
+                        accept_swap_metrics = true;
+                    }
                     recovery_needed = false;
                     dirty_candidates.merge(DirtyImpact::All);
                     subscription_sender.send_replace(SubscriptionPlan::targeted(
@@ -501,6 +554,11 @@ async fn main() -> Result<()> {
                     continue;
                 }
                 registry.set_health(RegistryHealth::Synced);
+                if !accept_swap_metrics {
+                    registry.reset_rolling_metrics(Instant::now());
+                    metrics_were_warm = false;
+                    accept_swap_metrics = true;
+                }
                 dirty_candidates.merge(DirtyImpact::All);
                 subscription_sender.send_replace(SubscriptionPlan::targeted(
                     recovery_generation,
@@ -556,6 +614,9 @@ async fn main() -> Result<()> {
                         }
                     };
                     if !buffered {
+                        accept_swap_metrics = false;
+                        registry.reset_rolling_metrics(Instant::now());
+                        metrics_were_warm = false;
                         support_refresh_active = false;
                         recovery_generation = recovery_generation.saturating_add(1);
                         let _ = checkpoint.recovering().await;
@@ -671,6 +732,9 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         replay_active = false;
+                        registry.reset_rolling_metrics(Instant::now());
+                        metrics_were_warm = false;
+                        accept_swap_metrics = true;
                         registry.set_health(RegistryHealth::Synced);
                         dirty_candidates.merge(DirtyImpact::All);
                         subscription_sender.send_replace(SubscriptionPlan::targeted(
@@ -692,6 +756,9 @@ async fn main() -> Result<()> {
                     ChainEvent::GapDetected(_) => {
                         ingestion_diagnostics.gaps = ingestion_diagnostics.gaps.saturating_add(1);
                         replay_active = false;
+                        accept_swap_metrics = false;
+                        registry.reset_rolling_metrics(Instant::now());
+                        metrics_were_warm = false;
                         replay_checkpoint_support = None;
                         recovery_generation = recovery_generation.saturating_add(1);
                         let _ = checkpoint.recovering().await;
@@ -739,35 +806,41 @@ async fn main() -> Result<()> {
                         program,
                     } => {
                         registry.observe_slot(slot);
-                        // Account updates are the source of ranking state. Logs supply
-                        // liveness/slot observations without transaction fetches here.
+                        // The dedicated successful-Swap stream owns ranking metrics.
+                        // This compatibility event contributes liveness only.
                         drop((signature, program));
                     }
                 }
             }
         }
-        if !(emit_diagnostics || evaluation_due && dirty_candidates.is_dirty()) {
+        if !(emit_diagnostics
+            || evaluation_due && dirty_candidates.is_dirty()
+            || publication_refresh_due)
+        {
             continue;
         }
         let now_ms = unix_ms()?;
         let (registry_diagnostics, ranking_diagnostics) =
             if emit_diagnostics || dirty_candidates.all {
-                let evaluation = registry.evaluate_candidates(now_ms, config.activity_window);
+                let evaluation = registry.evaluate_candidates();
                 let registry_diagnostics = Some(evaluation.diagnostics);
-                let ranking_diagnostics = ranked.replace(evaluation.candidates);
+                let ranking_diagnostics = Some(ranked.replace(evaluation.candidates));
                 dirty_candidates.clear();
                 (registry_diagnostics, ranking_diagnostics)
-            } else {
+            } else if dirty_candidates.is_dirty() {
                 let targets = dirty_candidates.take_targets();
-                let candidates =
-                    registry.candidates_for_targets(&targets, now_ms, config.activity_window);
-                (None, ranked.replace_targets(&targets, candidates))
+                let candidates = registry.candidates_for_targets(&targets);
+                (None, Some(ranked.replace_targets(&targets, candidates)))
+            } else {
+                (None, None)
             };
         let fresh_candidates = ranked.fresh_count(registry.latest_slot());
         let candidates = ranked.top(now_ms, registry.latest_slot(), MAX_PUBLISHED_CANDIDATES);
         if emit_diagnostics {
             let registry_diagnostics = registry_diagnostics
                 .expect("diagnostics emission always performs a full candidate evaluation");
+            let ranking_diagnostics = ranking_diagnostics
+                .expect("diagnostics emission always performs a full ranking evaluation");
             if candidates.is_empty() {
                 tracing::warn!(
                     registry_health = ?registry_diagnostics.health,
@@ -796,6 +869,8 @@ async fn main() -> Result<()> {
                     executable_candidates = registry_diagnostics.executable_candidates,
                     fee_filtered = ranking_diagnostics.fee_filtered,
                     target_filtered = ranking_diagnostics.target_filtered,
+                    activity_filtered = ranking_diagnostics.activity_filtered,
+                    amplitude_filtered = ranking_diagnostics.amplitude_filtered,
                     eligible_candidates = ranking_diagnostics.eligible_candidates,
                     fresh_candidates,
                     stream_pump_pool_updates = ingestion_diagnostics.pump_pools,
@@ -829,12 +904,25 @@ async fn main() -> Result<()> {
                     coverage_over_capability = registry_diagnostics.coverage_over_capability,
                     fee_filtered = ranking_diagnostics.fee_filtered,
                     target_filtered = ranking_diagnostics.target_filtered,
+                    activity_filtered = ranking_diagnostics.activity_filtered,
+                    amplitude_filtered = ranking_diagnostics.amplitude_filtered,
                     fresh_candidates,
                     "searcher candidate pipeline ready"
                 );
             }
         }
-        if candidates.is_empty() {
+        let metrics_are_warm = registry.rolling_metrics_are_warm(Instant::now());
+        if !metrics_are_warm {
+            if emit_diagnostics {
+                tracing::info!(
+                    remaining_ms = registry
+                        .rolling_warmup_remaining(Instant::now())
+                        .as_millis(),
+                    "searcher rolling market metrics are warming up"
+                );
+            }
+            publisher.clear();
+        } else if candidates.is_empty() {
             publisher.clear();
         } else {
             publisher.set(candidates);

@@ -79,7 +79,7 @@ impl CandidateKey {
     }
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct CandidateId(pub [u8; 32]);
 
 impl fmt::Debug for CandidateId {

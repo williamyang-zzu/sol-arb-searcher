@@ -163,10 +163,11 @@ and sender outcomes for success/revert/expiry.
 ## Current implementation status
 
 The workspace now contains the first Searcher and Executor Client runtime:
-WSS ingestion, fail-closed RPC reconciliation, protocol decoders, a ranked
-bounded latest-candidate set, loopback-first gRPC transport, pinned instruction and
-account construction, reusable-ALT v0 compilation, signing, absolute-cadence
-scheduling, bounded non-confirming broadcast, and account-readiness checks.
+Yellowstone account/transaction/slot ingestion, fail-closed RPC reconciliation,
+protocol decoders, a ranked bounded latest-candidate set, loopback-first gRPC
+transport, pinned instruction and account construction, reusable-ALT v0
+compilation, signing, absolute-cadence scheduling, bounded non-confirming
+broadcast, and account-readiness checks.
 Live sending remains disabled by default.
 
 The independent outcome monitor remains a subsequent implementation gate.
@@ -177,11 +178,12 @@ harness is implemented and its four real-protocol scenarios have executed
 successfully against a currently viable public-state fixture and a hash-matched
 Executor artifact. Any mainnet smoke test remains separately authorized.
 
-ADR-025 accepts a staged migration of the external real-time data plane from
-WSS to Yellowstone gRPC while retaining HTTP RPC for complete snapshots and
-bounded enrichment. The provider-neutral runtime source and Yellowstone G1
-implementation now exist; Yellowstone is selected by default and WSS is an
-explicit rollback setting. PublicNode capability probing confirmed the three
+ADR-025 accepts Yellowstone gRPC as the external real-time data plane while
+retaining HTTP RPC for complete snapshots and bounded enrichment. The
+provider-neutral runtime source and Yellowstone implementation now exist;
+production candidate ranking requires Yellowstone transaction metadata because
+standard WSS logs do not reliably contain Anchor self-CPI event payloads.
+PublicNode capability probing confirmed the three
 required streams, dynamic subscription replacement, and `from_slot` replay;
 its standard health service is optional and unavailable. G2 is complete:
 subscription-first recovery now narrows broad Meteora support coverage to a
@@ -193,7 +195,10 @@ replay only when the provider covers the full interval; incompatible, stale,
 incomplete, or discontinuous recovery falls back to a fenced full snapshot.
 G4 read-only operational parity is complete: deterministic tests, four
 controlled Surfpool paths, Yellowstone cold start, bounded replay, checkpoint
-persistence, capability probing, and WSS rollback parity all passed. This is a
+persistence, capability probing, and account-state parity all passed. Searcher
+now also maintains non-checkpointed rolling successful-swap metrics in a
+separate bounded lane, waits for a real 60-second warm-up, incrementally updates
+affected target mints, and keeps price/profit quoting in the Program. This is a
 data-plane acceptance, not a security audit, profitability claim, or authority
 to send a mainnet transaction. Detailed gates and evidence are in
 `docs/yellowstone-migration.md`. No credential is stored in repository

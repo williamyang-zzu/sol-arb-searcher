@@ -21,7 +21,7 @@ use sol_arb_executor_client::{
     transaction_builder::{build_and_sign, EnvelopeConfig, SubmissionNonce},
 };
 use sol_arb_searcher::{
-    candidate::{RankedCandidateSet, ScoreWeights},
+    candidate::{RankedCandidateSet, RankingPolicy},
     pool_registry::{PoolRegistry, RegistryHealth},
     publisher::CandidatePublisher,
 };
@@ -414,14 +414,13 @@ fn candidate_from_fixture(fixture: &RuntimeFixture) -> Result<CandidateUpdate> {
         10_000,
         20_000,
         BTreeSet::new(),
-        1,
-        ScoreWeights {
-            activity: 1,
-            movement: 1,
-            fees: 1,
+        RankingPolicy {
+            min_pump_swaps_1m: 0,
+            min_pump_amplitude_1m_bps: 0,
+            volatility_bucket_bps: [200, 500, 1_000, 2_000],
         },
     );
-    ranked.replace(registry.candidates(1, Duration::from_secs(60)));
+    ranked.replace(registry.candidates());
     let candidate = ranked
         .best(1, observed_slot)
         .context("Searcher did not produce a candidate from the Surfpool fixture")?;

@@ -301,7 +301,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-025: Use Yellowstone gRPC as the primary real-time chain data plane
 
-- Status: accepted; program-wide transaction-feed clauses superseded by ADR-028
+- Status: accepted; transaction-lane clauses superseded by ADR-028 and ADR-034
 - Decision: use an external Yellowstone gRPC provider as Searcher's primary
   transaction, account, and slot stream. Keep HTTP RPC for filtered cold-start
   snapshots, point-in-time enrichment/calibration, simulation, submission, and
@@ -383,7 +383,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-028: Keep the accepted Yellowstone state lane bounded and route-specific
 
-- Status: accepted
+- Status: accepted for authoritative state; transaction clauses superseded by ADR-034
 - Decision: production Searcher subscribes to authoritative protocol account
   writes and a coalesced slot clock. Program-wide transaction delivery is
   disabled until it has a route-aware, independently bounded consumer. Reject
@@ -530,6 +530,33 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   Disconnects, dead slots and queue overflow remain continuity failures. Exact
   provider filtering may be reconsidered only behind measured, independently
   recoverable sharded streams; it is not required for correctness.
+
+## ADR-034: Rank a rolling Pump activity window from a separate successful-swap lane
+
+- Status: accepted
+- Decision: cold-start and recovery snapshots continue to discover the complete
+  PumpSwap/WSOL-to-Meteora/WSOL universe. Yellowstone successful-transaction
+  metadata feeds a separately bounded observation lane that decodes pinned
+  Anchor log events and self-CPI inner-instruction events. The Searcher keeps a
+  true trailing 60-second Pump price/activity window, requires a fresh warm-up
+  after startup or continuity loss, incrementally reevaluates only affected
+  target mints, and publishes at most ten unique targets with one executable
+  Meteora route each. A low-frequency full pass is a reconciliation safeguard,
+  not the normal ranking mechanism.
+- Rationale: account writes establish authoritative pool state but do not prove
+  a successful swap and cannot reconstruct real rolling trade counts. Standard
+  WSS logs also omit some Anchor self-CPI event payloads. Yellowstone transaction
+  metadata supplies the required successful event identity and post-swap Pump
+  reserves without adding per-transaction RPC hydration or moving price/profit
+  quoting off-chain.
+- Consequence: the production candidate ranker requires Yellowstone transaction
+  metadata and fails closed under the legacy WSS transport. Failed transactions,
+  duplicate signatures, queue overflow, reconnects, and recovery gaps cannot
+  contribute metrics. Rolling samples and private ranking state are memory-only
+  and are not checkpointed, published in the candidate contract, or logged.
+  Meteora activity may break a same-fee pool tie, but Pump observations own the
+  token-level movement and activity gates. The on-chain Program still selects
+  direction, quotes current accounts, checks full fill, and enforces profit.
 
 ## Decision update rule
 

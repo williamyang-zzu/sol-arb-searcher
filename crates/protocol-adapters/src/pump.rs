@@ -9,6 +9,8 @@ use crate::AccountSnapshot;
 
 pub const POOL_DISCRIMINATOR: [u8; 8] = [241, 154, 109, 4, 17, 177, 109, 188];
 pub const GLOBAL_CONFIG_DISCRIMINATOR: [u8; 8] = [149, 8, 156, 202, 160, 252, 176, 217];
+pub const BUY_EVENT_DISCRIMINATOR: [u8; 8] = [103, 244, 82, 31, 44, 245, 119, 119];
+pub const SELL_EVENT_DISCRIMINATOR: [u8; 8] = [62, 47, 55, 10, 165, 3, 220, 42];
 pub const POOL_PREFIX_LEN: usize = 261;
 pub const GLOBAL_CONFIG_PREFIX_LEN: usize = 675;
 const BASE_MINT_OFFSET: usize = 43;
@@ -23,6 +25,10 @@ const GLOBAL_PROTOCOL_FEE_OFFSET: usize = 48;
 const GLOBAL_PROTOCOL_RECIPIENTS_OFFSET: usize = 57;
 const GLOBAL_CREATOR_FEE_OFFSET: usize = 313;
 const GLOBAL_BUYBACK_RECIPIENTS_OFFSET: usize = 643;
+const EVENT_POOL_BASE_RESERVES_OFFSET: usize = 8 + 5 * 8;
+const EVENT_POOL_QUOTE_RESERVES_OFFSET: usize = 8 + 6 * 8;
+const EVENT_USER_QUOTE_AMOUNT_OFFSET: usize = 8 + 13 * 8;
+const EVENT_POOL_OFFSET: usize = 8 + 14 * 8;
 
 #[must_use]
 /// Returns the pinned `PumpSwap` Program address.
@@ -72,6 +78,49 @@ pub struct PumpGlobalSnapshot {
     pub fees: PumpFees,
     pub protocol_fee_recipient: Address,
     pub buyback_fee_recipient: Address,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PumpSwapKind {
+    Buy,
+    Sell,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PumpSwapEvent {
+    pub kind: PumpSwapKind,
+    pub pool: Address,
+    pub pool_base_token_reserves: u64,
+    pub pool_quote_token_reserves: u64,
+    pub user_quote_amount: u64,
+}
+
+/// Decodes the prefix shared by the pinned Pump buy and sell events.
+///
+/// Returning `Ok(None)` means the bytes belong to another Anchor event.
+///
+/// # Errors
+///
+/// Returns [`PumpDecodeError::DataTooShort`] when a matching event is truncated,
+/// or [`PumpDecodeError::InvalidEventReserves`] when its post-swap reserves are zero.
+pub fn parse_swap_event(data: &[u8]) -> Result<Option<PumpSwapEvent>, PumpDecodeError> {
+    let kind = match data.get(..8) {
+        Some(discriminator) if discriminator == BUY_EVENT_DISCRIMINATOR => PumpSwapKind::Buy,
+        Some(discriminator) if discriminator == SELL_EVENT_DISCRIMINATOR => PumpSwapKind::Sell,
+        _ => return Ok(None),
+    };
+    let pool_base_token_reserves = read_u64(data, EVENT_POOL_BASE_RESERVES_OFFSET)?;
+    let pool_quote_token_reserves = read_u64(data, EVENT_POOL_QUOTE_RESERVES_OFFSET)?;
+    if pool_base_token_reserves == 0 || pool_quote_token_reserves == 0 {
+        return Err(PumpDecodeError::InvalidEventReserves);
+    }
+    Ok(Some(PumpSwapEvent {
+        kind,
+        pool: read_address(data, EVENT_POOL_OFFSET)?,
+        pool_base_token_reserves,
+        pool_quote_token_reserves,
+        user_quote_amount: read_u64(data, EVENT_USER_QUOTE_AMOUNT_OFFSET)?,
+    }))
 }
 
 /// Decodes the pinned `PumpSwap` pool layout.
@@ -186,6 +235,8 @@ pub enum PumpDecodeError {
     InvalidFee,
     #[error("Pump virtual reserves are negative or too large")]
     InvalidVirtualReserves,
+    #[error("Pump swap event contains zero post-swap reserves")]
+    InvalidEventReserves,
 }
 
 #[cfg(test)]
@@ -229,5 +280,39 @@ mod tests {
         let mut fixture = account(vec![0; VIRTUAL_QUOTE_RESERVES_OFFSET + 16]);
         fixture.owner = Address::new([1; 32]);
         assert_eq!(parse_pool(&fixture), Err(PumpDecodeError::InvalidOwner));
+    }
+
+    #[test]
+    fn parses_buy_and_sell_event_prefixes() {
+        for (discriminator, expected_kind) in [
+            (BUY_EVENT_DISCRIMINATOR, PumpSwapKind::Buy),
+            (SELL_EVENT_DISCRIMINATOR, PumpSwapKind::Sell),
+        ] {
+            let mut data = vec![0; EVENT_POOL_OFFSET + 32];
+            data[..8].copy_from_slice(&discriminator);
+            data[EVENT_POOL_BASE_RESERVES_OFFSET..EVENT_POOL_BASE_RESERVES_OFFSET + 8]
+                .copy_from_slice(&11_u64.to_le_bytes());
+            data[EVENT_POOL_QUOTE_RESERVES_OFFSET..EVENT_POOL_QUOTE_RESERVES_OFFSET + 8]
+                .copy_from_slice(&22_u64.to_le_bytes());
+            data[EVENT_USER_QUOTE_AMOUNT_OFFSET..EVENT_USER_QUOTE_AMOUNT_OFFSET + 8]
+                .copy_from_slice(&33_u64.to_le_bytes());
+            put_address(&mut data, EVENT_POOL_OFFSET, 7);
+
+            let event = parse_swap_event(&data).unwrap().unwrap();
+            assert_eq!(event.kind, expected_kind);
+            assert_eq!(event.pool, Address::new([7; 32]));
+            assert_eq!(event.pool_base_token_reserves, 11);
+            assert_eq!(event.pool_quote_token_reserves, 22);
+            assert_eq!(event.user_quote_amount, 33);
+        }
+    }
+
+    #[test]
+    fn ignores_unrelated_event_and_rejects_invalid_swap_event() {
+        assert_eq!(parse_swap_event(&[0; 64]), Ok(None));
+        assert_eq!(
+            parse_swap_event(&BUY_EVENT_DISCRIMINATOR),
+            Err(PumpDecodeError::DataTooShort)
+        );
     }
 }

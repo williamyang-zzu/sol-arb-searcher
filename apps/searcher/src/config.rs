@@ -3,7 +3,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use arb_contracts::{Address, ExecutionProfileId, MAX_CANDIDATES_PER_UPDATE};
+use arb_contracts::{Address, ExecutionProfileId};
 
 use crate::coverage::CoveragePolicy;
 
@@ -55,17 +55,17 @@ pub struct SearcherConfig {
     pub feed_bind: SocketAddr,
     pub profile_id: ExecutionProfileId,
     pub event_channel_capacity: usize,
+    pub swap_event_channel_capacity: usize,
     pub candidate_ttl_slots: u64,
     pub active_id_drift_bins: u32,
     pub bin_array_budget: usize,
-    pub activity_window: Duration,
     pub evaluation_interval: Duration,
     pub max_total_fee_bps: u32,
     pub excluded_target_mints: BTreeSet<Address>,
-    pub max_routes_per_target: usize,
-    pub score_activity_weight: i128,
-    pub score_movement_weight: i128,
-    pub score_fee_weight: i128,
+    pub min_pump_swaps_1m: u64,
+    pub min_pump_amplitude_1m_bps: u32,
+    pub min_pump_swap_quote_lamports: u64,
+    pub volatility_bucket_bps: [u32; 4],
     pub rpc_timeout: Duration,
     pub snapshot_rpc_timeout: Duration,
     pub checkpoint_path: PathBuf,
@@ -98,10 +98,12 @@ impl SearcherConfig {
             IngestionTransport::Yellowstone if grpc_url.is_none() => {
                 bail!("SEARCHER_GRPC_URL is required for Yellowstone ingestion");
             }
-            IngestionTransport::Wss if wss_url.is_none() => {
-                bail!("SEARCHER_WSS_URL is required for WSS ingestion");
+            IngestionTransport::Wss => {
+                bail!(
+                    "WSS ingestion cannot supply the required successful self-CPI swap events; use Yellowstone ingestion"
+                );
             }
-            _ => {}
+            IngestionTransport::Yellowstone => {}
         }
         let feed_bind: SocketAddr = parse("CANDIDATE_FEED_BIND", "127.0.0.1:50051")?;
         if !feed_bind.ip().is_loopback()
@@ -113,24 +115,25 @@ impl SearcherConfig {
         if event_channel_capacity < 64 {
             bail!("SEARCHER_EVENT_CHANNEL_CAPACITY must be at least 64");
         }
+        let swap_event_channel_capacity = parse("SEARCHER_SWAP_EVENT_CHANNEL_CAPACITY", "8192")?;
+        if swap_event_channel_capacity < 64 {
+            bail!("SEARCHER_SWAP_EVENT_CHANNEL_CAPACITY must be at least 64");
+        }
         let candidate_ttl_slots = parse("SEARCHER_CANDIDATE_TTL_SLOTS", "32")?;
         let active_id_drift_bins = parse("SEARCHER_ACTIVE_ID_DRIFT_BINS", "32")?;
         let bin_array_budget = parse("SEARCHER_COVERAGE_BIN_ARRAY_BUDGET", "4")?;
         CoveragePolicy::new(active_id_drift_bins, bin_array_budget)
             .map_err(|error| anyhow::anyhow!("invalid Searcher coverage policy: {error:?}"))?;
-        let activity_window = Duration::from_secs(parse("SEARCHER_ACTIVITY_WINDOW_SECS", "120")?);
         let evaluation_interval =
             Duration::from_millis(parse("SEARCHER_EVALUATION_INTERVAL_MS", "50")?);
         let excluded_target_mints = parse_address_set(
             "SEARCHER_EXCLUDED_TARGET_MINTS",
             DEFAULT_EXCLUDED_TARGET_MINTS,
         )?;
-        let max_routes_per_target = parse("SEARCHER_MAX_ROUTES_PER_TARGET", "1")?;
-        if max_routes_per_target == 0 || max_routes_per_target > MAX_CANDIDATES_PER_UPDATE {
-            bail!(
-                "SEARCHER_MAX_ROUTES_PER_TARGET must be between 1 and {MAX_CANDIDATES_PER_UPDATE}"
-            );
-        }
+        let volatility_bucket_bps = parse_volatility_buckets(
+            &env::var("SEARCHER_VOLATILITY_BUCKET_BPS")
+                .unwrap_or_else(|_| "200,500,1000,2000".to_owned()),
+        )?;
         let rpc_timeout = Duration::from_millis(parse("SEARCHER_RPC_TIMEOUT_MS", "15000")?);
         let grpc_connect_timeout =
             Duration::from_millis(parse("SEARCHER_GRPC_CONNECT_TIMEOUT_MS", "10000")?);
@@ -145,7 +148,6 @@ impl SearcherConfig {
         let replay_overlap_slots = parse("SEARCHER_REPLAY_OVERLAP_SLOTS", "32")?;
         let max_replay_slots = parse("SEARCHER_MAX_REPLAY_SLOTS", "4096")?;
         if candidate_ttl_slots == 0
-            || activity_window.is_zero()
             || rpc_timeout.is_zero()
             || grpc_connect_timeout.is_zero()
             || evaluation_interval.is_zero()
@@ -171,15 +173,6 @@ impl SearcherConfig {
         {
             bail!("searcher replay slots must be non-zero, ordered, and bounded");
         }
-        let score_activity_weight = required_parse("SEARCHER_SCORE_ACTIVITY_WEIGHT")?;
-        let score_movement_weight = required_parse("SEARCHER_SCORE_MOVEMENT_WEIGHT")?;
-        let score_fee_weight = required_parse("SEARCHER_SCORE_FEE_WEIGHT")?;
-        if score_activity_weight < 0 || score_movement_weight < 0 || score_fee_weight < 0 {
-            bail!("searcher score weights must not be negative");
-        }
-        if score_activity_weight == 0 && score_movement_weight == 0 && score_fee_weight == 0 {
-            bail!("at least one searcher score weight must be positive");
-        }
         Ok(Self {
             rpc_url,
             snapshot_rpc_url,
@@ -191,17 +184,17 @@ impl SearcherConfig {
             feed_bind,
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),
             event_channel_capacity,
+            swap_event_channel_capacity,
             candidate_ttl_slots,
             active_id_drift_bins,
             bin_array_budget,
-            activity_window,
             evaluation_interval,
             max_total_fee_bps: parse("SEARCHER_MAX_TOTAL_FEE_BPS", "500")?,
             excluded_target_mints,
-            max_routes_per_target,
-            score_activity_weight,
-            score_movement_weight,
-            score_fee_weight,
+            min_pump_swaps_1m: parse("SEARCHER_MIN_PUMP_SWAPS_1M", "10")?,
+            min_pump_amplitude_1m_bps: parse("SEARCHER_MIN_PUMP_AMPLITUDE_1M_BPS", "200")?,
+            min_pump_swap_quote_lamports: parse("SEARCHER_MIN_PUMP_SWAP_QUOTE_LAMPORTS", "0")?,
+            volatility_bucket_bps,
             rpc_timeout,
             snapshot_rpc_timeout,
             checkpoint_path,
@@ -218,16 +211,6 @@ impl SearcherConfig {
             bin_array_budget: self.bin_array_budget,
         }
     }
-}
-
-fn required_parse<T>(name: &'static str) -> Result<T>
-where
-    T: FromStr,
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    required(name)?
-        .parse()
-        .with_context(|| format!("invalid value for {name}"))
 }
 
 fn required(name: &'static str) -> Result<String> {
@@ -260,4 +243,34 @@ fn parse_address_set(name: &'static str, default: &'static str) -> Result<BTreeS
         .filter(|value| !value.is_empty())
         .map(|value| Address::from_str(value).with_context(|| format!("invalid address in {name}")))
         .collect()
+}
+
+fn parse_volatility_buckets(value: &str) -> Result<[u32; 4]> {
+    let values: Vec<u32> = value
+        .split(',')
+        .map(str::trim)
+        .map(|value| value.parse().context("invalid volatility bucket boundary"))
+        .collect::<Result<_>>()?;
+    let values: [u32; 4] = values
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("SEARCHER_VOLATILITY_BUCKET_BPS must contain four values"))?;
+    if values[0] == 0 || !values.windows(2).all(|pair| pair[0] < pair[1]) {
+        bail!("SEARCHER_VOLATILITY_BUCKET_BPS values must be positive and strictly increasing");
+    }
+    Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volatility_buckets_must_be_complete_and_strictly_ordered() {
+        assert_eq!(
+            parse_volatility_buckets("200,500,1000,2000").unwrap(),
+            [200, 500, 1_000, 2_000]
+        );
+        assert!(parse_volatility_buckets("200,500,500,2000").is_err());
+        assert!(parse_volatility_buckets("200,500,1000").is_err());
+    }
 }

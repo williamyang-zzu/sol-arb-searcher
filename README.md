@@ -38,7 +38,8 @@ deferred choices, and minimum verification requirements.
 
 ## Runtime flow
 
-1. `sol-arb-searcher` opens Yellowstone gRPC account and slot
+1. `sol-arb-searcher` opens Yellowstone gRPC account, successful-transaction,
+   and slot
    streams before taking discriminator-filtered Pump Pool and Meteora Pair
    directory snapshots. It joins directories by mint, fetches only matched
    routes' token owners and active BinArray/Bitmap support accounts, replays
@@ -48,12 +49,17 @@ deferred choices, and minimum verification requirements.
    or incomplete case falls back to the fenced full snapshot. WSS remains an
    explicit rollback transport. `SEARCHER_SNAPSHOT_RPC_URL` may isolate
    directory reads from ordinary RPC with no silent provider fallback. A
-   program-wide transaction feed is deliberately disabled until it has a
-   route-aware, independently bounded consumer.
+   successful swaps are normalized into a separate bounded lane so transaction
+   bursts cannot block authoritative account-state recovery. Standard WSS is
+   not accepted by the production ranker because Anchor self-CPI event payloads
+   are not guaranteed to appear in logs.
 2. It joins WSOL markets by target mint, keeps only supported token Programs,
-   derives relevant DLMM Bin Arrays, maintains a non-destructive ranked set,
-   and exposes an ordered set of at most ten current candidates over internal
-   gRPC.
+   derives relevant DLMM Bin Arrays, and maintains an immediately preceding
+   60-second Pump activity/price-movement window from successful swaps. After
+   warm-up, affected mints are reranked incrementally; each mint contributes
+   one executable Pump/Meteora route, and an ordered set of at most ten current
+   candidates is exposed over internal gRPC. This stage prepares account
+   coverage only and does not perform an off-chain arbitrage quote.
 3. `sol-arb-executor-client` subscribes to that latest state, selects the first
    ready candidate, and independently ticks at the configured absolute cadence.
    A missed tick is skipped instead of replayed as a burst. A confirmed
@@ -64,7 +70,8 @@ deferred choices, and minimum verification requirements.
    a bounded background task and never waits for the preceding confirmation.
 
 When no candidate is publishable, Searcher emits a throttled, address-free
-diagnostic snapshot every ten seconds. It reports only aggregate ingestion,
+diagnostic snapshot every minute. The same low-frequency pass reconciles the
+incrementally maintained ranking index. It reports only aggregate ingestion,
 pool-join, missing-account, fee-filter, and freshness counts; endpoints,
 wallets, account addresses, and ranking parameters are excluded.
 
@@ -76,7 +83,7 @@ the first mode leaves direction selection to the on-chain Program.
 
 Copy `.env.example` to an untracked `.env` and replace placeholders locally.
 Searcher and Executor Client use separate RPC variables so they can later run
-on different hosts. Exact ranking weights remain local configuration, not
+on different hosts. Candidate thresholds remain local configuration, not
 shared contracts or logs.
 
 Start Searcher before Executor Client:
