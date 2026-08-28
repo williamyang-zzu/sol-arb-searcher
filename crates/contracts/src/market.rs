@@ -61,7 +61,7 @@ pub enum AddressError {
     InvalidLength,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct CandidateKey {
     pub target_mint: Address,
     pub pump_pool: Address,

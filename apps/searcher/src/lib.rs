@@ -6,6 +6,7 @@ pub mod config;
 pub mod coverage;
 pub mod ingestion;
 pub mod materializer;
+pub mod opportunity;
 pub mod pool_registry;
 pub mod publisher;
 pub mod recovery;

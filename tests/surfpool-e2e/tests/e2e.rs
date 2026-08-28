@@ -21,7 +21,8 @@ use sol_arb_executor_client::{
     transaction_builder::{build_and_sign, EnvelopeConfig, SubmissionNonce},
 };
 use sol_arb_searcher::{
-    candidate::{RankedCandidateSet, RankingPolicy},
+    candidate::RankedCandidateSet,
+    opportunity::{OpportunityPolicy, OpportunitySelectionPolicy},
     pool_registry::{PoolRegistry, RegistryHealth},
     publisher::CandidatePublisher,
 };
@@ -414,10 +415,13 @@ fn candidate_from_fixture(fixture: &RuntimeFixture) -> Result<CandidateUpdate> {
         10_000,
         20_000,
         BTreeSet::new(),
-        RankingPolicy {
-            min_pump_swaps_1m: 0,
-            min_pump_amplitude_1m_bps: 0,
-            volatility_bucket_bps: [200, 500, 1_000, 2_000],
+        OpportunitySelectionPolicy {
+            tracker: OpportunityPolicy::default(),
+            minimum_pump_trades_10s: 0,
+            minimum_pump_trades_60s: 0,
+            maximum_pump_last_trade_age: Duration::from_secs(1),
+            minimum_opportunity_starts_60s: 0,
+            minimum_average_started_duration: Duration::ZERO,
         },
     );
     ranked.replace(registry.candidates());

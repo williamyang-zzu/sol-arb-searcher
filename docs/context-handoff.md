@@ -209,7 +209,8 @@ pool filter and exposed the cost of eagerly materializing every joined route.
 ADR-036 now separates the complete compact relationship universe from a bounded
 warm execution set. Token owners, complete Pump/Meteora state, reserve balances,
 and `BinArray`/bitmap coverage are loaded asynchronously only for warm routes;
-checkpoint schema 4 persists only the compact directory and Pump global state.
+checkpoint schema 5 persists only the compact directory (including Meteora
+target-token X/Y orientation) and Pump global state.
 A Meteora pool whose two reserve balances are zero is excluded at pool scope,
 without excluding another viable pool for the same Token. Deterministic local
 tests and strict linting cover the new boundary; a full read-only mainnet scale

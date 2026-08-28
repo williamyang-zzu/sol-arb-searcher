@@ -29,6 +29,7 @@ const GLOBAL_CREATOR_FEE_OFFSET: usize = 313;
 const GLOBAL_BUYBACK_RECIPIENTS_OFFSET: usize = 643;
 const EVENT_POOL_BASE_RESERVES_OFFSET: usize = 8 + 5 * 8;
 const EVENT_POOL_QUOTE_RESERVES_OFFSET: usize = 8 + 6 * 8;
+const EVENT_BASE_AMOUNT_OFFSET: usize = 16;
 const EVENT_USER_QUOTE_AMOUNT_OFFSET: usize = 8 + 13 * 8;
 const EVENT_POOL_OFFSET: usize = 8 + 14 * 8;
 
@@ -99,9 +100,12 @@ pub enum PumpSwapKind {
 pub struct PumpSwapEvent {
     pub kind: PumpSwapKind,
     pub pool: Address,
+    /// Actual base-token amount transferred to/from the user.
+    pub base_amount: u64,
+    /// Actual user-side quote-token amount, inclusive of protocol-defined fees.
+    pub quote_amount: u64,
     pub pool_base_token_reserves: u64,
     pub pool_quote_token_reserves: u64,
-    pub user_quote_amount: u64,
 }
 
 /// Decodes the prefix shared by the pinned Pump buy and sell events.
@@ -126,9 +130,10 @@ pub fn parse_swap_event(data: &[u8]) -> Result<Option<PumpSwapEvent>, PumpDecode
     Ok(Some(PumpSwapEvent {
         kind,
         pool: read_address(data, EVENT_POOL_OFFSET)?,
+        base_amount: read_nonzero_u64(data, EVENT_BASE_AMOUNT_OFFSET)?,
+        quote_amount: read_nonzero_u64(data, EVENT_USER_QUOTE_AMOUNT_OFFSET)?,
         pool_base_token_reserves,
         pool_quote_token_reserves,
-        user_quote_amount: read_u64(data, EVENT_USER_QUOTE_AMOUNT_OFFSET)?,
     }))
 }
 
@@ -237,6 +242,14 @@ fn read_u64(data: &[u8], offset: usize) -> Result<u64, PumpDecodeError> {
     Ok(u64::from_le_bytes(value))
 }
 
+fn read_nonzero_u64(data: &[u8], offset: usize) -> Result<u64, PumpDecodeError> {
+    let value = read_u64(data, offset)?;
+    if value == 0 {
+        return Err(PumpDecodeError::InvalidEventAmounts);
+    }
+    Ok(value)
+}
+
 fn read_i128(data: &[u8], offset: usize) -> Result<i128, PumpDecodeError> {
     let value = data
         .get(offset..offset + 16)
@@ -262,6 +275,8 @@ pub enum PumpDecodeError {
     InvalidVirtualReserves,
     #[error("Pump swap event contains zero post-swap reserves")]
     InvalidEventReserves,
+    #[error("Pump swap event contains a zero executed amount")]
+    InvalidEventAmounts,
 }
 
 #[cfg(test)]
@@ -344,6 +359,8 @@ mod tests {
         ] {
             let mut data = vec![0; EVENT_POOL_OFFSET + 32];
             data[..8].copy_from_slice(&discriminator);
+            data[EVENT_BASE_AMOUNT_OFFSET..EVENT_BASE_AMOUNT_OFFSET + 8]
+                .copy_from_slice(&44_u64.to_le_bytes());
             data[EVENT_POOL_BASE_RESERVES_OFFSET..EVENT_POOL_BASE_RESERVES_OFFSET + 8]
                 .copy_from_slice(&11_u64.to_le_bytes());
             data[EVENT_POOL_QUOTE_RESERVES_OFFSET..EVENT_POOL_QUOTE_RESERVES_OFFSET + 8]
@@ -355,9 +372,10 @@ mod tests {
             let event = parse_swap_event(&data).unwrap().unwrap();
             assert_eq!(event.kind, expected_kind);
             assert_eq!(event.pool, Address::new([7; 32]));
+            assert_eq!(event.base_amount, 44);
+            assert_eq!(event.quote_amount, 33);
             assert_eq!(event.pool_base_token_reserves, 11);
             assert_eq!(event.pool_quote_token_reserves, 22);
-            assert_eq!(event.user_quote_amount, 33);
         }
     }
 

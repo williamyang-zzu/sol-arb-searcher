@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 use arb_contracts::{Address, ExecutionProfileId};
 
 use crate::coverage::CoveragePolicy;
+use crate::opportunity::{OpportunityPolicy, OpportunitySelectionPolicy};
 
 const DEFAULT_EXCLUDED_TARGET_MINTS: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
@@ -62,10 +63,8 @@ pub struct SearcherConfig {
     pub evaluation_interval: Duration,
     pub max_total_fee_bps: u32,
     pub excluded_target_mints: BTreeSet<Address>,
-    pub min_pump_swaps_1m: u64,
-    pub min_pump_amplitude_1m_bps: u32,
+    pub opportunity_selection: OpportunitySelectionPolicy,
     pub min_pump_swap_quote_lamports: u64,
-    pub volatility_bucket_bps: [u32; 4],
     pub warm_set_size: usize,
     pub materializer_concurrency: usize,
     pub materialization_refresh_interval: Duration,
@@ -134,10 +133,6 @@ impl SearcherConfig {
             "SEARCHER_EXCLUDED_TARGET_MINTS",
             DEFAULT_EXCLUDED_TARGET_MINTS,
         )?;
-        let volatility_bucket_bps = parse_volatility_buckets(
-            &env::var("SEARCHER_VOLATILITY_BUCKET_BPS")
-                .unwrap_or_else(|_| "200,500,1000,2000".to_owned()),
-        )?;
         let warm_set_size = parse("SEARCHER_WARM_SET_SIZE", "32")?;
         let materializer_concurrency = parse("SEARCHER_MATERIALIZER_CONCURRENCY", "4")?;
         let materialization_refresh_interval =
@@ -195,6 +190,38 @@ impl SearcherConfig {
         {
             bail!("searcher replay slots must be non-zero, ordered, and bounded");
         }
+        let opportunity_selection = OpportunitySelectionPolicy {
+            tracker: OpportunityPolicy {
+                maximum_price_age: Duration::from_millis(parse(
+                    "SEARCHER_MAX_TRADE_PRICE_AGE_MS",
+                    "2000",
+                )?),
+                maximum_notional_ratio_bps: parse(
+                    "SEARCHER_MAX_OBSERVED_TRADE_NOTIONAL_RATIO_BPS",
+                    "20000",
+                )?,
+                start_bps: parse("SEARCHER_OPPORTUNITY_START_BPS", "60")?,
+                end_bps: parse("SEARCHER_OPPORTUNITY_END_BPS", "40")?,
+            },
+            minimum_pump_trades_10s: parse("SEARCHER_MIN_PUMP_TRADES_10S", "2")?,
+            minimum_pump_trades_60s: parse("SEARCHER_MIN_PUMP_SWAPS_1M", "10")?,
+            maximum_pump_last_trade_age: Duration::from_millis(parse(
+                "SEARCHER_MAX_PUMP_LAST_TRADE_AGE_MS",
+                "2000",
+            )?),
+            minimum_opportunity_starts_60s: parse("SEARCHER_MIN_OPPORTUNITIES_60S", "1")?,
+            minimum_average_started_duration: Duration::from_millis(parse(
+                "SEARCHER_MIN_AVG_OPPORTUNITY_DURATION_MS",
+                "50",
+            )?),
+        };
+        if !opportunity_selection.is_valid()
+            || opportunity_selection.tracker.maximum_price_age > Duration::from_secs(60)
+            || opportunity_selection.maximum_pump_last_trade_age > Duration::from_secs(60)
+            || opportunity_selection.minimum_average_started_duration > Duration::from_secs(60)
+        {
+            bail!("Searcher opportunity-selection timings or thresholds are invalid");
+        }
         Ok(Self {
             rpc_url,
             snapshot_rpc_url,
@@ -213,10 +240,8 @@ impl SearcherConfig {
             evaluation_interval,
             max_total_fee_bps: parse("SEARCHER_MAX_TOTAL_FEE_BPS", "500")?,
             excluded_target_mints,
-            min_pump_swaps_1m: parse("SEARCHER_MIN_PUMP_SWAPS_1M", "10")?,
-            min_pump_amplitude_1m_bps: parse("SEARCHER_MIN_PUMP_AMPLITUDE_1M_BPS", "200")?,
+            opportunity_selection,
             min_pump_swap_quote_lamports: parse("SEARCHER_MIN_PUMP_SWAP_QUOTE_LAMPORTS", "0")?,
-            volatility_bucket_bps,
             warm_set_size,
             materializer_concurrency,
             materialization_refresh_interval,
@@ -269,34 +294,4 @@ fn parse_address_set(name: &'static str, default: &'static str) -> Result<BTreeS
         .filter(|value| !value.is_empty())
         .map(|value| Address::from_str(value).with_context(|| format!("invalid address in {name}")))
         .collect()
-}
-
-fn parse_volatility_buckets(value: &str) -> Result<[u32; 4]> {
-    let values: Vec<u32> = value
-        .split(',')
-        .map(str::trim)
-        .map(|value| value.parse().context("invalid volatility bucket boundary"))
-        .collect::<Result<_>>()?;
-    let values: [u32; 4] = values
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("SEARCHER_VOLATILITY_BUCKET_BPS must contain four values"))?;
-    if values[0] == 0 || !values.windows(2).all(|pair| pair[0] < pair[1]) {
-        bail!("SEARCHER_VOLATILITY_BUCKET_BPS values must be positive and strictly increasing");
-    }
-    Ok(values)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn volatility_buckets_must_be_complete_and_strictly_ordered() {
-        assert_eq!(
-            parse_volatility_buckets("200,500,1000,2000").unwrap(),
-            [200, 500, 1_000, 2_000]
-        );
-        assert!(parse_volatility_buckets("200,500,500,2000").is_err());
-        assert!(parse_volatility_buckets("200,500,1000").is_err());
-    }
 }

@@ -23,6 +23,7 @@ pub struct MarketUniverse {
     tokens: HashMap<Address, TokenUniverseEntry>,
     pump_targets: HashMap<Address, Address>,
     meteora_targets: HashMap<Address, Address>,
+    meteora_target_is_x: HashMap<Address, bool>,
 }
 
 impl MarketUniverse {
@@ -55,7 +56,11 @@ impl MarketUniverse {
         for pair in meteora_pairs {
             if let Some(target) = target_mint_for_pair(pair, wsol) {
                 if joined.contains(&target) {
-                    universe.insert_meteora(pair.address, target);
+                    universe.insert_meteora_with_side(
+                        pair.address,
+                        target,
+                        pair.token_x_mint == target,
+                    );
                 }
             }
         }
@@ -82,11 +87,16 @@ impl MarketUniverse {
     }
 
     pub fn insert_meteora(&mut self, pair: Address, target: Address) {
+        self.insert_meteora_with_side(pair, target, true);
+    }
+
+    pub fn insert_meteora_with_side(&mut self, pair: Address, target: Address, target_is_x: bool) {
         if let Some(previous) = self.meteora_targets.insert(pair, target) {
             if previous != target {
                 self.remove_meteora_from_target(pair, previous);
             }
         }
+        self.meteora_target_is_x.insert(pair, target_is_x);
         let entry = self
             .tokens
             .entry(target)
@@ -105,6 +115,11 @@ impl MarketUniverse {
             .get(&pool)
             .or_else(|| self.meteora_targets.get(&pool))
             .copied()
+    }
+
+    #[must_use]
+    pub fn meteora_target_is_x(&self, pair: Address) -> Option<bool> {
+        self.meteora_target_is_x.get(&pair).copied()
     }
 
     #[must_use]
@@ -157,10 +172,17 @@ impl MarketUniverse {
         let mut values: Vec<_> = self
             .meteora_targets
             .iter()
-            .map(|(address, target)| MeteoraPairDirectorySnapshot {
-                address: *address,
-                token_x_mint: *target,
-                token_y_mint: wsol,
+            .map(|(address, target)| {
+                let target_is_x = self
+                    .meteora_target_is_x
+                    .get(address)
+                    .copied()
+                    .unwrap_or(true);
+                MeteoraPairDirectorySnapshot {
+                    address: *address,
+                    token_x_mint: if target_is_x { *target } else { wsol },
+                    token_y_mint: if target_is_x { wsol } else { *target },
+                }
             })
             .collect();
         values.sort_unstable_by_key(|pair| pair.address);
@@ -187,6 +209,7 @@ impl MarketUniverse {
         if let Some(entry) = self.tokens.get_mut(&target) {
             entry.meteora_pairs.retain(|address| *address != pair);
         }
+        self.meteora_target_is_x.remove(&pair);
     }
 }
 
@@ -258,5 +281,29 @@ mod tests {
         let entry = universe.entry(address(9)).unwrap();
         assert_eq!(entry.meteora_pairs.len(), 2);
         assert_eq!(universe.target_for_pool(address(3)), Some(address(9)));
+    }
+
+    #[test]
+    fn directory_round_trip_preserves_target_token_side() {
+        let wsol = wsol_address();
+        let target = address(9);
+        let pair = address(3);
+        let universe = MarketUniverse::from_directories(
+            &[PumpPoolDirectorySnapshot {
+                address: address(1),
+                base_mint: target,
+                quote_mint: wsol,
+            }],
+            &[MeteoraPairDirectorySnapshot {
+                address: pair,
+                token_x_mint: wsol,
+                token_y_mint: target,
+            }],
+            wsol,
+        );
+        assert_eq!(universe.meteora_target_is_x(pair), Some(false));
+        let persisted = universe.meteora_directory();
+        assert_eq!(persisted[0].token_x_mint, wsol);
+        assert_eq!(persisted[0].token_y_mint, target);
     }
 }

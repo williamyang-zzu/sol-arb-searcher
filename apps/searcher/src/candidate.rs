@@ -4,36 +4,13 @@ use std::collections::{BTreeSet, HashMap};
 
 use arb_contracts::{Address, CandidateId, CandidateUpdate, ExecutionProfileId, SnapshotRef};
 
-use crate::pool_registry::CandidateContext;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RankingPolicy {
-    pub min_pump_swaps_1m: u64,
-    pub min_pump_amplitude_1m_bps: u32,
-    pub volatility_bucket_bps: [u32; 4],
-}
-
-impl RankingPolicy {
-    #[must_use]
-    pub fn volatility_bucket(self, amplitude_bps: u32) -> u8 {
-        match self
-            .volatility_bucket_bps
-            .iter()
-            .take_while(|boundary| amplitude_bps >= **boundary)
-            .count()
-        {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            _ => 4,
-        }
-    }
-}
+use crate::{opportunity::OpportunitySelectionPolicy, pool_registry::CandidateContext};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RankKey {
-    volatility_bucket: u8,
+    opportunity_start_count_60s: u64,
+    current_opportunity: bool,
+    pump_swap_count_10s: u64,
     pump_swap_count_1m: u64,
     pump_amplitude_1m_bps: u32,
     meteora_fee_rate: u128,
@@ -42,8 +19,10 @@ struct RankKey {
 
 impl Ord for RankKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.volatility_bucket
-            .cmp(&other.volatility_bucket)
+        self.opportunity_start_count_60s
+            .cmp(&other.opportunity_start_count_60s)
+            .then_with(|| self.current_opportunity.cmp(&other.current_opportunity))
+            .then_with(|| self.pump_swap_count_10s.cmp(&other.pump_swap_count_10s))
             .then_with(|| self.pump_swap_count_1m.cmp(&other.pump_swap_count_1m))
             .then_with(|| self.pump_amplitude_1m_bps.cmp(&other.pump_amplitude_1m_bps))
             .then_with(|| other.meteora_fee_rate.cmp(&self.meteora_fee_rate))
@@ -71,7 +50,7 @@ pub struct RankedCandidateSet {
     ttl_slots: u64,
     max_total_fee_bps: u32,
     excluded_target_mints: BTreeSet<Address>,
-    policy: RankingPolicy,
+    policy: OpportunitySelectionPolicy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,7 +59,7 @@ pub struct RankingDiagnostics {
     pub target_filtered: usize,
     pub fee_filtered: usize,
     pub activity_filtered: usize,
-    pub amplitude_filtered: usize,
+    pub opportunity_filtered: usize,
     pub eligible_candidates: usize,
 }
 
@@ -98,7 +77,7 @@ impl RankedCandidateSet {
         ttl_slots: u64,
         max_total_fee_bps: u32,
         excluded_target_mints: BTreeSet<Address>,
-        policy: RankingPolicy,
+        policy: OpportunitySelectionPolicy,
     ) -> Self {
         Self {
             entries: HashMap::new(),
@@ -174,7 +153,7 @@ impl RankedCandidateSet {
         let mut target_filtered = 0_usize;
         let mut fee_filtered = 0_usize;
         let mut activity_filtered = 0_usize;
-        let mut amplitude_filtered = 0_usize;
+        let mut opportunity_filtered = 0_usize;
         for context in candidates {
             if self
                 .excluded_target_mints
@@ -188,17 +167,35 @@ impl RankedCandidateSet {
                 fee_filtered = fee_filtered.saturating_add(1);
                 continue;
             }
-            if context.pump_swap_count_1m < self.policy.min_pump_swaps_1m {
+            if context.pump_swap_count_10s < self.policy.minimum_pump_trades_10s
+                || context.pump_swap_count_1m < self.policy.minimum_pump_trades_60s
+            {
                 activity_filtered = activity_filtered.saturating_add(1);
                 continue;
             }
-            if context.pump_amplitude_1m_bps < self.policy.min_pump_amplitude_1m_bps {
-                amplitude_filtered = amplitude_filtered.saturating_add(1);
+            let minimum_average_ms = self
+                .policy
+                .minimum_average_started_duration
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX);
+            if self.policy.minimum_opportunity_starts_60s > 0
+                && (!context.opportunity.price_gap_valid
+                    || context.opportunity.opportunity_start_count_60s
+                        < self.policy.minimum_opportunity_starts_60s
+                    || context
+                        .opportunity
+                        .average_started_opportunity_duration_ms_60s
+                        < minimum_average_ms)
+            {
+                opportunity_filtered = opportunity_filtered.saturating_add(1);
                 continue;
             }
             let id = context.key.id();
             let rank_key = RankKey {
-                volatility_bucket: self.policy.volatility_bucket(context.pump_amplitude_1m_bps),
+                opportunity_start_count_60s: context.opportunity.opportunity_start_count_60s,
+                current_opportunity: context.opportunity.current_opportunity,
+                pump_swap_count_10s: context.pump_swap_count_10s,
                 pump_swap_count_1m: context.pump_swap_count_1m,
                 pump_amplitude_1m_bps: context.pump_amplitude_1m_bps,
                 meteora_fee_rate: context.meteora_fee_rate,
@@ -206,7 +203,9 @@ impl RankedCandidateSet {
             };
             let version = previous
                 .get(&id)
-                .filter(|entry| entry.rank_key == rank_key && entry.context == context)
+                .filter(|entry| {
+                    entry.rank_key == rank_key && same_publishable_context(&entry.context, &context)
+                })
                 .map_or_else(
                     || {
                         let version = self.next_version;
@@ -236,7 +235,7 @@ impl RankedCandidateSet {
             target_filtered,
             fee_filtered,
             activity_filtered,
-            amplitude_filtered,
+            opportunity_filtered,
             eligible_candidates: self.entries.len(),
         }
     }
@@ -284,9 +283,18 @@ impl RankedCandidateSet {
     }
 }
 
+fn same_publishable_context(left: &CandidateContext, right: &CandidateContext) -> bool {
+    left.key == right.key
+        && left.source_slot == right.source_slot
+        && left.pump_fee_bps == right.pump_fee_bps
+        && left.meteora_fee_bps == right.meteora_fee_bps
+        && left.market == right.market
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::opportunity::{OpportunityPolicy, OpportunitySummary};
     use arb_contracts::{CandidateKey, MarketExecutionContext};
 
     fn context(
@@ -296,6 +304,7 @@ mod tests {
         amplitude: u32,
         fee_bps: u32,
         fee_rate: u128,
+        opportunities: u64,
     ) -> CandidateContext {
         CandidateContext {
             key: CandidateKey {
@@ -307,8 +316,17 @@ mod tests {
             pump_fee_bps: 0,
             meteora_fee_bps: fee_bps,
             meteora_fee_rate: fee_rate,
+            pump_swap_count_10s: swaps,
             pump_swap_count_1m: swaps,
             pump_amplitude_1m_bps: amplitude,
+            opportunity: OpportunitySummary {
+                price_gap_valid: true,
+                current_opportunity: true,
+                opportunity_start_count_60s: opportunities,
+                opportunity_occupied_time_ms_60s: 100,
+                average_started_opportunity_duration_ms_60s: 100,
+                ..OpportunitySummary::default()
+            },
             market: MarketExecutionContext {
                 target_token_program: Address::new([10; 32]),
                 pump_is_cashback_coin: false,
@@ -333,36 +351,41 @@ mod tests {
             32,
             500,
             BTreeSet::new(),
-            RankingPolicy {
-                min_pump_swaps_1m: 2,
-                min_pump_amplitude_1m_bps: 100,
-                volatility_bucket_bps: [200, 500, 1_000, 2_000],
+            OpportunitySelectionPolicy {
+                tracker: OpportunityPolicy::default(),
+                minimum_pump_trades_10s: 2,
+                minimum_pump_trades_60s: 2,
+                maximum_pump_last_trade_age: std::time::Duration::from_secs(2),
+                minimum_opportunity_starts_60s: 1,
+                minimum_average_started_duration: std::time::Duration::from_millis(50),
             },
         )
     }
 
     #[test]
-    fn filters_fee_activity_and_amplitude_before_ranking() {
+    fn filters_fee_activity_and_opportunity_quality_before_ranking() {
         let mut ranked = set();
+        let mut invalid_opportunity = context(3, 3, 10, 50, 20, 20, 1);
+        invalid_opportunity.opportunity.price_gap_valid = false;
         let diagnostics = ranked.replace(vec![
-            context(1, 1, 10, 1_000, 20, 20),
-            context(2, 2, 1, 1_000, 20, 20),
-            context(3, 3, 10, 50, 20, 20),
-            context(4, 4, 10, 1_000, 600, 600),
+            context(1, 1, 10, 1_000, 20, 20, 1),
+            context(2, 2, 1, 1_000, 20, 20, 1),
+            invalid_opportunity,
+            context(4, 4, 10, 1_000, 600, 600, 1),
         ]);
         assert_eq!(diagnostics.eligible_candidates, 1);
         assert_eq!(diagnostics.activity_filtered, 1);
-        assert_eq!(diagnostics.amplitude_filtered, 1);
+        assert_eq!(diagnostics.opportunity_filtered, 1);
         assert_eq!(diagnostics.fee_filtered, 1);
     }
 
     #[test]
-    fn bucket_precedes_swap_count_and_exact_amplitude() {
+    fn opportunity_count_precedes_current_activity_and_amplitude() {
         let mut ranked = set();
         ranked.replace(vec![
-            context(1, 1, 100, 900, 20, 20),
-            context(2, 2, 2, 1_000, 20, 20),
-            context(3, 3, 3, 1_000, 20, 20),
+            context(1, 1, 100, 900, 20, 20, 1),
+            context(2, 2, 2, 1_000, 20, 20, 2),
+            context(3, 3, 3, 1_000, 20, 20, 2),
         ]);
         let top = ranked.top(1, 100, 3);
         assert_eq!(top[0].key.target_mint, Address::new([3; 32]));
@@ -374,8 +397,8 @@ mod tests {
     fn lower_meteora_fee_wins_after_market_metrics_tie() {
         let mut ranked = set();
         ranked.replace(vec![
-            context(1, 1, 10, 1_000, 20, 30),
-            context(2, 2, 10, 1_000, 20, 20),
+            context(1, 1, 10, 1_000, 20, 30, 1),
+            context(2, 2, 10, 1_000, 20, 20, 1),
         ]);
         assert_eq!(
             ranked.best(1, 100).unwrap().key.target_mint,
@@ -386,7 +409,7 @@ mod tests {
     #[test]
     fn stale_candidate_is_not_published() {
         let mut ranked = set();
-        ranked.replace(vec![context(1, 1, 10, 1_000, 20, 20)]);
+        ranked.replace(vec![context(1, 1, 10, 1_000, 20, 20, 1)]);
         assert!(ranked.best(1, 133).is_none());
     }
 
@@ -394,8 +417,8 @@ mod tests {
     fn targeted_replace_preserves_unrelated_candidate_and_removes_target() {
         let mut ranked = set();
         ranked.replace(vec![
-            context(1, 1, 10, 1_000, 20, 20),
-            context(2, 2, 10, 1_000, 20, 20),
+            context(1, 1, 10, 1_000, 20, 20, 1),
+            context(2, 2, 10, 1_000, 20, 20, 1),
         ]);
         ranked.replace_targets(&BTreeSet::from([Address::new([1; 32])]), Vec::new());
         let top = ranked.top(1, 100, 10);
@@ -408,7 +431,7 @@ mod tests {
         let mut ranked = set();
         ranked.replace(
             (2..=21)
-                .map(|value| context(value, value, u64::from(value), 1_000, 20, 20))
+                .map(|value| context(value, value, u64::from(value), 1_000, 20, 20, 1))
                 .collect(),
         );
         assert_eq!(ranked.top(1, 100, 10).len(), 10);
@@ -419,8 +442,8 @@ mod tests {
     fn publication_freshness_advances_without_changing_rank() {
         let mut ranked = set();
         ranked.replace(vec![
-            context(1, 1, 10, 1_000, 20, 20),
-            context(2, 2, 20, 1_000, 20, 20),
+            context(1, 1, 10, 1_000, 20, 20, 1),
+            context(2, 2, 20, 1_000, 20, 20, 1),
         ]);
         let before = ranked.top(1, 100, 2);
         assert!(ranked.refresh_source_slot(110));

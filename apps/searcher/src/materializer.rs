@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{anyhow, Context, Result};
-use arb_contracts::Address;
+use arb_contracts::{Address, CandidateKey};
 use arb_protocol_adapters::{
     meteora::{self, BinArraySnapshot, BitmapExtensionSnapshot, MeteoraPairSnapshot},
     pump::{self, PumpPoolSnapshot},
@@ -23,9 +23,8 @@ pub struct PairMaterializationRef {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaterializationRequest {
-    pub target_mint: Address,
-    pub pump_pool: Address,
-    pub meteora_pairs: Vec<PairMaterializationRef>,
+    pub key: CandidateKey,
+    pub meteora_pair: PairMaterializationRef,
     pub min_context_slot: u64,
 }
 
@@ -142,13 +141,10 @@ pub async fn materialize(
     request: &MaterializationRequest,
     policy: CoveragePolicy,
 ) -> Result<MaterializationOutcome> {
-    if request.meteora_pairs.is_empty() {
-        return Err(anyhow!("warm route has no Meteora pair reference"));
-    }
     let mut context_slot = request.min_context_slot;
     let (slot, pump_accounts) = rpc
         .accounts(
-            vec![request.pump_pool],
+            vec![request.key.pump_pool],
             Some(pump::POOL_PREFIX_LEN),
             Some(request.min_context_slot),
         )
@@ -158,25 +154,21 @@ pub async fn materialize(
         .first()
         .context("warm Pump pool account is missing")
         .and_then(|account| pump::parse_pool(account).context("warm Pump pool is incompatible"))?;
-    if pump.address != request.pump_pool
-        || pump.base_mint != request.target_mint
+    if pump.address != request.key.pump_pool
+        || pump.base_mint != request.key.target_mint
         || pump.quote_mint != wsol_address()
     {
         return Err(anyhow!("warm Pump relationship changed"));
     }
 
     let target_token_program = rpc
-        .account_owner(request.target_mint)
+        .account_owner(request.key.target_mint)
         .await?
         .context("warm target mint account is missing")?;
     token::classify_owner(target_token_program)
         .context("warm target mint uses an unsupported token program")?;
 
-    let pair_addresses: Vec<_> = request
-        .meteora_pairs
-        .iter()
-        .map(|pair| pair.address)
-        .collect();
+    let pair_addresses = vec![request.meteora_pair.address];
     let (slot, pair_accounts) = rpc
         .accounts(
             pair_addresses,
@@ -186,21 +178,20 @@ pub async fn materialize(
         .await?;
     context_slot = context_slot.max(slot);
     let mut diagnostics = MaterializationDiagnostics {
-        pair_references: request.meteora_pairs.len(),
+        pair_references: 1,
         ..MaterializationDiagnostics::default()
     };
-    let activity: HashMap<_, _> = request
-        .meteora_pairs
-        .iter()
-        .map(|pair| (pair.address, pair.swap_count_1m))
-        .collect();
+    let activity = HashMap::from([(
+        request.meteora_pair.address,
+        request.meteora_pair.swap_count_1m,
+    )]);
     let mut pairs = Vec::new();
     for account in &pair_accounts {
         let Ok(pair) = meteora::parse_pair(account) else {
             diagnostics.incompatible_pairs = diagnostics.incompatible_pairs.saturating_add(1);
             continue;
         };
-        if target_mint_for_pair(&pair) != Some(request.target_mint)
+        if target_mint_for_pair(&pair) != Some(request.key.target_mint)
             || !activity.contains_key(&pair.address)
         {
             diagnostics.incompatible_pairs = diagnostics.incompatible_pairs.saturating_add(1);
@@ -302,7 +293,7 @@ pub async fn materialize(
 
     Ok(MaterializationOutcome {
         route: MaterializedRoute {
-            target_mint: request.target_mint,
+            target_mint: request.key.target_mint,
             target_token_program,
             pump,
             meteora_pair: selected.pair,

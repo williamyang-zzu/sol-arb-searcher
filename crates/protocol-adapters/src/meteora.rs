@@ -188,6 +188,33 @@ pub enum MeteoraSwapKind {
 pub struct MeteoraSwapEvent {
     pub kind: MeteoraSwapKind,
     pub lb_pair: Address,
+    /// `true` means token X was exchanged for token Y.
+    pub swap_for_y: bool,
+    /// User input before any Swap2 remainder is removed.
+    pub amount_in: u64,
+    /// Swap2 input not consumed by liquidity traversal. Always zero for Swap.
+    pub amount_left: u64,
+    /// Amount transferred out by the protocol event.
+    pub amount_out: u64,
+}
+
+impl MeteoraSwapEvent {
+    /// Returns the input amount actually consumed by the swap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeteoraDecodeError::InvalidEventAmounts`] when the event
+    /// reports more leftover input than total input or a zero executed leg.
+    pub fn consumed_amount_in(&self) -> Result<u64, MeteoraDecodeError> {
+        let consumed = self
+            .amount_in
+            .checked_sub(self.amount_left)
+            .ok_or(MeteoraDecodeError::InvalidEventAmounts)?;
+        if consumed == 0 || self.amount_out == 0 {
+            return Err(MeteoraDecodeError::InvalidEventAmounts);
+        }
+        Ok(consumed)
+    }
 }
 
 /// Decodes the identity prefix shared by the pinned Meteora swap events.
@@ -198,15 +225,26 @@ pub struct MeteoraSwapEvent {
 ///
 /// Returns [`MeteoraDecodeError::DataTooShort`] when a matching event is truncated.
 pub fn parse_swap_event(data: &[u8]) -> Result<Option<MeteoraSwapEvent>, MeteoraDecodeError> {
-    let kind = match data.get(..8) {
-        Some(discriminator) if discriminator == SWAP_EVENT_DISCRIMINATOR => MeteoraSwapKind::Swap,
-        Some(discriminator) if discriminator == SWAP2_EVENT_DISCRIMINATOR => MeteoraSwapKind::Swap2,
-        _ => return Ok(None),
-    };
-    Ok(Some(MeteoraSwapEvent {
+    let (kind, swap_for_y_offset, amount_in_offset, amount_left_offset, amount_out_offset) =
+        match data.get(..8) {
+            Some(discriminator) if discriminator == SWAP_EVENT_DISCRIMINATOR => {
+                (MeteoraSwapKind::Swap, 96, 80, None, 88)
+            }
+            Some(discriminator) if discriminator == SWAP2_EVENT_DISCRIMINATOR => {
+                (MeteoraSwapKind::Swap2, 80, 97, Some(105), 113)
+            }
+            _ => return Ok(None),
+        };
+    let event = MeteoraSwapEvent {
         kind,
         lb_pair: read_address(data, 8)?,
-    }))
+        swap_for_y: read_bool(data, swap_for_y_offset)?,
+        amount_in: read_u64(data, amount_in_offset)?,
+        amount_left: amount_left_offset.map_or(Ok(0), |offset| read_u64(data, offset))?,
+        amount_out: read_u64(data, amount_out_offset)?,
+    };
+    event.consumed_amount_in()?;
+    Ok(Some(event))
 }
 
 /// Decodes the pinned DLMM pair layout.
@@ -399,6 +437,15 @@ fn read_u64(data: &[u8], offset: usize) -> Result<u64, MeteoraDecodeError> {
     Ok(u64::from_le_bytes(value))
 }
 
+fn read_bool(data: &[u8], offset: usize) -> Result<bool, MeteoraDecodeError> {
+    match data.get(offset).copied() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        Some(_) => Err(MeteoraDecodeError::InvalidBoolean),
+        None => Err(MeteoraDecodeError::DataTooShort),
+    }
+}
+
 fn read_i32(data: &[u8], offset: usize) -> Result<i32, MeteoraDecodeError> {
     let value = data
         .get(offset..offset + 4)
@@ -427,6 +474,10 @@ pub enum MeteoraDecodeError {
     DataTooShort,
     #[error("Meteora fee arithmetic overflowed")]
     ArithmeticOverflow,
+    #[error("Meteora boolean field is not encoded as zero or one")]
+    InvalidBoolean,
+    #[error("Meteora swap event contains inconsistent or zero executed amounts")]
+    InvalidEventAmounts,
 }
 
 #[cfg(test)]
@@ -492,21 +543,35 @@ mod tests {
 
     #[test]
     fn parses_both_swap_event_prefixes() {
-        for (discriminator, expected_kind) in [
-            (SWAP_EVENT_DISCRIMINATOR, MeteoraSwapKind::Swap),
-            (SWAP2_EVENT_DISCRIMINATOR, MeteoraSwapKind::Swap2),
-        ] {
-            let mut data = vec![0; 40];
-            data[..8].copy_from_slice(&discriminator);
-            data[8..40].copy_from_slice(&[7; 32]);
-            assert_eq!(
-                parse_swap_event(&data).unwrap(),
-                Some(MeteoraSwapEvent {
-                    kind: expected_kind,
-                    lb_pair: Address::new([7; 32]),
-                })
-            );
-        }
+        let mut swap = vec![0; 97];
+        swap[..8].copy_from_slice(&SWAP_EVENT_DISCRIMINATOR);
+        swap[8..40].copy_from_slice(&[7; 32]);
+        swap[80..88].copy_from_slice(&10_u64.to_le_bytes());
+        swap[88..96].copy_from_slice(&9_u64.to_le_bytes());
+        swap[96] = 1;
+        assert_eq!(
+            parse_swap_event(&swap).unwrap(),
+            Some(MeteoraSwapEvent {
+                kind: MeteoraSwapKind::Swap,
+                lb_pair: Address::new([7; 32]),
+                swap_for_y: true,
+                amount_in: 10,
+                amount_left: 0,
+                amount_out: 9,
+            })
+        );
+
+        let mut swap2 = vec![0; 121];
+        swap2[..8].copy_from_slice(&SWAP2_EVENT_DISCRIMINATOR);
+        swap2[8..40].copy_from_slice(&[8; 32]);
+        swap2[80] = 0;
+        swap2[97..105].copy_from_slice(&10_u64.to_le_bytes());
+        swap2[105..113].copy_from_slice(&2_u64.to_le_bytes());
+        swap2[113..121].copy_from_slice(&7_u64.to_le_bytes());
+        let parsed = parse_swap_event(&swap2).unwrap().unwrap();
+        assert_eq!(parsed.kind, MeteoraSwapKind::Swap2);
+        assert!(!parsed.swap_for_y);
+        assert_eq!(parsed.consumed_amount_in(), Ok(8));
     }
 
     #[test]

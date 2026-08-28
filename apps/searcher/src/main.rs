@@ -10,10 +10,10 @@ use anyhow::{Context, Result};
 use arb_candidate_feed::{
     pb::candidate_feed_server::CandidateFeedServer, server::CandidateFeedService,
 };
-use arb_contracts::Address;
+use arb_contracts::{Address, CandidateKey};
 use arb_protocol_adapters::{meteora, pump};
 use sol_arb_searcher::{
-    candidate::{RankedCandidateSet, RankingPolicy},
+    candidate::RankedCandidateSet,
     checkpoint::{CheckpointData, CheckpointHandle, CheckpointLoad, CheckpointStore},
     config::{IngestionTransport, SearcherConfig},
     ingestion::{
@@ -114,7 +114,7 @@ impl DirtyCandidates {
 }
 
 type MaterializationMessage = (
-    Address,
+    CandidateKey,
     u64,
     u64,
     Result<MaterializationOutcome, MaterializationFailureClass>,
@@ -153,30 +153,27 @@ struct CachedRoute {
 
 #[derive(Default)]
 struct MaterializationState {
-    desired: BTreeSet<Address>,
-    generations: HashMap<Address, u64>,
-    in_flight: BTreeSet<Address>,
-    materialized_at: HashMap<Address, Instant>,
-    retry_after: HashMap<Address, Instant>,
-    cache: HashMap<Address, CachedRoute>,
-    failures_in_rank: BTreeSet<Address>,
+    desired: BTreeSet<CandidateKey>,
+    generations: HashMap<CandidateKey, u64>,
+    in_flight: BTreeSet<CandidateKey>,
+    materialized_at: HashMap<CandidateKey, Instant>,
+    retry_after: HashMap<CandidateKey, Instant>,
+    cache: HashMap<CandidateKey, CachedRoute>,
 }
 
 impl MaterializationState {
-    fn next_generation(&mut self, target: Address) -> u64 {
-        let generation = self.generations.entry(target).or_default();
+    fn next_generation(&mut self, key: CandidateKey) -> u64 {
+        let generation = self.generations.entry(key).or_default();
         *generation = generation.saturating_add(1);
         *generation
     }
 
-    fn invalidate_removed(&mut self, desired: &BTreeSet<Address>) {
+    fn invalidate_removed(&mut self, desired: &BTreeSet<CandidateKey>) {
         let removed: Vec<_> = self.desired.difference(desired).copied().collect();
-        for target in removed {
-            self.next_generation(target);
-            self.in_flight.remove(&target);
-            self.materialized_at.remove(&target);
-            self.retry_after.remove(&target);
-            self.failures_in_rank.remove(&target);
+        for key in removed {
+            self.next_generation(key);
+            self.in_flight.remove(&key);
+            self.materialized_at.remove(&key);
         }
         self.desired.clone_from(desired);
     }
@@ -184,6 +181,23 @@ impl MaterializationState {
     fn prune_cache(&mut self, now: Instant, ttl: Duration) {
         self.cache
             .retain(|_, cached| now.duration_since(cached.cached_at) <= ttl);
+    }
+
+    fn invalidate_target(&mut self, target: Address) {
+        let keys: Vec<_> = self
+            .generations
+            .keys()
+            .chain(self.desired.iter())
+            .filter(|key| key.target_mint == target)
+            .copied()
+            .collect();
+        for key in keys {
+            self.next_generation(key);
+            self.in_flight.remove(&key);
+            self.materialized_at.remove(&key);
+            self.retry_after.remove(&key);
+            self.cache.remove(&key);
+        }
     }
 }
 
@@ -300,21 +314,18 @@ async fn main() -> Result<()> {
     let startup_mode = *startup_mode_receiver.borrow();
 
     let metrics_started_at = Instant::now();
-    let mut registry = PoolRegistry::new_with_metrics(
+    let mut registry = PoolRegistry::new_with_selection(
         config.coverage_policy(),
         config.min_pump_swap_quote_lamports,
         metrics_started_at,
+        config.opportunity_selection,
     );
     let mut ranked = RankedCandidateSet::new(
         config.profile_id,
         config.candidate_ttl_slots,
         config.max_total_fee_bps,
         config.excluded_target_mints.clone(),
-        RankingPolicy {
-            min_pump_swaps_1m: config.min_pump_swaps_1m,
-            min_pump_amplitude_1m_bps: config.min_pump_amplitude_1m_bps,
-            volatility_bucket_bps: config.volatility_bucket_bps,
-        },
+        config.opportunity_selection,
     );
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
     let (support_refresh_sender, mut support_refresh_receiver) = mpsc::channel(1);
@@ -368,7 +379,7 @@ async fn main() -> Result<()> {
                 };
                 if accept_swap_metrics {
                     registry.observe_slot(swap.slot());
-                    if let Some(target) = registry.observe_swap(swap, Instant::now()) {
+                    if let Some(target) = registry.observe_swap(swap) {
                         dirty_candidates.merge(DirtyImpact::Target(target));
                     }
                 }
@@ -428,12 +439,12 @@ async fn main() -> Result<()> {
                 }
             }
             materialization = materialization_receiver.recv() => {
-                let Some((target, generation, latency_ms, result)) = materialization else {
+                let Some((key, generation, latency_ms, result)) = materialization else {
                     break;
                 };
-                materialization_state.in_flight.remove(&target);
-                if !materialization_state.desired.contains(&target)
-                    || materialization_state.generations.get(&target).copied() != Some(generation)
+                materialization_state.in_flight.remove(&key);
+                if !materialization_state.desired.contains(&key)
+                    || materialization_state.generations.get(&key).copied() != Some(generation)
                 {
                     continue;
                 }
@@ -458,10 +469,9 @@ async fn main() -> Result<()> {
                         let now = Instant::now();
                         let cached_route = outcome.route.clone();
                         if registry.apply_materialized_route(outcome.route) {
-                            materialization_state.materialized_at.insert(target, now);
-                            materialization_state.retry_after.remove(&target);
-                            materialization_state.failures_in_rank.remove(&target);
-                            materialization_state.cache.insert(target, CachedRoute {
+                            materialization_state.materialized_at.insert(key, now);
+                            materialization_state.retry_after.remove(&key);
+                            materialization_state.cache.insert(key, CachedRoute {
                                 route: cached_route,
                                 cached_at: now,
                             });
@@ -470,7 +480,7 @@ async fn main() -> Result<()> {
                                 recovery_generation,
                                 support_accounts,
                             ));
-                            dirty_candidates.merge(DirtyImpact::Target(target));
+                            dirty_candidates.merge(DirtyImpact::Target(key.target_mint));
                             tracing::info!(
                                 zero_tvl_pools_filtered = outcome.diagnostics.zero_tvl_pairs,
                                 incompatible_pools = outcome.diagnostics.incompatible_pairs,
@@ -486,13 +496,12 @@ async fn main() -> Result<()> {
                             .entry(class)
                             .or_default();
                         *class_count = class_count.saturating_add(1);
-                        registry.evict_materialized_target(target);
-                        materialization_state.failures_in_rank.insert(target);
+                        registry.evict_materialized_target(key.target_mint);
                         materialization_state.retry_after.insert(
-                            target,
+                            key,
                             Instant::now() + Duration::from_secs(1),
                         );
-                        dirty_candidates.merge(DirtyImpact::Target(target));
+                        dirty_candidates.merge(DirtyImpact::Target(key.target_mint));
                         if *class_count == 1 {
                             tracing::warn!(
                                 failure_class = ?class,
@@ -798,8 +807,7 @@ async fn main() -> Result<()> {
                         if impact.support_set_may_change {
                             if let DirtyImpact::Target(target) = impact.candidates {
                                 registry.evict_materialized_target(target);
-                                materialization_state.materialized_at.remove(&target);
-                                materialization_state.retry_after.remove(&target);
+                                materialization_state.invalidate_target(target);
                             }
                             subscription_sender.send_replace(SubscriptionPlan::targeted(
                                 recovery_generation,
@@ -995,7 +1003,7 @@ async fn main() -> Result<()> {
                     fee_filtered = ranking_diagnostics.fee_filtered,
                     target_filtered = ranking_diagnostics.target_filtered,
                     activity_filtered = ranking_diagnostics.activity_filtered,
-                    amplitude_filtered = ranking_diagnostics.amplitude_filtered,
+                    opportunity_filtered = ranking_diagnostics.opportunity_filtered,
                     eligible_candidates = ranking_diagnostics.eligible_candidates,
                     fresh_candidates,
                     stream_pump_pool_updates = ingestion_diagnostics.pump_pools,
@@ -1038,7 +1046,7 @@ async fn main() -> Result<()> {
                     fee_filtered = ranking_diagnostics.fee_filtered,
                     target_filtered = ranking_diagnostics.target_filtered,
                     activity_filtered = ranking_diagnostics.activity_filtered,
-                    amplitude_filtered = ranking_diagnostics.amplitude_filtered,
+                    opportunity_filtered = ranking_diagnostics.opportunity_filtered,
                     fresh_candidates,
                     materialization_attempts = materialization_diagnostics.attempts,
                     materialization_successes = materialization_diagnostics.successes,
@@ -1083,72 +1091,75 @@ fn reconcile_materializations(
     const HARD_WARM_SET_CAP: usize = 64;
     let now = Instant::now();
     state.prune_cache(now, config.route_cache_ttl);
-    let backfill = state.failures_in_rank.intersection(&state.desired).count();
+    state
+        .retry_after
+        .retain(|_, retry_after| *retry_after > now);
+    let excluded: BTreeSet<_> = state.retry_after.keys().copied().collect();
+    let backfill = excluded.len();
     let desired_limit = config
         .warm_set_size
         .saturating_add(backfill)
         .min(HARD_WARM_SET_CAP);
-    let ranked_targets = registry.warm_targets(
-        config.min_pump_swaps_1m,
-        config.min_pump_amplitude_1m_bps,
-        config.volatility_bucket_bps,
+    let ranked_routes = registry.warm_routes(
+        now,
+        &excluded,
         desired_limit.saturating_add(4).min(HARD_WARM_SET_CAP),
     );
     // A small rank buffer retains an already-warm route through boundary
     // jitter, then fills remaining capacity in current rank order.
-    let hysteresis_window: BTreeSet<_> = ranked_targets.iter().copied().collect();
+    let hysteresis_window: BTreeSet<_> = ranked_routes.iter().copied().collect();
     let mut desired: BTreeSet<_> = state
         .desired
         .intersection(&hysteresis_window)
         .copied()
         .take(desired_limit)
         .collect();
-    for target in ranked_targets {
+    for key in ranked_routes {
         if desired.len() >= desired_limit {
             break;
         }
-        desired.insert(target);
+        desired.insert(key);
     }
     state.invalidate_removed(&desired);
-    registry.retain_materialized_targets(&desired);
+    registry.retain_materialized_routes(&desired);
 
-    for target in desired {
-        if state.in_flight.contains(&target)
+    for key in desired {
+        if state.in_flight.contains(&key)
             || state
                 .retry_after
-                .get(&target)
+                .get(&key)
                 .is_some_and(|retry_after| *retry_after > now)
         {
             continue;
         }
         let refresh_due = state
             .materialized_at
-            .get(&target)
+            .get(&key)
             .is_none_or(|materialized_at| {
                 now.duration_since(*materialized_at) >= config.materialization_refresh_interval
             });
         if !refresh_due {
             continue;
         }
-        if !registry.is_materialized(target) {
-            if let Some(cached) = state.cache.get(&target) {
+        if !registry.is_materialized(key) {
+            if let Some(cached) = state.cache.get(&key) {
                 let slot_is_fresh = cached
                     .route
                     .context_slot
                     .saturating_add(config.candidate_ttl_slots)
                     >= registry.latest_slot();
                 if slot_is_fresh && registry.apply_materialized_route(cached.route.clone()) {
-                    state.materialized_at.insert(target, now);
+                    state.materialized_at.insert(key, now);
                     continue;
                 }
             }
         }
-        let Some(request) = registry.materialization_request(target) else {
-            state.failures_in_rank.insert(target);
+        let Some(request) = registry.materialization_request(key) else {
+            state.retry_after.insert(key, now + Duration::from_secs(1));
             continue;
         };
-        let generation = state.next_generation(target);
-        state.in_flight.insert(target);
+        let generation = state.next_generation(key);
+        state.in_flight.insert(key);
         let reconciler = reconciler.clone();
         let sender = sender.clone();
         let semaphore = Arc::clone(semaphore);
@@ -1162,7 +1173,7 @@ fn reconcile_materializations(
                 .await
                 .map_err(|error| materializer::classify_failure(&error));
             let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-            let _ = sender.send((target, generation, latency_ms, result)).await;
+            let _ = sender.send((key, generation, latency_ms, result)).await;
         });
     }
 }
@@ -1411,16 +1422,42 @@ mod tests {
 
     #[test]
     fn leaving_warm_set_invalidates_in_flight_generation() {
-        let target = Address::new([4; 32]);
+        let key = CandidateKey {
+            target_mint: Address::new([4; 32]),
+            pump_pool: Address::new([5; 32]),
+            meteora_pool: Address::new([6; 32]),
+        };
         let mut state = MaterializationState::default();
-        state.desired.insert(target);
-        state.in_flight.insert(target);
-        let issued_generation = state.next_generation(target);
+        state.desired.insert(key);
+        state.in_flight.insert(key);
+        let issued_generation = state.next_generation(key);
         state.invalidate_removed(&BTreeSet::new());
-        assert!(!state.in_flight.contains(&target));
+        assert!(!state.in_flight.contains(&key));
         assert_ne!(
-            state.generations.get(&target).copied(),
+            state.generations.get(&key).copied(),
             Some(issued_generation)
         );
+    }
+
+    #[test]
+    fn route_dependency_change_invalidates_only_matching_target_cache() {
+        let first = CandidateKey {
+            target_mint: Address::new([1; 32]),
+            pump_pool: Address::new([2; 32]),
+            meteora_pool: Address::new([3; 32]),
+        };
+        let second = CandidateKey {
+            target_mint: Address::new([4; 32]),
+            pump_pool: Address::new([5; 32]),
+            meteora_pool: Address::new([6; 32]),
+        };
+        let mut state = MaterializationState::default();
+        state.desired.extend([first, second]);
+        state.in_flight.extend([first, second]);
+        state.next_generation(first);
+        state.next_generation(second);
+        state.invalidate_target(first.target_mint);
+        assert!(!state.in_flight.contains(&first));
+        assert!(state.in_flight.contains(&second));
     }
 }

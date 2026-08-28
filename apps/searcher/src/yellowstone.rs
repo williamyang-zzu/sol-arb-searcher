@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -29,7 +29,7 @@ use crate::ingestion::{
     ChainEvent, ContinuityFailure, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan,
 };
 use crate::swap_observation::{
-    coalesce_swap_observations, decode_successful_swap_logs, decode_swap_cpi_event, SwapObservation,
+    decode_successful_swap_logs, decode_swap_cpi_event, SwapObservation,
 };
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -297,7 +297,8 @@ impl YellowstoneSource {
                             }
                         }
                         Some(UpdateOneof::Transaction(transaction)) => {
-                            for observation in normalize_transaction(&transaction)? {
+                            let ingress_observed_at = Instant::now();
+                            for observation in normalize_transaction(&transaction, ingress_observed_at)? {
                                 try_emit_swap(swaps, observation)?;
                             }
                         }
@@ -571,7 +572,10 @@ pub(crate) fn normalize_account(update: SubscribeUpdateAccount) -> Result<Accoun
     })
 }
 
-fn normalize_transaction(update: &SubscribeUpdateTransaction) -> Result<Vec<SwapObservation>> {
+fn normalize_transaction(
+    update: &SubscribeUpdateTransaction,
+    ingress_observed_at: Instant,
+) -> Result<Vec<SwapObservation>> {
     let info = update
         .transaction
         .as_ref()
@@ -583,17 +587,23 @@ fn normalize_transaction(update: &SubscribeUpdateTransaction) -> Result<Vec<Swap
         return Ok(Vec::new());
     }
     let signature = bs58::encode(&info.signature).into_string();
-    let mut observations = if meta.log_messages_none {
+    let log_observations = if meta.log_messages_none {
         Vec::new()
     } else {
-        decode_successful_swap_logs(update.slot, &signature, &meta.log_messages)?
+        decode_successful_swap_logs(
+            update.slot,
+            info.index,
+            ingress_observed_at,
+            &signature,
+            &meta.log_messages,
+        )?
     };
     let Some(message) = info
         .transaction
         .as_ref()
         .and_then(|transaction| transaction.message.as_ref())
     else {
-        return Ok(observations);
+        return Ok(log_observations);
     };
     let account_keys: Vec<&[u8]> = message
         .account_keys
@@ -602,6 +612,8 @@ fn normalize_transaction(update: &SubscribeUpdateTransaction) -> Result<Vec<Swap
         .chain(&meta.loaded_readonly_addresses)
         .map(Vec::as_slice)
         .collect();
+    let mut cpi_observations = Vec::new();
+    let mut event_ordinal = 0_u32;
     for group in &meta.inner_instructions {
         for instruction in &group.instructions {
             let Ok(program_index) = usize::try_from(instruction.program_id_index) else {
@@ -615,15 +627,31 @@ fn normalize_transaction(update: &SubscribeUpdateTransaction) -> Result<Vec<Swap
             };
             if let Some(observation) = decode_swap_cpi_event(
                 update.slot,
+                info.index,
+                ingress_observed_at,
                 &signature,
+                event_ordinal,
                 Address::new(program_bytes),
                 &instruction.data,
             )? {
-                observations.push(observation);
+                cpi_observations.push(observation);
+                event_ordinal = event_ordinal.saturating_add(1);
             }
         }
     }
-    Ok(coalesce_swap_observations(observations))
+    // Anchor self-CPI carries the same event more reliably than text logs. Use
+    // it as the source of truth per protocol, while retaining logs as a
+    // protocol-local fallback when no self-CPI event was delivered.
+    let cpi_has_pump = cpi_observations.iter().any(SwapObservation::is_pump);
+    let cpi_has_meteora = cpi_observations.iter().any(|event| !event.is_pump());
+    cpi_observations.extend(log_observations.into_iter().filter(|event| {
+        if event.is_pump() {
+            !cpi_has_pump
+        } else {
+            !cpi_has_meteora
+        }
+    }));
+    Ok(cpi_observations)
 }
 
 fn parse_address(bytes: &[u8], field: &str) -> Result<Address> {
@@ -843,9 +871,12 @@ mod tests {
     #[test]
     fn decodes_successful_swap_from_transaction_logs() {
         let pool = Address::new([7; 32]);
-        let mut event = vec![0; 40];
+        let mut event = vec![0; 97];
         event[..8].copy_from_slice(&meteora::SWAP_EVENT_DISCRIMINATOR);
         event[8..40].copy_from_slice(&pool.to_bytes());
+        event[80..88].copy_from_slice(&10_u64.to_le_bytes());
+        event[88..96].copy_from_slice(&9_u64.to_le_bytes());
+        event[96] = 1;
         let update = SubscribeUpdateTransaction {
             transaction: Some(SubscribeUpdateTransactionInfo {
                 signature: vec![9; 64],
@@ -866,7 +897,7 @@ mod tests {
             }),
             slot: 99,
         };
-        let events = normalize_transaction(&update).unwrap();
+        let events = normalize_transaction(&update, Instant::now()).unwrap();
         assert_eq!(events.len(), 1);
         assert!(matches!(
             &events[0],
@@ -877,9 +908,14 @@ mod tests {
     #[test]
     fn decodes_anchor_self_cpi_swap_from_inner_instruction_data() {
         let pool = Address::new([7; 32]);
-        let mut event = vec![0; 40];
+        let mut event = vec![0; 121];
         event[..8].copy_from_slice(&meteora::SWAP2_EVENT_DISCRIMINATOR);
         event[8..40].copy_from_slice(&pool.to_bytes());
+        event[80] = 1;
+        event[97..105].copy_from_slice(&10_u64.to_le_bytes());
+        event[105..113].copy_from_slice(&2_u64.to_le_bytes());
+        event[113..121].copy_from_slice(&7_u64.to_le_bytes());
+        let encoded_log = base64::engine::general_purpose::STANDARD.encode(&event);
         let instruction_data: Vec<_> = crate::swap_observation::ANCHOR_EVENT_CPI_TAG
             .into_iter()
             .chain(event)
@@ -900,7 +936,11 @@ mod tests {
                     }),
                 }),
                 meta: Some(TransactionStatusMeta {
-                    log_messages_none: true,
+                    log_messages: vec![
+                        format!("Program {} invoke [1]", meteora::program_id()),
+                        format!("Program data: {encoded_log}"),
+                        format!("Program {} success", meteora::program_id()),
+                    ],
                     inner_instructions: vec![InnerInstructions {
                         index: 0,
                         instructions: vec![InnerInstruction {
@@ -918,7 +958,8 @@ mod tests {
             }),
             slot: 99,
         };
-        let events = normalize_transaction(&update).unwrap();
+        let events = normalize_transaction(&update, Instant::now()).unwrap();
+        // The same Anchor event is present in logs and self-CPI, but is counted once.
         assert_eq!(events.len(), 1);
         assert!(matches!(
             &events[0],
@@ -942,7 +983,9 @@ mod tests {
             }),
             slot: 99,
         };
-        assert!(normalize_transaction(&update).unwrap().is_empty());
+        assert!(normalize_transaction(&update, Instant::now())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

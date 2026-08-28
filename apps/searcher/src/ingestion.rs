@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -407,7 +407,7 @@ impl HeliusWssSource {
                     .ok_or_else(|| anyhow!("logs notification contains a non-string log"))
             })
             .collect::<Result<Vec<_>>>()?;
-        decode_successful_swap_logs(slot, signature, &logs)
+        decode_successful_swap_logs(slot, 0, Instant::now(), signature, &logs)
     }
 }
 

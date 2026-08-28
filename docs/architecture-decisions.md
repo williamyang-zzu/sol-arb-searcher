@@ -533,7 +533,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-034: Rank a rolling Pump activity window from a separate successful-swap lane
 
-- Status: accepted
+- Status: superseded by ADR-037
 - Decision: cold-start and recovery snapshots continue to discover the complete
   PumpSwap/WSOL-to-Meteora/WSOL universe. Yellowstone successful-transaction
   metadata feeds a separately bounded observation lane that decodes pinned
@@ -591,7 +591,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   concurrency and retries are bounded, and cached dynamic routes may be reused
   only while their slot freshness remains valid. The published candidate set
   and its internal gRPC contract remain unchanged.
-- Decision: one warm Token may reference several Meteora pools. Materialization
+- Decision (route-selection clause superseded by ADR-037): one warm Token may reference several Meteora pools. Materialization
   validates every fetched relationship, reads both reserve token accounts, and
   removes only a pool whose two reserve balances are both zero. A zero-liquidity
   pool does not remove the Token or its other pools. Among remaining compatible
@@ -599,7 +599,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   deterministic tie-breakers. Missing/malformed reserve state fails that pool
   closed. Complete bidirectional drift-aware account coverage is then planned
   only for the selected pool; over-budget or incomplete coverage is not sent.
-- Decision: checkpoint schema 4 stores the compact cross-DEX directory, Pump
+- Decision (schema number superseded by ADR-037): checkpoint schema 4 stores the compact cross-DEX directory, Pump
   global state, and committed slot. Execution materialization, reserve balances,
   token owners, rolling metrics, and support accounts are not checkpointed.
   Static protocol accounts continue through the real-time stream while the
@@ -616,6 +616,44 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   causes route backfill or fail-closed suppression. This remains account
   coverage—not off-chain price, direction, fill, profit, signing, or broadcast
   logic; the Program retains those execution decisions.
+
+## ADR-037: Derive ephemeral route relevance from executed cross-venue trades
+
+- Status: accepted
+- Decision: the successful-transaction lane preserves every distinct pinned
+  PumpSwap and Meteora swap event instead of coalescing a transaction to one
+  event per pool. Normalized observations carry a stable transaction/event
+  identity, source slot, transaction index, ingress time, protocol direction,
+  actual executed input/output and any protocol-reported unconsumed input.
+  Anchor self-CPI events are preferred per protocol; text logs are a fallback
+  only when that protocol supplied no self-CPI event.
+- Decision: protocol adapters convert pinned event fields into user-effective,
+  integer-rational trade prices. Searcher keeps buy and sell observations
+  separate, requires bounded freshness and comparable trade notional before
+  relating two venues, and maintains a rolling hysteretic route state entirely
+  in memory. Stale observations suspend rather than fabricate market history;
+  recovery or continuity loss clears this state and requires a fresh warm-up.
+  The concrete admission thresholds and ordering policy remain private
+  Searcher implementation details and are not added to the shared feed.
+- Decision: warm preparation, retries, generations and caches use the complete
+  route identity `(target mint, Pump pool, Meteora pair)`. One mint still
+  publishes at most one route. The selected route alone is materialized; a
+  route-local failure may fall back to another compatible pair without banning
+  the mint. The compact universe now preserves whether the target is token X
+  or token Y in each Meteora pair. Checkpoint schema 5 records that relationship
+  and rejects older checkpoints that cannot prove it.
+- Rationale: reserve-only Pump movement and fee-first Meteora selection did not
+  describe whether both venues had recently produced comparable executable
+  trades. Pool-level transaction coalescing also lost legitimate multiple swaps,
+  while mint-keyed materialization could reuse a stale route after a pool switch.
+  Preserving executed event semantics fixes those correctness boundaries without
+  hydrating the complete universe or introducing an off-chain quote engine.
+- Consequence: Searcher observations remain advisory target-selection input.
+  The on-chain Program continues to read execution-time state, quote both
+  directions, choose direction, require complete coverage/fill and enforce final
+  profit. Candidate feed schema and the Program ABI are unchanged. Dynamic
+  opportunity state is deliberately absent from checkpoints, routine logs and
+  cross-process contracts.
 
 ## Decision update rule
 

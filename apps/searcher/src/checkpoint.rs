@@ -17,10 +17,11 @@ use tokio::sync::mpsc;
 
 use crate::rpc::ReconciliationSnapshot;
 
-// Schema 4 persists only the market directory. Execution-level accounts are
+// Schema 5 persists the compact market directory including the target token's
+// X/Y side in each Meteora pair. Execution-level accounts are
 // short-lived materializer output and must never expand the checkpoint with
 // every route's BinArrays, bitmap, reserves, or mint owner.
-const CHECKPOINT_SCHEMA_VERSION: u32 = 4;
+const CHECKPOINT_SCHEMA_VERSION: u32 = 5;
 const MAX_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CHECKPOINT_UNCOMPRESSED_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_DIRECTORY_ENTRIES: usize = 500_000;
@@ -627,9 +628,9 @@ mod tests {
     }
 
     #[test]
-    fn schema_four_is_compact_and_drops_execution_accounts() {
+    fn schema_five_is_compact_and_drops_execution_accounts() {
         let persisted = PersistedCheckpoint::from_data(data()).unwrap();
-        assert_eq!(persisted.schema_version, 4);
+        assert_eq!(persisted.schema_version, 5);
         assert_eq!(persisted.pump_pools.len(), 1);
         assert_eq!(persisted.meteora_pairs.len(), 1);
     }

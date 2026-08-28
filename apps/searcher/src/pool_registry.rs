@@ -16,9 +16,10 @@ use arb_protocol_adapters::{
 use crate::{
     coverage::{self, CoverageError, CoveragePolicy, SUPPORT_ACCOUNT_ARRAY_RADIUS},
     materializer::{MaterializationRequest, MaterializedRoute, PairMaterializationRef},
+    opportunity::{OpportunitySelectionPolicy, OpportunitySummary, OpportunityWindow},
     rolling_metrics::{PumpMetrics, RollingMetrics},
     swap_observation::SwapObservation,
-    universe::MarketUniverse,
+    universe::{MarketUniverse, TokenUniverseEntry},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,8 +37,10 @@ pub struct CandidateContext {
     pub pump_fee_bps: u32,
     pub meteora_fee_bps: u32,
     pub meteora_fee_rate: u128,
+    pub pump_swap_count_10s: u64,
     pub pump_swap_count_1m: u64,
     pub pump_amplitude_1m_bps: u32,
+    pub opportunity: OpportunitySummary,
     pub market: MarketExecutionContext,
 }
 
@@ -87,7 +90,11 @@ pub struct PoolRegistry {
     bitmap_extensions: HashMap<Address, BitmapExtensionSnapshot>,
     token_programs: HashMap<Address, Address>,
     materialized_slots: HashMap<Address, u64>,
+    materialized_keys: HashMap<Address, CandidateKey>,
+    meteora_fee_rates: HashMap<Address, u128>,
     rolling_metrics: RollingMetrics,
+    opportunity_policy: OpportunitySelectionPolicy,
+    opportunities: HashMap<CandidateKey, OpportunityWindow>,
 }
 
 impl Default for PoolRegistry {
@@ -108,6 +115,21 @@ impl PoolRegistry {
         minimum_pump_quote_amount: u64,
         started_at: Instant,
     ) -> Self {
+        Self::new_with_selection(
+            coverage_policy,
+            minimum_pump_quote_amount,
+            started_at,
+            OpportunitySelectionPolicy::default(),
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_selection(
+        coverage_policy: CoveragePolicy,
+        minimum_pump_quote_amount: u64,
+        started_at: Instant,
+        opportunity_policy: OpportunitySelectionPolicy,
+    ) -> Self {
         Self {
             coverage_policy,
             health: RegistryHealth::Bootstrapping,
@@ -120,7 +142,11 @@ impl PoolRegistry {
             bitmap_extensions: HashMap::new(),
             token_programs: HashMap::new(),
             materialized_slots: HashMap::new(),
+            materialized_keys: HashMap::new(),
+            meteora_fee_rates: HashMap::new(),
             rolling_metrics: RollingMetrics::new(started_at, minimum_pump_quote_amount),
+            opportunity_policy,
+            opportunities: HashMap::new(),
         }
     }
 
@@ -165,6 +191,9 @@ impl PoolRegistry {
         self.bitmap_extensions.clear();
         self.token_programs.clear();
         self.materialized_slots.clear();
+        self.materialized_keys.clear();
+        self.meteora_fee_rates.clear();
+        self.opportunities.clear();
     }
 
     #[must_use]
@@ -185,6 +214,7 @@ impl PoolRegistry {
 
     pub fn reset_rolling_metrics(&mut self, now: Instant) {
         self.rolling_metrics.reset(now);
+        self.opportunities.clear();
     }
 
     #[must_use]
@@ -197,25 +227,93 @@ impl PoolRegistry {
         self.rolling_metrics.warmup_remaining(now)
     }
 
-    pub fn observe_swap(
-        &mut self,
-        observation: SwapObservation,
-        observed_at: Instant,
-    ) -> Option<Address> {
-        let pool = self.rolling_metrics.observe(observation, observed_at)?;
-        self.target_mint_for_pool(pool)
+    pub fn observe_swap(&mut self, observation: SwapObservation) -> Option<Address> {
+        let observed_at = observation.ingress_observed_at();
+        let pool = observation.pool();
+        let target_is_x = self.universe.meteora_target_is_x(pool);
+        self.rolling_metrics.observe(observation, target_is_x)?;
+        let target = self.target_mint_for_pool(pool)?;
+        self.refresh_target_opportunities(target, observed_at);
+        Some(target)
     }
 
     pub fn expire_rolling_metrics(&mut self, now: Instant) -> BTreeSet<Address> {
-        self.rolling_metrics
+        let mut targets: BTreeSet<_> = self
+            .rolling_metrics
             .expire(now)
             .into_iter()
             .filter_map(|pool| self.target_mint_for_pool(pool))
-            .collect()
+            .collect();
+        targets.extend(self.opportunities.keys().map(|key| key.target_mint));
+        for target in &targets {
+            self.refresh_target_opportunities(*target, now);
+        }
+        targets
     }
 
     fn target_mint_for_pool(&self, pool: Address) -> Option<Address> {
         self.universe.target_for_pool(pool)
+    }
+
+    fn refresh_target_opportunities(&mut self, target: Address, now: Instant) {
+        let Some(entry) = self.universe.entry(target).cloned() else {
+            return;
+        };
+        let Some(pump_pool) = self.primary_pump(&entry, now) else {
+            return;
+        };
+        let pump_prices = self.rolling_metrics.pump_prices(pump_pool);
+        for meteora_pool in entry.meteora_pairs {
+            let key = CandidateKey {
+                target_mint: target,
+                pump_pool,
+                meteora_pool,
+            };
+            self.opportunities.entry(key).or_default().refresh(
+                pump_prices,
+                self.rolling_metrics.meteora_prices(meteora_pool),
+                now,
+                self.opportunity_policy.tracker,
+            );
+        }
+        self.opportunities
+            .retain(|key, _| key.target_mint != target || key.pump_pool == pump_pool);
+    }
+
+    fn primary_pump(&self, entry: &TokenUniverseEntry, now: Instant) -> Option<Address> {
+        entry.pump_pools.iter().copied().max_by(|left, right| {
+            compare_primary_pump(
+                self.rolling_metrics.pump(*left, now),
+                *left,
+                self.rolling_metrics.pump(*right, now),
+                *right,
+            )
+        })
+    }
+
+    fn pump_activity_is_eligible(&self, metrics: PumpMetrics) -> bool {
+        metrics.swap_count_10s >= self.opportunity_policy.minimum_pump_trades_10s
+            && metrics.swap_count_60s >= self.opportunity_policy.minimum_pump_trades_60s
+            && metrics.last_trade_age_ms
+                <= self
+                    .opportunity_policy
+                    .maximum_pump_last_trade_age
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX)
+    }
+
+    fn opportunity_is_eligible(&self, summary: OpportunitySummary) -> bool {
+        summary.price_gap_valid
+            && summary.opportunity_start_count_60s
+                >= self.opportunity_policy.minimum_opportunity_starts_60s
+            && summary.average_started_opportunity_duration_ms_60s
+                >= self
+                    .opportunity_policy
+                    .minimum_average_started_duration
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX)
     }
 
     pub fn upsert_pump(&mut self, snapshot: PumpPoolSnapshot, _now_ms: u64) {
@@ -252,7 +350,14 @@ impl PoolRegistry {
     pub fn upsert_meteora(&mut self, snapshot: MeteoraPairSnapshot, _now_ms: u64) {
         self.observe_slot(snapshot.slot);
         if let Some(target) = target_mint_for_pair(&snapshot) {
-            self.universe.insert_meteora(snapshot.address, target);
+            self.universe.insert_meteora_with_side(
+                snapshot.address,
+                target,
+                snapshot.token_x_mint == target,
+            );
+        }
+        if let Ok(fee_rate) = snapshot.fee_parameters.total_rate() {
+            self.meteora_fee_rates.insert(snapshot.address, fee_rate);
         }
         let replace = self
             .meteora_pairs
@@ -271,7 +376,14 @@ impl PoolRegistry {
         let is_materialized = self.meteora_pairs.contains_key(&snapshot.address);
         self.observe_slot(snapshot.slot);
         if let Some(target) = target_mint_for_pair(&snapshot) {
-            self.universe.insert_meteora(snapshot.address, target);
+            self.universe.insert_meteora_with_side(
+                snapshot.address,
+                target,
+                snapshot.token_x_mint == target,
+            );
+        }
+        if let Ok(fee_rate) = snapshot.fee_parameters.total_rate() {
+            self.meteora_fee_rates.insert(snapshot.address, fee_rate);
         }
         if is_materialized {
             self.upsert_meteora(snapshot, now_ms);
@@ -314,28 +426,19 @@ impl PoolRegistry {
     }
 
     #[must_use]
-    pub fn materialization_request(&self, target: Address) -> Option<MaterializationRequest> {
-        let entry = self.universe.entry(target)?;
-        let pump_pool = entry.pump_pools.iter().copied().max_by(|left, right| {
-            compare_primary_pump(
-                self.rolling_metrics.pump(*left),
-                *left,
-                self.rolling_metrics.pump(*right),
-                *right,
-            )
-        })?;
-        let meteora_pairs = entry
-            .meteora_pairs
-            .iter()
-            .map(|address| PairMaterializationRef {
-                address: *address,
-                swap_count_1m: self.rolling_metrics.meteora_swap_count(*address),
-            })
-            .collect();
+    pub fn materialization_request(&self, key: CandidateKey) -> Option<MaterializationRequest> {
+        let entry = self.universe.entry(key.target_mint)?;
+        if !entry.pump_pools.contains(&key.pump_pool)
+            || !entry.meteora_pairs.contains(&key.meteora_pool)
+        {
+            return None;
+        }
         Some(MaterializationRequest {
-            target_mint: target,
-            pump_pool,
-            meteora_pairs,
+            key,
+            meteora_pair: PairMaterializationRef {
+                address: key.meteora_pool,
+                swap_count_1m: self.rolling_metrics.meteora_swap_count(key.meteora_pool),
+            },
             min_context_slot: self.latest_slot,
         })
     }
@@ -355,6 +458,14 @@ impl PoolRegistry {
         self.set_token_program(route.target_mint, route.target_token_program);
         self.materialized_slots
             .insert(route.target_mint, route.context_slot);
+        self.materialized_keys.insert(
+            route.target_mint,
+            CandidateKey {
+                target_mint: route.target_mint,
+                pump_pool: route.pump.address,
+                meteora_pool: route.meteora_pair.address,
+            },
+        );
         self.upsert_pump(route.pump, 0);
         let pair_address = route.meteora_pair.address;
         self.upsert_meteora(route.meteora_pair, 0);
@@ -366,16 +477,11 @@ impl PoolRegistry {
     }
 
     #[must_use]
-    pub fn is_materialized(&self, target: Address) -> bool {
-        self.token_programs.contains_key(&target)
-            && self
-                .pump_pools
-                .values()
-                .any(|pool| pool.base_mint == target)
-            && self
-                .meteora_pairs
-                .values()
-                .any(|pair| target_mint_for_pair(pair) == Some(target))
+    pub fn is_materialized(&self, key: CandidateKey) -> bool {
+        self.materialized_keys.get(&key.target_mint) == Some(&key)
+            && self.token_programs.contains_key(&key.target_mint)
+            && self.pump_pools.contains_key(&key.pump_pool)
+            && self.meteora_pairs.contains_key(&key.meteora_pool)
     }
 
     #[must_use]
@@ -383,12 +489,11 @@ impl PoolRegistry {
         self.meteora_pairs.contains_key(&pair)
     }
 
-    pub fn retain_materialized_targets(&mut self, targets: &BTreeSet<Address>) {
+    pub fn retain_materialized_routes(&mut self, routes: &BTreeSet<CandidateKey>) {
         let removed: Vec<_> = self
-            .token_programs
-            .keys()
-            .filter(|target| !targets.contains(target))
-            .copied()
+            .materialized_keys
+            .iter()
+            .filter_map(|(target, key)| (!routes.contains(key)).then_some(*target))
             .collect();
         for target in removed {
             self.evict_materialized_target(target);
@@ -412,51 +517,60 @@ impl PoolRegistry {
             .retain(|address, _| !removed_pairs.contains(address));
         self.token_programs.remove(&target);
         self.materialized_slots.remove(&target);
+        self.materialized_keys.remove(&target);
     }
 
-    /// Returns the cheap observation ranking used to form the warm set. No
-    /// execution accounts or fee state participate in this ordering.
+    /// Returns the cheap observed-trade ranking used to form the warm set.
+    /// Execution accounts and `BinArrays` do not participate in this ordering.
     #[must_use]
-    pub fn warm_targets(
+    pub fn warm_routes(
         &self,
-        min_swaps: u64,
-        min_amplitude_bps: u32,
-        volatility_bucket_bps: [u32; 4],
+        now: Instant,
+        excluded: &BTreeSet<CandidateKey>,
         limit: usize,
-    ) -> Vec<Address> {
-        let mut targets: Vec<_> = self
+    ) -> Vec<CandidateKey> {
+        let mut routes: Vec<_> = self
             .universe
             .entries()
             .filter_map(|entry| {
-                let metrics = entry
-                    .pump_pools
+                let pump_pool = self.primary_pump(entry, now)?;
+                let metrics = self.rolling_metrics.pump(pump_pool, now);
+                if !self.pump_activity_is_eligible(metrics) {
+                    return None;
+                }
+                entry
+                    .meteora_pairs
                     .iter()
-                    .map(|pool| self.rolling_metrics.pump(*pool))
-                    .max_by(|left, right| {
-                        left.swap_count
-                            .cmp(&right.swap_count)
-                            .then_with(|| left.amplitude_bps.cmp(&right.amplitude_bps))
-                    })?;
-                (metrics.swap_count >= min_swaps && metrics.amplitude_bps >= min_amplitude_bps)
-                    .then_some(WarmRank {
-                        mint: entry.mint,
-                        bucket: u8::try_from(
-                            volatility_bucket_bps
-                                .iter()
-                                .take_while(|boundary| metrics.amplitude_bps >= **boundary)
-                                .count(),
-                        )
-                        .unwrap_or(u8::MAX),
-                        swap_count: metrics.swap_count,
-                        amplitude_bps: metrics.amplitude_bps,
+                    .filter_map(|pair| {
+                        let key = CandidateKey {
+                            target_mint: entry.mint,
+                            pump_pool,
+                            meteora_pool: *pair,
+                        };
+                        if excluded.contains(&key) {
+                            return None;
+                        }
+                        let opportunity = self.opportunities.get(&key)?.summary(now);
+                        self.opportunity_is_eligible(opportunity)
+                            .then_some(WarmRouteRank {
+                                key,
+                                opportunity,
+                                pump: metrics,
+                                meteora_fee_rate: self
+                                    .meteora_fee_rates
+                                    .get(pair)
+                                    .copied()
+                                    .unwrap_or(u128::MAX),
+                            })
                     })
+                    .max()
             })
             .collect();
-        targets.sort_unstable_by(|left, right| right.cmp(left));
-        targets
+        routes.sort_unstable_by(|left, right| right.cmp(left));
+        routes
             .into_iter()
             .take(limit)
-            .map(|rank| rank.mint)
+            .map(|rank| rank.key)
             .collect()
     }
 
@@ -578,8 +692,10 @@ impl PoolRegistry {
                 .or_default()
                 .push(pair.clone());
         }
+        let now = Instant::now();
         let mut output = Vec::new();
         for (target, pump_pools) in pumps_by_target {
+            let materialized_key = self.materialized_keys.get(&target).copied();
             let Some(token_program) = self.token_programs.get(&target).copied() else {
                 diagnostics.missing_token_program =
                     diagnostics.missing_token_program.saturating_add(1);
@@ -591,18 +707,27 @@ impl PoolRegistry {
                 continue;
             };
             let Some(pump) = pump_pools.into_iter().max_by(|left, right| {
-                compare_primary_pump(
-                    self.rolling_metrics.pump(left.address),
-                    left.address,
-                    self.rolling_metrics.pump(right.address),
-                    right.address,
-                )
+                let left_selected =
+                    materialized_key.is_some_and(|key| key.pump_pool == left.address);
+                let right_selected =
+                    materialized_key.is_some_and(|key| key.pump_pool == right.address);
+                left_selected.cmp(&right_selected).then_with(|| {
+                    compare_primary_pump(
+                        self.rolling_metrics.pump(left.address, now),
+                        left.address,
+                        self.rolling_metrics.pump(right.address, now),
+                        right.address,
+                    )
+                })
             }) else {
                 continue;
             };
-            let pump_metrics = self.rolling_metrics.pump(pump.address);
+            let pump_metrics = self.rolling_metrics.pump(pump.address, now);
             let mut best_route: Option<SelectedMeteoraRoute> = None;
             for pair in meteora_pairs {
+                if materialized_key.is_some_and(|key| pair.address != key.meteora_pool) {
+                    continue;
+                }
                 diagnostics.joined_routes = diagnostics.joined_routes.saturating_add(1);
                 let Some(known_arrays) = self.bin_arrays.get(&pair.address) else {
                     diagnostics.missing_bin_arrays =
@@ -667,6 +792,14 @@ impl PoolRegistry {
             let Some(route) = best_route else {
                 continue;
             };
+            let opportunity = self
+                .opportunities
+                .get(&CandidateKey {
+                    target_mint: target,
+                    pump_pool: pump.address,
+                    meteora_pool: route.pair.address,
+                })
+                .map_or_else(OpportunitySummary::default, |window| window.summary(now));
             output.push(CandidateContext {
                 key: CandidateKey {
                     target_mint: target,
@@ -681,8 +814,10 @@ impl PoolRegistry {
                 pump_fee_bps: global.fees.total_bps(),
                 meteora_fee_bps: route.fee_bps,
                 meteora_fee_rate: route.fee_rate,
-                pump_swap_count_1m: pump_metrics.swap_count,
+                pump_swap_count_10s: pump_metrics.swap_count_10s,
+                pump_swap_count_1m: pump_metrics.swap_count_60s,
                 pump_amplitude_1m_bps: pump_metrics.amplitude_bps,
+                opportunity,
                 market: self.market_context(
                     token_program,
                     &pump,
@@ -765,13 +900,36 @@ struct SelectedMeteoraRoute {
     swap_count: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct WarmRank {
-    bucket: u8,
-    swap_count: u64,
-    amplitude_bps: u32,
-    // Reverse stable tie-break in `warm_targets` by sorting descending.
-    mint: Address,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WarmRouteRank {
+    key: CandidateKey,
+    opportunity: OpportunitySummary,
+    pump: PumpMetrics,
+    meteora_fee_rate: u128,
+}
+
+impl Ord for WarmRouteRank {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.opportunity
+            .opportunity_start_count_60s
+            .cmp(&other.opportunity.opportunity_start_count_60s)
+            .then_with(|| {
+                self.opportunity
+                    .current_opportunity
+                    .cmp(&other.opportunity.current_opportunity)
+            })
+            .then_with(|| self.pump.swap_count_10s.cmp(&other.pump.swap_count_10s))
+            .then_with(|| self.pump.swap_count_60s.cmp(&other.pump.swap_count_60s))
+            .then_with(|| self.pump.amplitude_bps.cmp(&other.pump.amplitude_bps))
+            .then_with(|| other.meteora_fee_rate.cmp(&self.meteora_fee_rate))
+            .then_with(|| other.key.cmp(&self.key))
+    }
+}
+
+impl PartialOrd for WarmRouteRank {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl SelectedMeteoraRoute {
@@ -790,8 +948,9 @@ fn compare_primary_pump(
     right: PumpMetrics,
     right_address: Address,
 ) -> std::cmp::Ordering {
-    left.swap_count
-        .cmp(&right.swap_count)
+    left.swap_count_10s
+        .cmp(&right.swap_count_10s)
+        .then_with(|| left.swap_count_60s.cmp(&right.swap_count_60s))
         .then_with(|| left.quote_volume.cmp(&right.quote_volume))
         .then_with(|| left.latest_quote_reserve.cmp(&right.latest_quote_reserve))
         .then_with(|| right_address.cmp(&left_address))
@@ -828,12 +987,38 @@ fn target_mint_for_pair(pair: &MeteoraPairSnapshot) -> Option<Address> {
 
 #[cfg(test)]
 mod tests {
+    use crate::swap_observation::SwapEventId;
+    use arb_protocol_adapters::pump::PumpSwapKind;
     use arb_protocol_adapters::{meteora::FeeParameters, pump};
 
     use super::*;
 
     fn address(byte: u8) -> Address {
         Address::new([byte; 32])
+    }
+
+    fn pump_observation(
+        now: Instant,
+        signature: String,
+        ordinal: u32,
+        pool: Address,
+        quote_reserve: u64,
+    ) -> SwapObservation {
+        SwapObservation::Pump {
+            slot: 100,
+            ingress_observed_at: now,
+            id: SwapEventId {
+                signature,
+                transaction_index: 0,
+                event_ordinal: ordinal,
+            },
+            pool,
+            kind: PumpSwapKind::Buy,
+            base_amount: 10,
+            quote_amount: 10,
+            pool_base_token_reserves: 100,
+            pool_quote_token_reserves: quote_reserve,
+        }
     }
 
     fn normalized_replay_fixture(reverse: bool) -> PoolRegistry {
@@ -1146,17 +1331,13 @@ mod tests {
         registry.upsert_pump(active_pump, 1_001);
         let now = Instant::now();
         for (signature, quote) in [("first", 100_u64), ("second", 110_u64)] {
-            registry.observe_swap(
-                SwapObservation::Pump {
-                    slot: 100,
-                    signature: signature.to_owned(),
-                    pool: address(30),
-                    pool_base_token_reserves: 100,
-                    pool_quote_token_reserves: quote,
-                    user_quote_amount: 10,
-                },
+            registry.observe_swap(pump_observation(
                 now,
-            );
+                signature.to_owned(),
+                0,
+                address(30),
+                quote,
+            ));
         }
 
         let candidates = registry.candidates();
@@ -1167,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_set_ranks_complete_universe_by_pump_observations_only() {
+    fn warm_set_requires_cross_venue_opportunity_and_ranks_recent_activity() {
         let wsol = wsol_address();
         let first_target = address(40);
         let second_target = address(41);
@@ -1198,28 +1379,50 @@ mod tests {
             },
         ];
         let now = Instant::now();
-        let mut registry = PoolRegistry::new_with_metrics(CoveragePolicy::default(), 0, now);
+        let policy = OpportunitySelectionPolicy {
+            minimum_pump_trades_10s: 1,
+            minimum_pump_trades_60s: 1,
+            minimum_average_started_duration: std::time::Duration::ZERO,
+            ..OpportunitySelectionPolicy::default()
+        };
+        let mut registry =
+            PoolRegistry::new_with_selection(CoveragePolicy::default(), 0, now, policy);
         registry.replace_universe(MarketUniverse::from_directories(&pumps, &pairs, wsol));
         for (pool, target_offset, swaps) in
             [(first_pool, 0_u64, 3_u64), (second_pool, 1_u64, 2_u64)]
         {
             for sequence in 0..swaps {
-                registry.observe_swap(
-                    SwapObservation::Pump {
-                        slot: 1,
-                        signature: format!("{target_offset}-{sequence}"),
-                        pool,
-                        pool_base_token_reserves: 100,
-                        pool_quote_token_reserves: 100 + sequence * 10,
-                        user_quote_amount: 1,
-                    },
+                registry.observe_swap(pump_observation(
                     now,
-                );
+                    format!("{target_offset}-{sequence}"),
+                    sequence.try_into().unwrap(),
+                    pool,
+                    100 + sequence * 10,
+                ));
             }
         }
+        for (pair, ordinal) in [(address(44), 10_u32), (address(45), 11_u32)] {
+            registry.observe_swap(SwapObservation::Meteora {
+                slot: 1,
+                ingress_observed_at: now,
+                id: SwapEventId {
+                    signature: format!("meteora-{ordinal}"),
+                    transaction_index: 0,
+                    event_ordinal: ordinal,
+                },
+                pool: pair,
+                swap_for_y: true,
+                consumed_amount_in: 10,
+                amount_out: 11,
+            });
+        }
+        let routes = registry.warm_routes(now, &BTreeSet::new(), 2);
         assert_eq!(
-            registry.warm_targets(1, 0, [200, 500, 1_000, 2_000], 2),
-            vec![first_target, second_target]
+            routes
+                .iter()
+                .map(|route| route.target_mint)
+                .collect::<Vec<_>>(),
+            vec![first_target, second_target],
         );
     }
 }
