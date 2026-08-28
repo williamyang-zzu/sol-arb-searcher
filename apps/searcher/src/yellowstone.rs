@@ -2,6 +2,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    error::Error as StdError,
+    fmt,
     time::{Duration, Instant},
 };
 
@@ -14,7 +16,10 @@ use tokio::{
     sync::{mpsc, watch},
     time::{interval, sleep, MissedTickBehavior},
 };
-use yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcClient};
+use tonic::{Code, Status};
+use yellowstone_grpc_client::{
+    ClientTlsConfig, GeyserGrpcBuilderError, GeyserGrpcClient, GeyserGrpcClientError,
+};
 use yellowstone_grpc_proto::prelude::{
     subscribe_request_filter_accounts_filter::Filter as AccountFilter,
     subscribe_request_filter_accounts_filter_memcmp::Data as MemcmpData,
@@ -36,6 +41,126 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const FILTER_DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_ACCOUNT_PREFIX_LEN: u64 = meteora::SUPPORT_ACCOUNT_PREFIX_LEN as u64;
 const REPLAY_SETTLE_SLOTS: u64 = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FailureStage {
+    Connect,
+    ReplayCapability,
+    Subscribe,
+    SubscriptionControl,
+    KeepaliveSend,
+    StreamReceive,
+    PingResponseSend,
+    AccountDecode,
+    TransactionDecode,
+    EventQueue,
+    SwapQueue,
+}
+
+impl FailureStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::ReplayCapability => "replay_capability",
+            Self::Subscribe => "subscribe",
+            Self::SubscriptionControl => "subscription_control",
+            Self::KeepaliveSend => "keepalive_send",
+            Self::StreamReceive => "stream_receive",
+            Self::PingResponseSend => "ping_response_send",
+            Self::AccountDecode => "account_decode",
+            Self::TransactionDecode => "transaction_decode",
+            Self::EventQueue => "event_queue",
+            Self::SwapQueue => "swap_queue",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StagedFailure {
+    stage: FailureStage,
+    source: anyhow::Error,
+}
+
+impl fmt::Display for StagedFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Yellowstone operation failed at a classified stage")
+    }
+}
+
+impl StdError for StagedFailure {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalFailure {
+    StreamEnded,
+    EventQueueOverflow,
+    SwapQueueOverflow,
+    EventReceiverClosed,
+    SwapReceiverClosed,
+    SubscriptionControlClosed,
+}
+
+impl fmt::Display for LocalFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("classified local Yellowstone pipeline failure")
+    }
+}
+
+impl StdError for LocalFailure {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FailureReason {
+    LocalQueueOverflow,
+    LocalReceiverClosed,
+    LocalControlClosed,
+    RemoteStreamEnded,
+    RemoteRateLimited,
+    RemoteUnavailable,
+    RemoteCancelled,
+    RemoteAuthentication,
+    GrpcDeadlineExceeded,
+    Http2Transport,
+    KeepaliveFailure,
+    PeerOrNetworkClosed,
+    ConnectTimeout,
+    Transport,
+    ProtocolDecode,
+    Unknown,
+}
+
+impl FailureReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalQueueOverflow => "local_queue_overflow",
+            Self::LocalReceiverClosed => "local_receiver_closed",
+            Self::LocalControlClosed => "local_control_closed",
+            Self::RemoteStreamEnded => "remote_stream_ended",
+            Self::RemoteRateLimited => "remote_rate_limited",
+            Self::RemoteUnavailable => "remote_unavailable",
+            Self::RemoteCancelled => "remote_cancelled",
+            Self::RemoteAuthentication => "remote_authentication",
+            Self::GrpcDeadlineExceeded => "grpc_deadline_exceeded",
+            Self::Http2Transport => "http2_transport",
+            Self::KeepaliveFailure => "keepalive_failure",
+            Self::PeerOrNetworkClosed => "peer_or_network_closed",
+            Self::ConnectTimeout => "connect_timeout",
+            Self::Transport => "transport",
+            Self::ProtocolDecode => "protocol_decode",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FailureDiagnostic {
+    stage: FailureStage,
+    reason: FailureReason,
+    grpc_code: Option<Code>,
+    detail: &'static str,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReplayDecision {
@@ -177,27 +302,43 @@ impl YellowstoneSource {
         startup_mode: &watch::Sender<StartupMode>,
         resume: Option<ResumeRequest>,
     ) -> Result<()> {
-        let mut client = self.connect().await?;
+        let mut client = self
+            .connect()
+            .await
+            .map_err(|error| staged(FailureStage::Connect, error))?;
         let mut replay_decision = if let Some(resume) = resume {
-            if let (Ok(info), Ok(current)) = (
-                client.subscribe_replay_info().await,
-                client.get_slot(Some(CommitmentLevel::Processed)).await,
-            ) {
-                let decision = decide_replay(resume, info.first_available, current.slot);
-                tracing::info!(
-                    checkpoint_slot = resume.checkpoint_slot,
-                    current_slot = current.slot,
-                    replay_first_available = info.first_available,
-                    decision = ?decision,
-                    "Yellowstone replay eligibility evaluated"
-                );
-                decision
-            } else {
-                tracing::warn!(
-                    checkpoint_slot = resume.checkpoint_slot,
-                    "Yellowstone replay capability lookup unavailable; snapshot fallback selected"
-                );
-                ReplayDecision::Snapshot
+            let replay_info = client
+                .subscribe_replay_info()
+                .await
+                .map_err(|error| staged(FailureStage::ReplayCapability, error));
+            let current_slot = client
+                .get_slot(Some(CommitmentLevel::Processed))
+                .await
+                .map_err(|error| staged(FailureStage::ReplayCapability, error));
+            match (replay_info, current_slot) {
+                (Ok(info), Ok(current)) => {
+                    let decision = decide_replay(resume, info.first_available, current.slot);
+                    tracing::info!(
+                        checkpoint_slot = resume.checkpoint_slot,
+                        current_slot = current.slot,
+                        replay_first_available = info.first_available,
+                        decision = ?decision,
+                        "Yellowstone replay eligibility evaluated"
+                    );
+                    decision
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    let diagnostic = diagnose_failure(&error);
+                    tracing::warn!(
+                        checkpoint_slot = resume.checkpoint_slot,
+                        stage = diagnostic.stage.as_str(),
+                        reason = diagnostic.reason.as_str(),
+                        grpc_code = grpc_code_name(diagnostic.grpc_code),
+                        detail = diagnostic.detail,
+                        "Yellowstone replay capability lookup unavailable; snapshot fallback selected"
+                    );
+                    ReplayDecision::Snapshot
+                }
             }
         } else {
             ReplayDecision::Snapshot
@@ -216,13 +357,16 @@ impl YellowstoneSource {
             Err(_) if matches!(replay_decision, ReplayDecision::Replay { .. }) => {
                 replay_decision = ReplayDecision::Snapshot;
                 local_filter.replace(&SubscriptionPlan::bootstrap(initial_plan.generation));
-                let mut fallback_client = self.connect().await?;
+                let mut fallback_client = self
+                    .connect()
+                    .await
+                    .map_err(|error| staged(FailureStage::Connect, error))?;
                 fallback_client
                     .subscribe_with_request(Some(subscription_request(None)))
                     .await
-                    .context("Yellowstone snapshot-mode subscription rejected")?
+                    .map_err(|error| staged(FailureStage::Subscribe, error))?
             }
-            Err(error) => return Err(error).context("Yellowstone subscription rejected"),
+            Err(error) => return Err(staged(FailureStage::Subscribe, error)),
         };
         startup_mode.send_replace(match replay_decision {
             ReplayDecision::Snapshot => StartupMode::Snapshot,
@@ -254,7 +398,10 @@ impl YellowstoneSource {
         loop {
             tokio::select! {
                 changed = subscriptions.changed() => {
-                    changed.context("Yellowstone subscription plan channel closed")?;
+                    changed.map_err(|_| staged(
+                        FailureStage::SubscriptionControl,
+                        LocalFailure::SubscriptionControlClosed,
+                    ))?;
                     let plan = subscriptions.borrow_and_update().clone();
                     local_filter.replace(&plan);
                     tracing::info!(
@@ -268,7 +415,7 @@ impl YellowstoneSource {
                     request_sink
                         .send(ping_request())
                         .await
-                        .context("Yellowstone keepalive send failed")?;
+                        .map_err(|error| staged(FailureStage::KeepaliveSend, error))?;
                 }
                 _ = filter_diagnostics_tick.tick() => {
                     let diagnostics = std::mem::take(&mut filter_diagnostics);
@@ -285,21 +432,26 @@ impl YellowstoneSource {
                 }
                 update = stream.next() => {
                     let update = update
-                        .ok_or_else(|| anyhow!("Yellowstone stream ended"))?
-                        .context("Yellowstone stream status failure")?;
+                        .ok_or_else(|| staged(FailureStage::StreamReceive, LocalFailure::StreamEnded))?
+                        .map_err(|error| staged(FailureStage::StreamReceive, error))?;
                     match update.update_oneof {
                         Some(UpdateOneof::Account(account)) => {
-                            let account = normalize_account(account)?;
+                            let account = normalize_account(account)
+                                .map_err(|error| staged(FailureStage::AccountDecode, error))?;
                             let delivery = local_filter.classify(&account);
                             filter_diagnostics.observe(delivery);
                             if delivery.should_forward() {
-                                try_emit(events, ChainEvent::Account(account))?;
+                                try_emit(events, ChainEvent::Account(account))
+                                    .map_err(|error| staged(FailureStage::EventQueue, error))?;
                             }
                         }
                         Some(UpdateOneof::Transaction(transaction)) => {
                             let ingress_observed_at = Instant::now();
-                            for observation in normalize_transaction(&transaction, ingress_observed_at)? {
-                                try_emit_swap(swaps, observation)?;
+                            for observation in normalize_transaction(&transaction, ingress_observed_at)
+                                .map_err(|error| staged(FailureStage::TransactionDecode, error))?
+                            {
+                                try_emit_swap(swaps, observation)
+                                    .map_err(|error| staged(FailureStage::SwapQueue, error))?;
                             }
                         }
                         Some(UpdateOneof::Slot(slot)) => {
@@ -307,7 +459,8 @@ impl YellowstoneSource {
                                 try_emit(
                                     events,
                                     ChainEvent::GapDetected(failure),
-                                )?;
+                                )
+                                .map_err(|error| staged(FailureStage::EventQueue, error))?;
                             } else {
                                 slots.send_if_modified(|current| {
                                     if slot.slot > *current {
@@ -326,7 +479,8 @@ impl YellowstoneSource {
                                     try_emit(
                                         events,
                                         ChainEvent::ReplayComplete { target_slot },
-                                    )?;
+                                    )
+                                    .map_err(|error| staged(FailureStage::EventQueue, error))?;
                                 }
                             }
                         }
@@ -334,7 +488,7 @@ impl YellowstoneSource {
                             request_sink
                                 .send(ping_request())
                                 .await
-                                .context("Yellowstone ping response failed")?;
+                                .map_err(|error| staged(FailureStage::PingResponseSend, error))?;
                         }
                         Some(_) | None => {}
                     }
@@ -376,7 +530,10 @@ impl RealtimeSource for YellowstoneSource {
         mut resume: Option<ResumeRequest>,
     ) -> Result<()> {
         let mut reconnect_delay = Duration::from_millis(250);
+        let mut connection_attempt = 0_u64;
         loop {
+            connection_attempt = connection_attempt.saturating_add(1);
+            let connection_started_at = Instant::now();
             ready.send_replace(false);
             startup_mode.send_replace(StartupMode::Pending);
             if let Err(error) = self
@@ -395,8 +552,18 @@ impl RealtimeSource for YellowstoneSource {
                     resume = None;
                 }
                 ready.send_replace(false);
+                let diagnostic = diagnose_failure(&error);
                 tracing::warn!(
-                    error_class = classify_error(&error),
+                    stage = diagnostic.stage.as_str(),
+                    reason = diagnostic.reason.as_str(),
+                    grpc_code = grpc_code_name(diagnostic.grpc_code),
+                    detail = diagnostic.detail,
+                    connection_attempt,
+                    connection_uptime_ms = elapsed_millis(connection_started_at.elapsed()),
+                    event_queue_available = events.capacity(),
+                    event_queue_capacity = events.max_capacity(),
+                    swap_queue_available = swaps.capacity(),
+                    swap_queue_capacity = swaps.max_capacity(),
                     "Yellowstone stream disconnected"
                 );
                 let failure = continuity_failure_for_error(&error);
@@ -663,24 +830,219 @@ fn parse_address(bytes: &[u8], field: &str) -> Result<Address> {
 
 fn try_emit(sender: &mpsc::Sender<ChainEvent>, event: ChainEvent) -> Result<()> {
     sender.try_send(event).map_err(|error| match error {
-        mpsc::error::TrySendError::Full(_) => anyhow!("normalized event queue overflow"),
-        mpsc::error::TrySendError::Closed(_) => anyhow!("normalized event receiver closed"),
+        mpsc::error::TrySendError::Full(_) => LocalFailure::EventQueueOverflow.into(),
+        mpsc::error::TrySendError::Closed(_) => LocalFailure::EventReceiverClosed.into(),
     })
 }
 
 fn try_emit_swap(sender: &mpsc::Sender<SwapObservation>, event: SwapObservation) -> Result<()> {
     sender.try_send(event).map_err(|error| match error {
-        mpsc::error::TrySendError::Full(_) => anyhow!("normalized swap queue overflow"),
-        mpsc::error::TrySendError::Closed(_) => anyhow!("normalized swap receiver closed"),
+        mpsc::error::TrySendError::Full(_) => LocalFailure::SwapQueueOverflow.into(),
+        mpsc::error::TrySendError::Closed(_) => LocalFailure::SwapReceiverClosed.into(),
     })
 }
 
-fn classify_error(error: &anyhow::Error) -> &'static str {
-    match error.root_cause().to_string().as_str() {
-        "normalized event queue overflow" | "normalized swap queue overflow" => "queue_overflow",
-        "normalized event receiver closed" | "normalized swap receiver closed" => "receiver_closed",
-        _ => "transport_or_protocol",
+fn staged(stage: FailureStage, source: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(StagedFailure {
+        stage,
+        source: source.into(),
+    })
+}
+
+fn diagnose_failure(error: &anyhow::Error) -> FailureDiagnostic {
+    let stage = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<StagedFailure>())
+        .map_or(FailureStage::StreamReceive, |failure| failure.stage);
+    if let Some(local) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<LocalFailure>())
+    {
+        let (reason, detail) = match local {
+            LocalFailure::EventQueueOverflow | LocalFailure::SwapQueueOverflow => {
+                (FailureReason::LocalQueueOverflow, "queue_full")
+            }
+            LocalFailure::EventReceiverClosed | LocalFailure::SwapReceiverClosed => {
+                (FailureReason::LocalReceiverClosed, "receiver_closed")
+            }
+            LocalFailure::SubscriptionControlClosed => {
+                (FailureReason::LocalControlClosed, "control_closed")
+            }
+            LocalFailure::StreamEnded => (FailureReason::RemoteStreamEnded, "end_of_stream"),
+        };
+        return FailureDiagnostic {
+            stage,
+            reason,
+            grpc_code: None,
+            detail,
+        };
     }
+    if let Some(status) = find_grpc_status(error) {
+        return FailureDiagnostic {
+            stage,
+            reason: classify_grpc_status(stage, status),
+            grpc_code: Some(status.code()),
+            detail: "none",
+        };
+    }
+    let reason = if stage == FailureStage::KeepaliveSend || stage == FailureStage::PingResponseSend
+    {
+        FailureReason::KeepaliveFailure
+    } else if chain_contains(error, &["http2", "http/2", "h2 protocol"]) {
+        FailureReason::Http2Transport
+    } else if chain_contains(
+        error,
+        &[
+            "connection reset",
+            "broken pipe",
+            "connection closed",
+            "unexpected eof",
+            "channel closed",
+        ],
+    ) {
+        FailureReason::PeerOrNetworkClosed
+    } else if chain_contains(error, &["timed out", "timeout", "deadline"])
+        && stage == FailureStage::Connect
+    {
+        FailureReason::ConnectTimeout
+    } else if has_transport_error(error) {
+        FailureReason::Transport
+    } else if matches!(
+        stage,
+        FailureStage::AccountDecode | FailureStage::TransactionDecode
+    ) {
+        FailureReason::ProtocolDecode
+    } else {
+        FailureReason::Unknown
+    };
+    FailureDiagnostic {
+        stage,
+        reason,
+        grpc_code: None,
+        detail: if reason == FailureReason::ProtocolDecode {
+            protocol_decode_detail(error)
+        } else {
+            "none"
+        },
+    }
+}
+
+fn protocol_decode_detail(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        if let Some(error) = cause.downcast_ref::<pump::PumpDecodeError>() {
+            return match error {
+                pump::PumpDecodeError::DataTooShort => "pump_event_truncated",
+                pump::PumpDecodeError::InvalidEventReserves => "pump_event_reserves",
+                pump::PumpDecodeError::InvalidEventAmounts => "pump_event_amounts",
+                pump::PumpDecodeError::InvalidBoolean => "pump_event_boolean",
+                pump::PumpDecodeError::InvalidOwner
+                | pump::PumpDecodeError::InvalidDiscriminator
+                | pump::PumpDecodeError::InvalidFee
+                | pump::PumpDecodeError::InvalidVirtualReserves => "pump_decode_other",
+            };
+        }
+        if let Some(error) = cause.downcast_ref::<meteora::MeteoraDecodeError>() {
+            return match error {
+                meteora::MeteoraDecodeError::DataTooShort => "meteora_event_truncated",
+                meteora::MeteoraDecodeError::InvalidBoolean => "meteora_event_boolean",
+                meteora::MeteoraDecodeError::InvalidEventAmounts => "meteora_event_amounts",
+                meteora::MeteoraDecodeError::InvalidOwner
+                | meteora::MeteoraDecodeError::InvalidDiscriminator
+                | meteora::MeteoraDecodeError::ArithmeticOverflow => "meteora_decode_other",
+            };
+        }
+        if cause.downcast_ref::<base64::DecodeError>().is_some() {
+            return "anchor_event_base64";
+        }
+    }
+    "transaction_shape_or_other"
+}
+
+fn find_grpc_status(error: &anyhow::Error) -> Option<&Status> {
+    error.chain().find_map(|cause| {
+        if let Some(status) = cause.downcast_ref::<Status>() {
+            return Some(status);
+        }
+        cause
+            .downcast_ref::<GeyserGrpcClientError>()
+            .and_then(|error| match error {
+                GeyserGrpcClientError::TonicStatus(status) => Some(status),
+                GeyserGrpcClientError::SubscribeSendError(_) => None,
+            })
+    })
+}
+
+fn classify_grpc_status(stage: FailureStage, status: &Status) -> FailureReason {
+    if contains_any(status.message(), &["http2", "http/2", "h2 protocol"]) {
+        return FailureReason::Http2Transport;
+    }
+    if contains_any(
+        status.message(),
+        &[
+            "connection reset",
+            "broken pipe",
+            "connection closed",
+            "unexpected eof",
+        ],
+    ) {
+        return FailureReason::PeerOrNetworkClosed;
+    }
+    match status.code() {
+        Code::ResourceExhausted => FailureReason::RemoteRateLimited,
+        Code::Unavailable => FailureReason::RemoteUnavailable,
+        Code::Cancelled => FailureReason::RemoteCancelled,
+        Code::Unauthenticated | Code::PermissionDenied => FailureReason::RemoteAuthentication,
+        Code::DeadlineExceeded if stage == FailureStage::Connect => FailureReason::ConnectTimeout,
+        Code::DeadlineExceeded => FailureReason::GrpcDeadlineExceeded,
+        _ => FailureReason::Unknown,
+    }
+}
+
+fn has_transport_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<tonic::transport::Error>().is_some()
+            || cause
+                .downcast_ref::<GeyserGrpcBuilderError>()
+                .is_some_and(|error| matches!(error, GeyserGrpcBuilderError::TonicError(_)))
+    })
+}
+
+fn chain_contains(error: &anyhow::Error, needles: &[&str]) -> bool {
+    error
+        .chain()
+        .any(|cause| contains_any(&cause.to_string(), needles))
+}
+
+fn contains_any(value: &str, needles: &[&str]) -> bool {
+    let value = value.to_ascii_lowercase();
+    needles.iter().any(|needle| value.contains(needle))
+}
+
+const fn grpc_code_name(code: Option<Code>) -> &'static str {
+    match code {
+        None => "none",
+        Some(Code::Ok) => "ok",
+        Some(Code::Cancelled) => "cancelled",
+        Some(Code::Unknown) => "unknown",
+        Some(Code::InvalidArgument) => "invalid_argument",
+        Some(Code::DeadlineExceeded) => "deadline_exceeded",
+        Some(Code::NotFound) => "not_found",
+        Some(Code::AlreadyExists) => "already_exists",
+        Some(Code::PermissionDenied) => "permission_denied",
+        Some(Code::ResourceExhausted) => "resource_exhausted",
+        Some(Code::FailedPrecondition) => "failed_precondition",
+        Some(Code::Aborted) => "aborted",
+        Some(Code::OutOfRange) => "out_of_range",
+        Some(Code::Unimplemented) => "unimplemented",
+        Some(Code::Internal) => "internal",
+        Some(Code::Unavailable) => "unavailable",
+        Some(Code::DataLoss) => "data_loss",
+        Some(Code::Unauthenticated) => "unauthenticated",
+    }
+}
+
+fn elapsed_millis(duration: Duration) -> u64 {
+    duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
 fn slot_continuity_failure(status: i32) -> Option<ContinuityFailure> {
@@ -688,7 +1050,7 @@ fn slot_continuity_failure(status: i32) -> Option<ContinuityFailure> {
 }
 
 fn continuity_failure_for_error(error: &anyhow::Error) -> ContinuityFailure {
-    if classify_error(error) == "queue_overflow" {
+    if diagnose_failure(error).reason == FailureReason::LocalQueueOverflow {
         ContinuityFailure::QueueOverflow
     } else {
         ContinuityFailure::StreamDisconnected
@@ -999,10 +1361,78 @@ mod tests {
             ChainEvent::GapDetected(ContinuityFailure::QueueOverflow),
         )
         .unwrap_err();
-        assert_eq!(classify_error(&error), "queue_overflow");
+        let error = staged(FailureStage::EventQueue, error);
+        assert_eq!(
+            diagnose_failure(&error),
+            FailureDiagnostic {
+                stage: FailureStage::EventQueue,
+                reason: FailureReason::LocalQueueOverflow,
+                grpc_code: None,
+                detail: "queue_full",
+            }
+        );
         assert_eq!(
             continuity_failure_for_error(&error),
             ContinuityFailure::QueueOverflow
+        );
+    }
+
+    #[test]
+    fn grpc_status_is_reduced_to_safe_stage_code_and_reason() {
+        let error = staged(
+            FailureStage::StreamReceive,
+            Status::resource_exhausted("provider-specific private detail"),
+        );
+        assert_eq!(
+            diagnose_failure(&error),
+            FailureDiagnostic {
+                stage: FailureStage::StreamReceive,
+                reason: FailureReason::RemoteRateLimited,
+                grpc_code: Some(Code::ResourceExhausted),
+                detail: "none",
+            }
+        );
+        assert!(!error.to_string().contains("provider-specific"));
+    }
+
+    #[test]
+    fn transport_shapes_distinguish_http2_keepalive_and_connect_timeout() {
+        let http2 = staged(
+            FailureStage::StreamReceive,
+            Status::internal("h2 protocol error"),
+        );
+        assert_eq!(
+            diagnose_failure(&http2).reason,
+            FailureReason::Http2Transport
+        );
+
+        let keepalive = staged(FailureStage::KeepaliveSend, anyhow!("request sink closed"));
+        assert_eq!(
+            diagnose_failure(&keepalive).reason,
+            FailureReason::KeepaliveFailure
+        );
+
+        let timeout = staged(FailureStage::Connect, anyhow!("operation timed out"));
+        assert_eq!(
+            diagnose_failure(&timeout).reason,
+            FailureReason::ConnectTimeout
+        );
+    }
+
+    #[test]
+    fn protocol_decode_detail_is_typed_and_redacted() {
+        let error = staged(
+            FailureStage::TransactionDecode,
+            meteora::MeteoraDecodeError::InvalidEventAmounts,
+        );
+        assert_eq!(
+            diagnose_failure(&error),
+            FailureDiagnostic {
+                stage: FailureStage::TransactionDecode,
+                reason: FailureReason::ProtocolDecode,
+                grpc_code: None,
+                detail: "meteora_event_amounts",
+            }
         );
     }
 

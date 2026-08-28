@@ -266,6 +266,17 @@ recomputing the complete dependency set for BinArray and bitmap-only writes;
 only pool/pair updates that can change dependencies enter that path. These were
 read-only observations: no Executor Client or transaction broadcast was used.
 
+Implementation evidence (2026-08-28): the reconnect boundary now emits only
+typed, redacted stage/reason/gRPC-code diagnostics plus aggregate queue
+capacity. A bounded read-only observation reproduced the continuity reset as a
+local transaction-decode failure in the Meteora executed-amount validation
+branch. No gRPC status was present and both bounded downstream queues retained
+their full capacity, ruling out provider status, HTTP/2 keepalive, timeout and
+local consumer pressure for this incident. The strict decoder still fails
+closed and forces recovery; changing zero-fill or inconsistent-event handling
+is a separate protocol-semantics decision and is not part of this diagnostic
+change.
+
 ### Post-G4 rolling-candidate update
 
 The Searcher now consumes successful PumpSwap and Meteora transaction metadata

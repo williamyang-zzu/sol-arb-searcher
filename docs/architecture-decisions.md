@@ -655,6 +655,31 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   opportunity state is deliberately absent from checkpoints, routine logs and
   cross-process contracts.
 
+## ADR-038: Classify Yellowstone continuity failures without logging provider details
+
+- Status: accepted
+- Decision: every Yellowstone connection failure is tagged at the point where
+  it crosses one of the controlled ingestion stages: connection, replay
+  capability lookup, subscription establishment, subscription control,
+  keepalive/ping send, stream receive, protocol decoding, or a bounded local
+  queue. The reconnect supervisor emits only a stable reason category, a
+  normalized gRPC status code when one exists, connection uptime, and aggregate
+  queue capacity. It never emits the raw error, status message, endpoint,
+  authorization metadata, account address, or transaction signature.
+- Decision: local queue overflow remains a distinct continuity failure and is
+  never grouped with remote transport errors. Remote stream completion,
+  resource exhaustion, unavailability, cancellation, authentication failure,
+  deadline expiry, HTTP/2 transport shape, keepalive send failure and generic
+  transport failure are separate operational categories. Unrecognized cases
+  fail closed as an unknown disconnect.
+- Rationale: a single `transport_or_protocol` label could not distinguish a
+  provider-side status from an HTTP/2 connection problem or a saturated local
+  consumer. Typed stage and capacity evidence permits that diagnosis while
+  preserving the repository's credential and strategy-redaction boundary.
+- Consequence: a disconnect still invalidates continuity and triggers the same
+  recovery fence. Diagnostics improve observability only; they do not weaken
+  replay, warm-up, or candidate-publication safety.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR
