@@ -34,7 +34,7 @@ use crate::ingestion::{
     ChainEvent, ContinuityFailure, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan,
 };
 use crate::swap_observation::{
-    decode_successful_swap_logs, decode_swap_cpi_event, SwapObservation,
+    decode_successful_swap_logs, decode_swap_cpi_event, EventDecodeFailure, SwapObservation,
 };
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -160,6 +160,8 @@ struct FailureDiagnostic {
     reason: FailureReason,
     grpc_code: Option<Code>,
     detail: &'static str,
+    event_source: &'static str,
+    payload_shape: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -335,6 +337,8 @@ impl YellowstoneSource {
                         reason = diagnostic.reason.as_str(),
                         grpc_code = grpc_code_name(diagnostic.grpc_code),
                         detail = diagnostic.detail,
+                        event_source = diagnostic.event_source,
+                        payload_shape = diagnostic.payload_shape,
                         "Yellowstone replay capability lookup unavailable; snapshot fallback selected"
                     );
                     ReplayDecision::Snapshot
@@ -558,6 +562,8 @@ impl RealtimeSource for YellowstoneSource {
                     reason = diagnostic.reason.as_str(),
                     grpc_code = grpc_code_name(diagnostic.grpc_code),
                     detail = diagnostic.detail,
+                    event_source = diagnostic.event_source,
+                    payload_shape = diagnostic.payload_shape,
                     connection_attempt,
                     connection_uptime_ms = elapsed_millis(connection_started_at.elapsed()),
                     event_queue_available = events.capacity(),
@@ -875,6 +881,8 @@ fn diagnose_failure(error: &anyhow::Error) -> FailureDiagnostic {
             reason,
             grpc_code: None,
             detail,
+            event_source: "none",
+            payload_shape: "none",
         };
     }
     if let Some(status) = find_grpc_status(error) {
@@ -883,6 +891,8 @@ fn diagnose_failure(error: &anyhow::Error) -> FailureDiagnostic {
             reason: classify_grpc_status(stage, status),
             grpc_code: Some(status.code()),
             detail: "none",
+            event_source: "none",
+            payload_shape: "none",
         };
     }
     let reason = if stage == FailureStage::KeepaliveSend || stage == FailureStage::PingResponseSend
@@ -915,6 +925,9 @@ fn diagnose_failure(error: &anyhow::Error) -> FailureDiagnostic {
     } else {
         FailureReason::Unknown
     };
+    let event_context = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<EventDecodeFailure>());
     FailureDiagnostic {
         stage,
         reason,
@@ -924,6 +937,8 @@ fn diagnose_failure(error: &anyhow::Error) -> FailureDiagnostic {
         } else {
             "none"
         },
+        event_source: event_context.map_or("none", |context| context.source_kind.as_str()),
+        payload_shape: event_context.map_or("none", |context| context.payload_shape.as_str()),
     }
 }
 
@@ -945,7 +960,10 @@ fn protocol_decode_detail(error: &anyhow::Error) -> &'static str {
             return match error {
                 meteora::MeteoraDecodeError::DataTooShort => "meteora_event_truncated",
                 meteora::MeteoraDecodeError::InvalidBoolean => "meteora_event_boolean",
-                meteora::MeteoraDecodeError::InvalidEventAmounts => "meteora_event_amounts",
+                meteora::MeteoraDecodeError::ZeroConsumedEventInput => {
+                    "meteora_event_zero_consumed_input"
+                }
+                meteora::MeteoraDecodeError::ZeroEventOutput => "meteora_event_zero_output",
                 meteora::MeteoraDecodeError::InvalidOwner
                 | meteora::MeteoraDecodeError::InvalidDiscriminator
                 | meteora::MeteoraDecodeError::ArithmeticOverflow => "meteora_decode_other",
@@ -1369,6 +1387,8 @@ mod tests {
                 reason: FailureReason::LocalQueueOverflow,
                 grpc_code: None,
                 detail: "queue_full",
+                event_source: "none",
+                payload_shape: "none",
             }
         );
         assert_eq!(
@@ -1390,6 +1410,8 @@ mod tests {
                 reason: FailureReason::RemoteRateLimited,
                 grpc_code: Some(Code::ResourceExhausted),
                 detail: "none",
+                event_source: "none",
+                payload_shape: "none",
             }
         );
         assert!(!error.to_string().contains("provider-specific"));
@@ -1423,7 +1445,7 @@ mod tests {
     fn protocol_decode_detail_is_typed_and_redacted() {
         let error = staged(
             FailureStage::TransactionDecode,
-            meteora::MeteoraDecodeError::InvalidEventAmounts,
+            meteora::MeteoraDecodeError::ZeroConsumedEventInput,
         );
         assert_eq!(
             diagnose_failure(&error),
@@ -1431,7 +1453,9 @@ mod tests {
                 stage: FailureStage::TransactionDecode,
                 reason: FailureReason::ProtocolDecode,
                 grpc_code: None,
-                detail: "meteora_event_amounts",
+                detail: "meteora_event_zero_consumed_input",
+                event_source: "none",
+                payload_shape: "none",
             }
         );
     }

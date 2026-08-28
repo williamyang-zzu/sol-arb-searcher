@@ -680,6 +680,24 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   recovery fence. Diagnostics improve observability only; they do not weaken
   replay, warm-up, or candidate-publication safety.
 
+## ADR-039: Treat Meteora Swap2 executed input and unfilled request as separate amounts
+
+- Status: accepted
+- Decision: decode the pinned `Swap2Evt.amount_in` field as the amount actually
+  transferred out by the user for the executed swap. Preserve `amount_left` as
+  the unfilled part of the request for public provenance, but never subtract it
+  from `amount_in` when deriving the observed trade price. A zero executed input
+  or zero output remains a fail-closed protocol error.
+- Rationale: the pinned official IDL describes `amount_in` as the total user
+  transfer out and `amount_left` as leftover amount. A partial fill can therefore
+  legitimately report `amount_left > amount_in`. Redacted live diagnostics
+  confirmed that such an event arrived through Anchor self-CPI with the exact
+  pinned event length, ruling out log-frame confusion and byte-layout drift.
+- Consequence: valid partial-fill events no longer reset Yellowstone continuity,
+  and their observed price uses executed input divided by executed output. The
+  protocol IDL and version lock remain unchanged because the correction is in
+  local field interpretation, not the pinned wire schema.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

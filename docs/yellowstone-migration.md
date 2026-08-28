@@ -268,14 +268,18 @@ read-only observations: no Executor Client or transaction broadcast was used.
 
 Implementation evidence (2026-08-28): the reconnect boundary now emits only
 typed, redacted stage/reason/gRPC-code diagnostics plus aggregate queue
-capacity. A bounded read-only observation reproduced the continuity reset as a
-local transaction-decode failure in the Meteora executed-amount validation
-branch. No gRPC status was present and both bounded downstream queues retained
-their full capacity, ruling out provider status, HTTP/2 keepalive, timeout and
-local consumer pressure for this incident. The strict decoder still fails
-closed and forces recovery; changing zero-fill or inconsistent-event handling
-is a separate protocol-semantics decision and is not part of this diagnostic
-change.
+capacity. A bounded read-only observation reproduced the continuity reset in a
+Meteora event delivered by Anchor self-CPI with the exact pinned payload length;
+no gRPC status was present and both bounded downstream queues retained their
+full capacity. This ruled out provider status, HTTP/2 keepalive, timeout, local
+consumer pressure, log-frame confusion and wire-layout drift. The remaining
+cause was local semantics: `Swap2Evt.amount_in` is already executed user input,
+while `amount_left` is a separate unfilled request amount. The adapter now keeps
+those quantities separate and continues to reject zero executed input or zero
+output. A follow-up read-only observation remained connected beyond the prior
+reproduction window while slots advanced and recovery buffered live updates;
+the process was then stopped manually without starting Executor Client or
+broadcasting a transaction.
 
 ### Post-G4 rolling-candidate update
 

@@ -13,6 +13,8 @@ pub const BIN_ARRAY_DISCRIMINATOR: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181]
 pub const BITMAP_EXTENSION_DISCRIMINATOR: [u8; 8] = [80, 111, 124, 113, 55, 237, 18, 5];
 pub const SWAP_EVENT_DISCRIMINATOR: [u8; 8] = [81, 108, 227, 190, 205, 208, 10, 196];
 pub const SWAP2_EVENT_DISCRIMINATOR: [u8; 8] = [46, 116, 82, 215, 148, 27, 84, 77];
+/// Full Borsh length of the `Swap2Evt` type in the pinned Meteora IDL.
+pub const SWAP2_EVENT_LEN: usize = 155;
 pub const LB_PAIR_PREFIX_LEN: usize = 712;
 pub const LB_PAIR_DIRECTORY_PREFIX_LEN: usize = LB_PAIR_TOKEN_Y_OFFSET + 32;
 pub const BIN_ARRAY_PREFIX_LEN: usize = 56;
@@ -190,9 +192,9 @@ pub struct MeteoraSwapEvent {
     pub lb_pair: Address,
     /// `true` means token X was exchanged for token Y.
     pub swap_for_y: bool,
-    /// User input before any Swap2 remainder is removed.
+    /// Input actually transferred out by the user for the executed swap.
     pub amount_in: u64,
-    /// Swap2 input not consumed by liquidity traversal. Always zero for Swap.
+    /// Requested input left unfilled by Swap2. Always zero for Swap.
     pub amount_left: u64,
     /// Amount transferred out by the protocol event.
     pub amount_out: u64,
@@ -203,17 +205,17 @@ impl MeteoraSwapEvent {
     ///
     /// # Errors
     ///
-    /// Returns [`MeteoraDecodeError::InvalidEventAmounts`] when the event
-    /// reports more leftover input than total input or a zero executed leg.
+    /// Returns a typed amount error when the event reports no executed input or
+    /// no output. `Swap2Evt.amount_left` is the unfilled part of the request;
+    /// it is not included in `amount_in` and therefore must not be subtracted.
     pub fn consumed_amount_in(&self) -> Result<u64, MeteoraDecodeError> {
-        let consumed = self
-            .amount_in
-            .checked_sub(self.amount_left)
-            .ok_or(MeteoraDecodeError::InvalidEventAmounts)?;
-        if consumed == 0 || self.amount_out == 0 {
-            return Err(MeteoraDecodeError::InvalidEventAmounts);
+        if self.amount_in == 0 {
+            return Err(MeteoraDecodeError::ZeroConsumedEventInput);
         }
-        Ok(consumed)
+        if self.amount_out == 0 {
+            return Err(MeteoraDecodeError::ZeroEventOutput);
+        }
+        Ok(self.amount_in)
     }
 }
 
@@ -476,8 +478,10 @@ pub enum MeteoraDecodeError {
     ArithmeticOverflow,
     #[error("Meteora boolean field is not encoded as zero or one")]
     InvalidBoolean,
-    #[error("Meteora swap event contains inconsistent or zero executed amounts")]
-    InvalidEventAmounts,
+    #[error("Meteora swap event consumed no input")]
+    ZeroConsumedEventInput,
+    #[error("Meteora swap event produced no output")]
+    ZeroEventOutput,
 }
 
 #[cfg(test)]
@@ -571,7 +575,39 @@ mod tests {
         let parsed = parse_swap_event(&swap2).unwrap().unwrap();
         assert_eq!(parsed.kind, MeteoraSwapKind::Swap2);
         assert!(!parsed.swap_for_y);
-        assert_eq!(parsed.consumed_amount_in(), Ok(8));
+        assert_eq!(parsed.consumed_amount_in(), Ok(10));
+    }
+
+    #[test]
+    fn uses_executed_input_without_subtracting_unfilled_request() {
+        let event = MeteoraSwapEvent {
+            kind: MeteoraSwapKind::Swap2,
+            lb_pair: Address::new([8; 32]),
+            swap_for_y: false,
+            amount_in: 10,
+            amount_left: 11,
+            amount_out: 1,
+        };
+        assert_eq!(event.consumed_amount_in(), Ok(10));
+
+        let zero_consumed = MeteoraSwapEvent {
+            amount_in: 0,
+            ..event.clone()
+        };
+        assert_eq!(
+            zero_consumed.consumed_amount_in(),
+            Err(MeteoraDecodeError::ZeroConsumedEventInput)
+        );
+
+        let zero_output = MeteoraSwapEvent {
+            amount_left: 0,
+            amount_out: 0,
+            ..event
+        };
+        assert_eq!(
+            zero_output.consumed_amount_in(),
+            Err(MeteoraDecodeError::ZeroEventOutput)
+        );
     }
 
     #[test]

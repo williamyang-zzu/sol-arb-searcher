@@ -9,6 +9,83 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 pub const ANCHOR_EVENT_CPI_TAG: [u8; 8] = 0x1d9a_cb51_2ea5_45e4_u64.to_le_bytes();
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EventDecodeSource {
+    ProgramDataLog,
+    AnchorSelfCpi,
+}
+
+impl EventDecodeSource {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProgramDataLog => "program_data_log",
+            Self::AnchorSelfCpi => "anchor_self_cpi",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EventPayloadShape {
+    PinnedExact,
+    AppendOnlyExtended,
+    Truncated,
+    Other,
+}
+
+impl EventPayloadShape {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::PinnedExact => "pinned_exact",
+            Self::AppendOnlyExtended => "append_only_extended",
+            Self::Truncated => "truncated",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct EventDecodeFailure {
+    pub(crate) source_kind: EventDecodeSource,
+    pub(crate) payload_shape: EventPayloadShape,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for EventDecodeFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("classified protocol event decode failure")
+    }
+}
+
+impl std::error::Error for EventDecodeFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn classify_meteora_payload_shape(data: &[u8]) -> EventPayloadShape {
+    if data.get(..8) != Some(meteora::SWAP2_EVENT_DISCRIMINATOR.as_slice()) {
+        return EventPayloadShape::Other;
+    }
+    match data.len().cmp(&meteora::SWAP2_EVENT_LEN) {
+        std::cmp::Ordering::Equal => EventPayloadShape::PinnedExact,
+        std::cmp::Ordering::Greater => EventPayloadShape::AppendOnlyExtended,
+        std::cmp::Ordering::Less => EventPayloadShape::Truncated,
+    }
+}
+
+fn decode_meteora_event(
+    data: &[u8],
+    source_kind: EventDecodeSource,
+) -> Result<Option<meteora::MeteoraSwapEvent>> {
+    meteora::parse_swap_event(data).map_err(|error| {
+        anyhow::Error::new(EventDecodeFailure {
+            source_kind,
+            payload_shape: classify_meteora_payload_shape(data),
+            source: error.into(),
+        })
+    })
+}
+
 #[derive(Clone, Copy)]
 enum InvokedProgram {
     Known(Address),
@@ -139,7 +216,7 @@ pub fn decode_successful_swap_logs(
                 pool_quote_token_reserves: event.pool_quote_token_reserves,
             })
         } else {
-            meteora::parse_swap_event(&data)?
+            decode_meteora_event(&data, EventDecodeSource::ProgramDataLog)?
                 .map(|event| {
                     Ok::<_, arb_protocol_adapters::meteora::MeteoraDecodeError>(
                         SwapObservation::Meteora {
@@ -201,7 +278,7 @@ pub fn decode_swap_cpi_event(
         );
     }
     if program == meteora::program_id() {
-        return meteora::parse_swap_event(event_data)?
+        return decode_meteora_event(event_data, EventDecodeSource::AnchorSelfCpi)?
             .map(|event| {
                 Ok(SwapObservation::Meteora {
                     slot,
@@ -296,5 +373,23 @@ mod tests {
             Some(SwapObservation::Pump { pool: observed, id, .. })
                 if observed == pool && id.transaction_index == 3 && id.event_ordinal == 5
         ));
+    }
+
+    #[test]
+    fn classifies_meteora_swap2_envelope_without_exposing_payload() {
+        let mut event = vec![0; meteora::SWAP2_EVENT_LEN];
+        event[..8].copy_from_slice(&meteora::SWAP2_EVENT_DISCRIMINATOR);
+        event[80] = 1;
+        event[97..105].copy_from_slice(&0_u64.to_le_bytes());
+        event[105..113].copy_from_slice(&2_u64.to_le_bytes());
+        event[113..121].copy_from_slice(&1_u64.to_le_bytes());
+        let error = decode_meteora_event(&event, EventDecodeSource::AnchorSelfCpi).unwrap_err();
+        let classified = error.downcast_ref::<EventDecodeFailure>().unwrap();
+        assert_eq!(classified.source_kind, EventDecodeSource::AnchorSelfCpi);
+        assert_eq!(classified.payload_shape, EventPayloadShape::PinnedExact);
+        assert_eq!(
+            classified.to_string(),
+            "classified protocol event decode failure"
+        );
     }
 }
