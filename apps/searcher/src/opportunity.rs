@@ -108,16 +108,32 @@ pub struct OpportunitySelectionPolicy {
     pub minimum_pump_trades_10s: u64,
     pub minimum_pump_trades_60s: u64,
     pub maximum_pump_last_trade_age: Duration,
+    /// Maximum age of the last comparable cross-venue observation while an
+    /// already-qualified route remains eligible at reduced rank.
+    pub candidate_hold_duration: Duration,
     pub minimum_opportunity_starts_60s: u64,
     pub minimum_average_started_duration: Duration,
 }
 
 impl OpportunitySelectionPolicy {
     #[must_use]
-    pub const fn is_valid(self) -> bool {
+    pub fn is_valid(self) -> bool {
         self.tracker.is_valid()
             && !self.maximum_pump_last_trade_age.is_zero()
+            && self.candidate_hold_duration >= self.tracker.maximum_price_age
+            && self.candidate_hold_duration >= self.maximum_pump_last_trade_age
             && self.minimum_opportunity_starts_60s > 0
+    }
+
+    #[must_use]
+    pub fn retains_opportunity(self, summary: OpportunitySummary) -> bool {
+        summary.price_gap_valid
+            || summary.last_valid_gap_age_ms
+                <= self
+                    .candidate_hold_duration
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX)
     }
 }
 
@@ -128,21 +144,40 @@ impl Default for OpportunitySelectionPolicy {
             minimum_pump_trades_10s: 2,
             minimum_pump_trades_60s: 10,
             maximum_pump_last_trade_age: Duration::from_millis(2_000),
+            candidate_hold_duration: Duration::from_millis(15_000),
             minimum_opportunity_starts_60s: 1,
             minimum_average_started_duration: Duration::from_millis(50),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OpportunitySummary {
     pub price_gap_valid: bool,
+    /// Age of the most recent fresh, comparable cross-venue observation.
+    /// `u64::MAX` means that no such observation has been seen.
+    pub last_valid_gap_age_ms: u64,
     pub observed_gap_bps: u32,
     pub observed_direction: Option<GapDirection>,
     pub current_opportunity: bool,
     pub opportunity_start_count_60s: u64,
     pub opportunity_occupied_time_ms_60s: u64,
     pub average_started_opportunity_duration_ms_60s: u64,
+}
+
+impl Default for OpportunitySummary {
+    fn default() -> Self {
+        Self {
+            price_gap_valid: false,
+            last_valid_gap_age_ms: u64::MAX,
+            observed_gap_bps: 0,
+            observed_direction: None,
+            current_opportunity: false,
+            opportunity_start_count_60s: 0,
+            opportunity_occupied_time_ms_60s: 0,
+            average_started_opportunity_duration_ms_60s: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -213,6 +248,7 @@ pub struct OpportunityWindow {
     state: OpportunityState,
     episodes: VecDeque<Episode>,
     latest_gap: Option<ObservedGap>,
+    last_valid_gap_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -294,6 +330,9 @@ impl OpportunityWindow {
             policy.maximum_notional_ratio_bps,
         )
         .gap;
+        if gap.is_some() {
+            self.last_valid_gap_at = Some(now);
+        }
         self.latest_gap = gap;
         match (self.state, gap) {
             (
@@ -378,6 +417,9 @@ impl OpportunityWindow {
             .map_or((0, None), |gap| (gap.bps, gap.direction));
         OpportunitySummary {
             price_gap_valid: self.latest_gap.is_some(),
+            last_valid_gap_age_ms: self.last_valid_gap_at.map_or(u64::MAX, |observed_at| {
+                millis(now.saturating_duration_since(observed_at))
+            }),
             observed_gap_bps,
             observed_direction,
             current_opportunity: matches!(self.state, OpportunityState::Active(_)),
@@ -761,6 +803,29 @@ mod tests {
         let summary = window.summary(resumed_at);
         assert!(summary.current_opportunity);
         assert_eq!(summary.opportunity_start_count_60s, 1);
+    }
+
+    #[test]
+    fn stale_price_is_retained_only_for_the_configured_candidate_hold() {
+        let now = Instant::now();
+        let tracker = OpportunityPolicy::default();
+        let selection = OpportunitySelectionPolicy::default();
+        let (pump, meteora) = prices(now, (100, 100), (101, 100));
+        let mut window = OpportunityWindow::default();
+        window.refresh(pump, meteora, now, tracker);
+
+        let stale_at = now + Duration::from_secs(3);
+        window.refresh(pump, meteora, stale_at, tracker);
+        let held = window.summary(stale_at);
+        assert!(!held.price_gap_valid);
+        assert!(!held.current_opportunity);
+        assert_eq!(held.last_valid_gap_age_ms, 3_000);
+        assert!(selection.retains_opportunity(held));
+
+        let expired =
+            window.summary(now + selection.candidate_hold_duration + Duration::from_millis(1));
+        assert!(!selection.retains_opportunity(expired));
+        assert!(!selection.retains_opportunity(OpportunitySummary::default()));
     }
 
     #[test]

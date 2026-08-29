@@ -97,6 +97,7 @@ pub struct WarmRouteDiagnostics {
     pub pump_trades_10s_pass_mints: usize,
     pub pump_trades_60s_pass_mints: usize,
     pub pump_last_trade_fresh_pass_mints: usize,
+    pub pump_last_trade_hold_pass_mints: usize,
     pub pump_activity_eligible_mints: usize,
     pub routes_after_pump_activity: usize,
     pub retry_excluded_routes: usize,
@@ -108,6 +109,7 @@ pub struct WarmRouteDiagnostics {
     pub current_gap_at_or_above_start_routes: usize,
     pub opportunity_tracker_routes: usize,
     pub price_gap_valid_routes: usize,
+    pub opportunity_retained_by_hold_routes: usize,
     pub opportunity_count_pass_routes: usize,
     pub average_duration_pass_routes: usize,
     pub opportunity_eligible_routes: usize,
@@ -347,14 +349,14 @@ impl PoolRegistry {
             && metrics.last_trade_age_ms
                 <= self
                     .opportunity_policy
-                    .maximum_pump_last_trade_age
+                    .candidate_hold_duration
                     .as_millis()
                     .try_into()
                     .unwrap_or(u64::MAX)
     }
 
     fn opportunity_is_eligible(&self, summary: OpportunitySummary) -> bool {
-        summary.price_gap_valid
+        self.opportunity_policy.retains_opportunity(summary)
             && summary.opportunity_start_count_60s
                 >= self.opportunity_policy.minimum_opportunity_starts_60s
             && summary.average_started_opportunity_duration_ms_60s
@@ -599,6 +601,12 @@ impl PoolRegistry {
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
+        let candidate_hold_ms = self
+            .opportunity_policy
+            .candidate_hold_duration
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
         let minimum_average_duration_ms = self
             .opportunity_policy
             .minimum_average_started_duration
@@ -625,11 +633,16 @@ impl PoolRegistry {
             }
             diagnostics.pump_trades_60s_pass_mints =
                 diagnostics.pump_trades_60s_pass_mints.saturating_add(1);
-            if metrics.last_trade_age_ms > maximum_pump_age_ms {
+            if metrics.last_trade_age_ms <= maximum_pump_age_ms {
+                diagnostics.pump_last_trade_fresh_pass_mints = diagnostics
+                    .pump_last_trade_fresh_pass_mints
+                    .saturating_add(1);
+            }
+            if metrics.last_trade_age_ms > candidate_hold_ms {
                 continue;
             }
-            diagnostics.pump_last_trade_fresh_pass_mints = diagnostics
-                .pump_last_trade_fresh_pass_mints
+            diagnostics.pump_last_trade_hold_pass_mints = diagnostics
+                .pump_last_trade_hold_pass_mints
                 .saturating_add(1);
             debug_assert!(self.pump_activity_is_eligible(metrics));
             diagnostics.pump_activity_eligible_mints =
@@ -665,21 +678,18 @@ impl PoolRegistry {
                     diagnostics.meteora_price_present_routes =
                         diagnostics.meteora_price_present_routes.saturating_add(1);
                 }
-                if !(gap.pump_trade_present() && gap.meteora_trade_present()) {
-                    continue;
+                if gap.pump_trade_present() && gap.meteora_trade_present() {
+                    diagnostics.both_prices_present_routes =
+                        diagnostics.both_prices_present_routes.saturating_add(1);
                 }
-                diagnostics.both_prices_present_routes =
-                    diagnostics.both_prices_present_routes.saturating_add(1);
-                if !gap.both_prices_fresh() {
-                    continue;
+                if gap.both_prices_fresh() {
+                    diagnostics.both_prices_fresh_routes =
+                        diagnostics.both_prices_fresh_routes.saturating_add(1);
                 }
-                diagnostics.both_prices_fresh_routes =
-                    diagnostics.both_prices_fresh_routes.saturating_add(1);
-                if !gap.comparable_notional() {
-                    continue;
+                if gap.comparable_notional() {
+                    diagnostics.comparable_notional_routes =
+                        diagnostics.comparable_notional_routes.saturating_add(1);
                 }
-                diagnostics.comparable_notional_routes =
-                    diagnostics.comparable_notional_routes.saturating_add(1);
                 if gap
                     .observed_gap_bps()
                     .is_some_and(|bps| bps >= self.opportunity_policy.tracker.start_bps)
@@ -694,11 +704,16 @@ impl PoolRegistry {
                 diagnostics.opportunity_tracker_routes =
                     diagnostics.opportunity_tracker_routes.saturating_add(1);
                 let opportunity = window.summary(now);
-                if !opportunity.price_gap_valid {
+                if opportunity.price_gap_valid {
+                    diagnostics.price_gap_valid_routes =
+                        diagnostics.price_gap_valid_routes.saturating_add(1);
+                } else if self.opportunity_policy.retains_opportunity(opportunity) {
+                    diagnostics.opportunity_retained_by_hold_routes = diagnostics
+                        .opportunity_retained_by_hold_routes
+                        .saturating_add(1);
+                } else {
                     continue;
                 }
-                diagnostics.price_gap_valid_routes =
-                    diagnostics.price_gap_valid_routes.saturating_add(1);
                 if opportunity.opportunity_start_count_60s
                     < self.opportunity_policy.minimum_opportunity_starts_60s
                 {
@@ -1639,5 +1654,14 @@ mod tests {
         assert_eq!(evaluation.diagnostics.opportunity_eligible_routes, 2);
         assert_eq!(evaluation.diagnostics.warm_eligible_mints, 2);
         assert_eq!(evaluation.diagnostics.warm_routes_returned, 2);
+
+        let held_at = now + std::time::Duration::from_secs(3);
+        registry.expire_rolling_metrics(held_at);
+        let held = registry.evaluate_warm_routes(held_at, &BTreeSet::new(), 2);
+        assert_eq!(held.routes.len(), 2);
+        assert_eq!(held.diagnostics.pump_last_trade_fresh_pass_mints, 0);
+        assert_eq!(held.diagnostics.pump_last_trade_hold_pass_mints, 2);
+        assert_eq!(held.diagnostics.both_prices_fresh_routes, 0);
+        assert_eq!(held.diagnostics.opportunity_retained_by_hold_routes, 2);
     }
 }

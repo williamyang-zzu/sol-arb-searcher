@@ -180,7 +180,7 @@ impl RankedCandidateSet {
                 .try_into()
                 .unwrap_or(u64::MAX);
             if self.policy.minimum_opportunity_starts_60s > 0
-                && (!context.opportunity.price_gap_valid
+                && (!self.policy.retains_opportunity(context.opportunity)
                     || context.opportunity.opportunity_start_count_60s
                         < self.policy.minimum_opportunity_starts_60s
                     || context
@@ -356,6 +356,7 @@ mod tests {
                 minimum_pump_trades_10s: 2,
                 minimum_pump_trades_60s: 2,
                 maximum_pump_last_trade_age: std::time::Duration::from_secs(2),
+                candidate_hold_duration: std::time::Duration::from_secs(15),
                 minimum_opportunity_starts_60s: 1,
                 minimum_average_started_duration: std::time::Duration::from_millis(50),
             },
@@ -377,6 +378,22 @@ mod tests {
         assert_eq!(diagnostics.activity_filtered, 1);
         assert_eq!(diagnostics.opportunity_filtered, 1);
         assert_eq!(diagnostics.fee_filtered, 1);
+    }
+
+    #[test]
+    fn stale_qualified_candidate_is_held_then_filtered_after_deadline() {
+        let mut ranked = set();
+        let mut held = context(1, 1, 10, 1_000, 20, 20, 1);
+        held.opportunity.price_gap_valid = false;
+        held.opportunity.current_opportunity = false;
+        held.opportunity.last_valid_gap_age_ms = 3_000;
+        let diagnostics = ranked.replace(vec![held.clone()]);
+        assert_eq!(diagnostics.eligible_candidates, 1);
+
+        held.opportunity.last_valid_gap_age_ms = 15_001;
+        let diagnostics = ranked.replace(vec![held]);
+        assert_eq!(diagnostics.eligible_candidates, 0);
+        assert_eq!(diagnostics.opportunity_filtered, 1);
     }
 
     #[test]

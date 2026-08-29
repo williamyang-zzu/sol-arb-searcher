@@ -420,6 +420,7 @@ fn candidate_from_fixture(fixture: &RuntimeFixture) -> Result<CandidateUpdate> {
             minimum_pump_trades_10s: 0,
             minimum_pump_trades_60s: 0,
             maximum_pump_last_trade_age: Duration::from_secs(1),
+            candidate_hold_duration: Duration::from_secs(1),
             minimum_opportunity_starts_60s: 0,
             minimum_average_started_duration: Duration::ZERO,
         },

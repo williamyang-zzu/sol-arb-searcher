@@ -209,6 +209,10 @@ impl SearcherConfig {
                 "SEARCHER_MAX_PUMP_LAST_TRADE_AGE_MS",
                 "2000",
             )?),
+            candidate_hold_duration: Duration::from_millis(parse(
+                "SEARCHER_CANDIDATE_HOLD_MS",
+                "15000",
+            )?),
             minimum_opportunity_starts_60s: parse("SEARCHER_MIN_OPPORTUNITIES_60S", "1")?,
             minimum_average_started_duration: Duration::from_millis(parse(
                 "SEARCHER_MIN_AVG_OPPORTUNITY_DURATION_MS",
@@ -218,6 +222,7 @@ impl SearcherConfig {
         if !opportunity_selection.is_valid()
             || opportunity_selection.tracker.maximum_price_age > Duration::from_secs(60)
             || opportunity_selection.maximum_pump_last_trade_age > Duration::from_secs(60)
+            || opportunity_selection.candidate_hold_duration > Duration::from_secs(60)
             || opportunity_selection.minimum_average_started_duration > Duration::from_secs(60)
         {
             bail!("Searcher opportunity-selection timings or thresholds are invalid");

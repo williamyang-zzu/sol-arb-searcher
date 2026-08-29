@@ -747,6 +747,29 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   it does not change ranking thresholds, candidate contracts, executor behavior
   or the on-chain Program.
 
+## ADR-042: Separate observed-price freshness from short candidate retention
+
+- Status: accepted
+- Decision: fresh, comparable Pump/Meteora trades remain mandatory for
+  starting, resuming or extending observed Opportunity state. When those
+  prices become stale, the route is marked as not currently opportunistic and
+  therefore ranks below an otherwise equivalent fresh route, but an already
+  qualified route may remain eligible for a bounded configurable hold period.
+- Decision: retention never fabricates a price, starts an Opportunity, adds
+  occupied time or bypasses rolling activity and quality gates. A route still
+  leaves the Warm Set when its Pump activity, rolling Opportunity evidence,
+  hold deadline, fee policy or execution-account requirements fail. Runtime
+  recovery and continuity loss continue to clear dynamic state immediately.
+- Rationale: the on-chain Program is the execution-time quote, direction and
+  profitability authority. Requiring both venues to trade within a very short
+  interval for every publication caused otherwise useful high-frequency
+  targets to oscillate between present and absent, even though recent repeated
+  dislocations remained valid target-selection evidence.
+- Consequence: candidate publication is less sensitive to brief venue silence,
+  while fresh candidates still outrank held candidates. This is a Searcher-only
+  policy change; candidate contracts, executor behavior and the Program ABI are
+  unchanged.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR
