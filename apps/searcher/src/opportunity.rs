@@ -1,4 +1,4 @@
-//! Direction-aware observed-trade opportunity telemetry.
+//! Direction-neutral observed-trade opportunity telemetry.
 //!
 //! This module compares recent user-effective trades. It is intentionally not
 //! a pool quote engine and never decides the direction executed on-chain.
@@ -47,8 +47,24 @@ pub struct TimedTradePrice {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VenuePrices {
+    /// Most recently processed successful trade, regardless of swap direction.
+    pub latest_trade: Option<TimedTradePrice>,
+    /// Most recent target-token buy, retained for telemetry only.
     pub buy_ask: Option<TimedTradePrice>,
+    /// Most recent target-token sell, retained for telemetry only.
     pub sell_bid: Option<TimedTradePrice>,
+}
+
+impl VenuePrices {
+    pub fn observe_buy(&mut self, trade: TimedTradePrice) {
+        self.latest_trade = Some(trade);
+        self.buy_ask = Some(trade);
+    }
+
+    pub fn observe_sell(&mut self, trade: TimedTradePrice) {
+        self.latest_trade = Some(trade);
+        self.sell_bid = Some(trade);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -196,7 +212,13 @@ impl Episode {
 pub struct OpportunityWindow {
     state: OpportunityState,
     episodes: VecDeque<Episode>,
-    latest_gap: Option<(u32, GapDirection)>,
+    latest_gap: Option<ObservedGap>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObservedGap {
+    bps: u32,
+    direction: Option<GapDirection>,
 }
 
 impl OpportunityWindow {
@@ -208,7 +230,7 @@ impl OpportunityWindow {
         policy: OpportunityPolicy,
     ) {
         debug_assert!(policy.is_valid());
-        let gap = best_fresh_gap(
+        let gap = fresh_direction_neutral_gap(
             pump,
             meteora,
             now,
@@ -217,41 +239,50 @@ impl OpportunityWindow {
         );
         self.latest_gap = gap;
         match (self.state, gap) {
-            (OpportunityState::Idle, Some((bps, direction))) if bps >= policy.start_bps => {
+            (
+                OpportunityState::Idle,
+                Some(ObservedGap {
+                    bps,
+                    direction: Some(direction),
+                }),
+            ) if bps >= policy.start_bps => {
                 self.start(now, direction);
             }
             (OpportunityState::Active(direction), None) => {
                 self.pause(now);
                 self.state = OpportunityState::Suspended(direction);
             }
-            (OpportunityState::Active(direction), Some((bps, next_direction)))
-                if direction != next_direction =>
+            (OpportunityState::Active(_), Some(gap)) if gap.bps <= policy.end_bps => {
+                self.close(now);
+                self.state = OpportunityState::Idle;
+            }
+            (OpportunityState::Active(direction), Some(gap))
+                if gap.direction.is_some_and(|next| direction != next) =>
             {
                 self.close(now);
                 self.state = OpportunityState::Idle;
-                if bps >= policy.start_bps {
-                    self.start(now, next_direction);
+                if gap.bps >= policy.start_bps {
+                    if let Some(next_direction) = gap.direction {
+                        self.start(now, next_direction);
+                    }
                 }
             }
-            (OpportunityState::Active(_), Some((bps, _))) if bps <= policy.end_bps => {
+            (OpportunityState::Suspended(_), Some(gap)) if gap.bps <= policy.end_bps => {
                 self.close(now);
                 self.state = OpportunityState::Idle;
             }
-            (OpportunityState::Suspended(direction), Some((bps, next_direction)))
-                if direction != next_direction =>
+            (OpportunityState::Suspended(direction), Some(gap))
+                if gap.direction.is_some_and(|next| direction != next) =>
             {
                 self.close(now);
-                if bps >= policy.start_bps {
-                    self.start(now, next_direction);
-                } else {
-                    self.state = OpportunityState::Idle;
+                self.state = OpportunityState::Idle;
+                if gap.bps >= policy.start_bps {
+                    if let Some(next_direction) = gap.direction {
+                        self.start(now, next_direction);
+                    }
                 }
             }
-            (OpportunityState::Suspended(_), Some((bps, _))) if bps <= policy.end_bps => {
-                self.close(now);
-                self.state = OpportunityState::Idle;
-            }
-            (OpportunityState::Suspended(direction), Some((_, _))) => {
+            (OpportunityState::Suspended(direction), Some(_)) => {
                 if let Some(episode) = self.episodes.back_mut() {
                     episode.resume(now);
                 }
@@ -287,7 +318,7 @@ impl OpportunityWindow {
         }
         let (observed_gap_bps, observed_direction) = self
             .latest_gap
-            .map_or((0, None), |(bps, direction)| (bps, Some(direction)));
+            .map_or((0, None), |gap| (gap.bps, gap.direction));
         OpportunitySummary {
             price_gap_valid: self.latest_gap.is_some(),
             observed_gap_bps,
@@ -330,46 +361,34 @@ impl OpportunityWindow {
     }
 }
 
-fn best_fresh_gap(
+fn fresh_direction_neutral_gap(
     pump: VenuePrices,
     meteora: VenuePrices,
     now: Instant,
     maximum_age: Duration,
     maximum_notional_ratio_bps: u32,
-) -> Option<(u32, GapDirection)> {
-    let pump_to_meteora = pump
-        .buy_ask
-        .zip(meteora.sell_bid)
-        .filter(|(buy, sell)| {
-            fresh(*buy, now, maximum_age)
-                && fresh(*sell, now, maximum_age)
-                && comparable_notional(*buy, *sell, maximum_notional_ratio_bps)
-        })
-        .map(|(buy, sell)| {
-            (
-                executable_spread_bps(sell.price, buy.price),
-                GapDirection::PumpToMeteora,
-            )
-        });
-    let meteora_to_pump = meteora
-        .buy_ask
-        .zip(pump.sell_bid)
-        .filter(|(buy, sell)| {
-            fresh(*buy, now, maximum_age)
-                && fresh(*sell, now, maximum_age)
-                && comparable_notional(*buy, *sell, maximum_notional_ratio_bps)
-        })
-        .map(|(buy, sell)| {
-            (
-                executable_spread_bps(sell.price, buy.price),
-                GapDirection::MeteoraToPump,
-            )
-        });
-    match (pump_to_meteora, meteora_to_pump) {
-        (Some(left), Some(right)) => Some(if left.0 >= right.0 { left } else { right }),
-        (Some(value), None) | (None, Some(value)) => Some(value),
-        (None, None) => None,
+) -> Option<ObservedGap> {
+    let (pump, meteora) = pump.latest_trade.zip(meteora.latest_trade)?;
+    if !fresh(pump, now, maximum_age)
+        || !fresh(meteora, now, maximum_age)
+        || !comparable_notional(pump, meteora, maximum_notional_ratio_bps)
+    {
+        return None;
     }
+    Some(match pump.price.cmp(meteora.price) {
+        std::cmp::Ordering::Less => ObservedGap {
+            bps: relative_gap_bps(meteora.price, pump.price),
+            direction: Some(GapDirection::PumpToMeteora),
+        },
+        std::cmp::Ordering::Greater => ObservedGap {
+            bps: relative_gap_bps(pump.price, meteora.price),
+            direction: Some(GapDirection::MeteoraToPump),
+        },
+        std::cmp::Ordering::Equal => ObservedGap {
+            bps: 0,
+            direction: None,
+        },
+    })
 }
 
 fn fresh(price: TimedTradePrice, now: Instant, maximum_age: Duration) -> bool {
@@ -387,13 +406,13 @@ fn comparable_notional(
         <= u128::from(smaller).saturating_mul(u128::from(maximum_ratio_bps))
 }
 
-fn executable_spread_bps(sell: TradePrice, buy: TradePrice) -> u32 {
-    if sell.cmp(buy) != std::cmp::Ordering::Greater {
+fn relative_gap_bps(higher: TradePrice, lower: TradePrice) -> u32 {
+    if higher.cmp(lower) != std::cmp::Ordering::Greater {
         return 0;
     }
-    let sell_cross = u128::from(sell.quote_atoms).saturating_mul(u128::from(buy.base_atoms));
-    let buy_cross = u128::from(buy.quote_atoms).saturating_mul(u128::from(sell.base_atoms));
-    mul_div_small(sell_cross - buy_cross, 10_000, buy_cross)
+    let higher_cross = u128::from(higher.quote_atoms).saturating_mul(u128::from(lower.base_atoms));
+    let lower_cross = u128::from(lower.quote_atoms).saturating_mul(u128::from(higher.base_atoms));
+    mul_div_small(higher_cross - lower_cross, 10_000, lower_cross)
 }
 
 fn mul_div_small(value: u128, multiplier: u32, divisor: u128) -> u32 {
@@ -450,17 +469,21 @@ mod tests {
 
     fn prices(
         now: Instant,
-        pump_ask: (u64, u64),
-        meteora_bid: (u64, u64),
+        pump_trade: (u64, u64),
+        meteora_trade: (u64, u64),
     ) -> (VenuePrices, VenuePrices) {
+        let pump_trade = price(now, pump_trade.0, pump_trade.1);
+        let meteora_trade = price(now, meteora_trade.0, meteora_trade.1);
         (
             VenuePrices {
-                buy_ask: Some(price(now, pump_ask.0, pump_ask.1)),
+                latest_trade: Some(pump_trade),
+                buy_ask: Some(pump_trade),
                 sell_bid: None,
             },
             VenuePrices {
+                latest_trade: Some(meteora_trade),
                 buy_ask: None,
-                sell_bid: Some(price(now, meteora_bid.0, meteora_bid.1)),
+                sell_bid: Some(meteora_trade),
             },
         )
     }
@@ -470,8 +493,103 @@ mod tests {
         let now = Instant::now();
         let (pump, meteora) = prices(now, (100, 100), (101, 100));
         assert_eq!(
-            best_fresh_gap(pump, meteora, now, Duration::from_secs(1), 20_000),
-            Some((100, GapDirection::PumpToMeteora))
+            fresh_direction_neutral_gap(pump, meteora, now, Duration::from_secs(1), 20_000),
+            Some(ObservedGap {
+                bps: 100,
+                direction: Some(GapDirection::PumpToMeteora),
+            })
+        );
+    }
+
+    #[test]
+    fn same_direction_trades_form_a_direction_neutral_gap() {
+        let now = Instant::now();
+        let pump_trade = price(now, 100, 100);
+        let meteora_trade = price(now, 101, 100);
+        let pump = VenuePrices {
+            latest_trade: Some(pump_trade),
+            buy_ask: Some(pump_trade),
+            sell_bid: None,
+        };
+        let meteora = VenuePrices {
+            latest_trade: Some(meteora_trade),
+            buy_ask: Some(meteora_trade),
+            sell_bid: None,
+        };
+        assert_eq!(
+            fresh_direction_neutral_gap(pump, meteora, now, Duration::from_secs(1), 20_000),
+            Some(ObservedGap {
+                bps: 100,
+                direction: Some(GapDirection::PumpToMeteora),
+            })
+        );
+    }
+
+    #[test]
+    fn same_direction_sells_also_form_a_direction_neutral_gap() {
+        let now = Instant::now();
+        let pump_trade = price(now, 101, 100);
+        let meteora_trade = price(now, 100, 100);
+        let pump = VenuePrices {
+            latest_trade: Some(pump_trade),
+            buy_ask: None,
+            sell_bid: Some(pump_trade),
+        };
+        let meteora = VenuePrices {
+            latest_trade: Some(meteora_trade),
+            buy_ask: None,
+            sell_bid: Some(meteora_trade),
+        };
+        assert_eq!(
+            fresh_direction_neutral_gap(pump, meteora, now, Duration::from_secs(1), 20_000,),
+            Some(ObservedGap {
+                bps: 100,
+                direction: Some(GapDirection::MeteoraToPump),
+            })
+        );
+    }
+
+    #[test]
+    fn latest_trade_wins_regardless_of_previous_trade_direction() {
+        let now = Instant::now();
+        let old = price(now, 200, 100);
+        let latest = price(now + Duration::from_millis(1), 100, 100);
+        let other = price(now + Duration::from_millis(1), 101, 100);
+        let pump = VenuePrices {
+            latest_trade: Some(latest),
+            buy_ask: Some(latest),
+            sell_bid: Some(old),
+        };
+        let meteora = VenuePrices {
+            latest_trade: Some(other),
+            buy_ask: None,
+            sell_bid: Some(other),
+        };
+        assert_eq!(
+            fresh_direction_neutral_gap(
+                pump,
+                meteora,
+                now + Duration::from_millis(1),
+                Duration::from_secs(1),
+                20_000,
+            ),
+            Some(ObservedGap {
+                bps: 100,
+                direction: Some(GapDirection::PumpToMeteora),
+            })
+        );
+    }
+
+    #[test]
+    fn equal_fresh_prices_are_valid_without_a_direction() {
+        let now = Instant::now();
+        let (pump, meteora) = prices(now, (100, 100), (100, 100));
+        assert_eq!(
+            fresh_direction_neutral_gap(pump, meteora, now, Duration::from_secs(1), 20_000,),
+            Some(ObservedGap {
+                bps: 0,
+                direction: None,
+            })
         );
     }
 
@@ -480,7 +598,7 @@ mod tests {
         let now = Instant::now();
         let (pump, meteora) = prices(now, (100, 100), (1_010, 1_000));
         assert_eq!(
-            best_fresh_gap(pump, meteora, now, Duration::from_secs(1), 20_000),
+            fresh_direction_neutral_gap(pump, meteora, now, Duration::from_secs(1), 20_000),
             None,
         );
     }
@@ -533,10 +651,12 @@ mod tests {
         window.refresh(pump, meteora, now, policy);
         let at = now + Duration::from_millis(100);
         let pump = VenuePrices {
+            latest_trade: Some(price(at, 101, 100)),
             buy_ask: None,
             sell_bid: Some(price(at, 101, 100)),
         };
         let meteora = VenuePrices {
+            latest_trade: Some(price(at, 100, 100)),
             buy_ask: Some(price(at, 100, 100)),
             sell_bid: None,
         };
@@ -558,10 +678,12 @@ mod tests {
         window.refresh(pump, meteora, now, policy);
         let at = now + Duration::from_millis(100);
         let pump = VenuePrices {
+            latest_trade: Some(price(at, 10_005, 10_000)),
             buy_ask: None,
             sell_bid: Some(price(at, 10_005, 10_000)),
         };
         let meteora = VenuePrices {
+            latest_trade: Some(price(at, 10_000, 10_000)),
             buy_ask: Some(price(at, 10_000, 10_000)),
             sell_bid: None,
         };

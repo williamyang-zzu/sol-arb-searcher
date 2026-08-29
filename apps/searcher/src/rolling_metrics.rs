@@ -108,8 +108,8 @@ impl PumpWindow {
             slot,
         };
         match kind {
-            PumpSwapKind::Buy => self.prices.buy_ask = Some(timed_price),
-            PumpSwapKind::Sell => self.prices.sell_bid = Some(timed_price),
+            PumpSwapKind::Buy => self.prices.observe_buy(timed_price),
+            PumpSwapKind::Sell => self.prices.observe_sell(timed_price),
         }
         self.next_sequence = self.next_sequence.saturating_add(1);
         let sequence = self.next_sequence;
@@ -245,9 +245,9 @@ impl MeteoraWindow {
             slot,
         };
         if is_target_sell {
-            self.prices.sell_bid = Some(timed_price);
+            self.prices.observe_sell(timed_price);
         } else {
-            self.prices.buy_ask = Some(timed_price);
+            self.prices.observe_buy(timed_price);
         }
         self.samples.push_back(MeteoraSample { observed_at, id });
         true
@@ -542,6 +542,10 @@ mod tests {
             prices.sell_bid.unwrap().price,
             TradePrice::new(99, 50).unwrap()
         );
+        assert_eq!(
+            prices.latest_trade.unwrap().price,
+            TradePrice::new(99, 50).unwrap()
+        );
     }
 
     #[test]
@@ -579,6 +583,10 @@ mod tests {
         );
         assert_eq!(
             metrics.meteora_prices(pool).sell_bid.unwrap().price,
+            TradePrice::new(99, 10).unwrap()
+        );
+        assert_eq!(
+            metrics.meteora_prices(pool).latest_trade.unwrap().price,
             TradePrice::new(99, 10).unwrap()
         );
     }

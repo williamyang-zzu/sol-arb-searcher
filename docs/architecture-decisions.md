@@ -619,7 +619,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-037: Derive ephemeral route relevance from executed cross-venue trades
 
-- Status: accepted
+- Status: accepted; the direction-pairing clause is superseded by ADR-040
 - Decision: the successful-transaction lane preserves every distinct pinned
   PumpSwap and Meteora swap event instead of coalescing a transaction to one
   event per pool. Normalized observations carry a stable transaction/event
@@ -697,6 +697,29 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   and their observed price uses executed input divided by executed output. The
   protocol IDL and version lock remain unchanged because the correction is in
   local field interpretation, not the pinned wire schema.
+
+## ADR-040: Rank observed cross-venue gaps without requiring opposite-direction trades
+
+- Status: accepted
+- Decision: each venue records its most recently processed successful trade as
+  `WSOL per target token`, regardless of whether that trade bought or sold the
+  target token. Opportunity telemetry compares the latest Pump trade with the
+  latest Meteora trade after the existing freshness and notional-comparability
+  checks. It computes the absolute relative price gap and records which venue
+  observed the lower price only as telemetry. Per-direction observations may be
+  retained for diagnostics, but Searcher admission must not require a Pump buy
+  to pair with a Meteora sell, or the reverse.
+- Rationale: Searcher selects active routes with recurring observed market
+  dislocations; it is not an off-chain quote engine and must not discard a route
+  merely because the two latest successful swaps happened in the same direction.
+  Requiring opposite-direction observations made the Warm Set materially sparser
+  than the agreed direction-neutral selection model.
+- Consequence: same-direction successful trades can establish or update an
+  observed Opportunity when all other gates pass. The telemetry direction does
+  not instruct execution. The on-chain Program remains the sole authority for
+  quoting both directions against execution-time state, selecting the actual
+  direction, checking account coverage and enforcing profit. Candidate contracts
+  and the Program ABI remain unchanged.
 
 ## Decision update rule
 
