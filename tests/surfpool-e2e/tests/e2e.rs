@@ -414,6 +414,7 @@ fn candidate_from_fixture(fixture: &RuntimeFixture) -> Result<CandidateUpdate> {
         ExecutionProfileId(1),
         10_000,
         20_000,
+        None,
         BTreeSet::new(),
         OpportunitySelectionPolicy {
             tracker: OpportunityPolicy::default(),

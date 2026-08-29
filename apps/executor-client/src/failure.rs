@@ -3,7 +3,9 @@
 use serde_json::Value;
 
 pub const BEST_DIRECTION_QUOTE_INCOMPLETE_CODE: u64 = 6016;
-pub const BEST_DIRECTION_QUOTE_INCOMPLETE: &str = "instruction-2-custom-6016";
+pub const NO_PROFITABLE_DIRECTION_CODE: u64 = 6017;
+pub const BEST_DIRECTION_QUOTE_INCOMPLETE: &str = "instruction-2-best-direction-quote-incomplete";
+pub const NO_PROFITABLE_DIRECTION: &str = "instruction-2-no-profitable-direction";
 
 #[must_use]
 pub fn is_best_direction_quote_incomplete(error: &str) -> bool {
@@ -18,6 +20,21 @@ pub fn is_best_direction_quote_incomplete(error: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_no_profitable_direction(error: &str) -> bool {
+    custom_error_code(error) == Some(NO_PROFITABLE_DIRECTION_CODE)
+}
+
+fn custom_error_code(error: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(error)
+        .ok()?
+        .get("InstructionError")?
+        .as_array()?
+        .get(1)?
+        .get("Custom")?
+        .as_u64()
+}
+
+#[must_use]
 pub fn classify_transaction_failure(error: &str) -> String {
     let Ok(value) = serde_json::from_str::<Value>(error) else {
         return "unclassified-transaction-error".to_owned();
@@ -28,6 +45,12 @@ pub fn classify_transaction_failure(error: &str) -> String {
             return format!("instruction-{instruction_index}-error");
         };
         if let Some(code) = detail.get("Custom").and_then(Value::as_u64) {
+            if code == BEST_DIRECTION_QUOTE_INCOMPLETE_CODE {
+                return format!("instruction-{instruction_index}-best-direction-quote-incomplete");
+            }
+            if code == NO_PROFITABLE_DIRECTION_CODE {
+                return format!("instruction-{instruction_index}-no-profitable-direction");
+            }
             return format!("instruction-{instruction_index}-custom-{code}");
         }
         if let Some(name) = detail.as_str() {
@@ -91,8 +114,11 @@ mod tests {
         ));
         assert_eq!(
             classify_transaction_failure(r#"{"InstructionError":[2,{"Custom":6017}]}"#),
-            "instruction-2-custom-6017"
+            NO_PROFITABLE_DIRECTION
         );
+        assert!(is_no_profitable_direction(
+            r#"{"InstructionError":[2,{"Custom":6017}]}"#
+        ));
         assert_eq!(
             classify_transaction_failure(r#"{"InstructionError":[1,"InvalidAccountData"]}"#),
             "instruction-1-invalidaccountdata"
@@ -104,20 +130,24 @@ mod tests {
     }
 
     #[test]
-    fn quote_incomplete_code_matches_the_pinned_executor_idl() {
+    fn feedback_codes_match_the_pinned_executor_idl() {
         let idl: Value =
             serde_json::from_str(include_str!("../../../idl/sol_arb_executor.json")).unwrap();
-        let code = idl
-            .get("errors")
-            .and_then(Value::as_array)
-            .and_then(|errors| {
-                errors.iter().find(|error| {
-                    error.get("name").and_then(Value::as_str)
-                        == Some("BestDirectionQuoteIncomplete")
-                })
-            })
-            .and_then(|error| error.get("code"))
-            .and_then(Value::as_u64);
-        assert_eq!(code, Some(BEST_DIRECTION_QUOTE_INCOMPLETE_CODE));
+        let errors = idl.get("errors").and_then(Value::as_array).unwrap();
+        let code = |name| {
+            errors
+                .iter()
+                .find(|error| error.get("name").and_then(Value::as_str) == Some(name))
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_u64)
+        };
+        assert_eq!(
+            code("BestDirectionQuoteIncomplete"),
+            Some(BEST_DIRECTION_QUOTE_INCOMPLETE_CODE)
+        );
+        assert_eq!(
+            code("NoProfitableDirection"),
+            Some(NO_PROFITABLE_DIRECTION_CODE)
+        );
     }
 }

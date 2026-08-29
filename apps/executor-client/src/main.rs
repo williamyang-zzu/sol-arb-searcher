@@ -13,7 +13,7 @@ use serde::Serialize;
 use sol_arb_executor_client::{
     account_preparer::{self, AccountPreparer, RpcAtaBackend, MAX_MANAGED_TARGET_ATAS},
     broadcaster::{LandedTransaction, RpcTransport, SignatureOutcome},
-    candidate_selector::{self, CandidateQuoteKey},
+    candidate_selector::{self, CandidateQuoteKey, CandidateRejection, CandidateStateKey},
     config::{ExecutorConfig, SmokeLimits, SubmissionMode},
     failure::classify_transaction_failure,
     intake::CandidateIntake,
@@ -45,7 +45,20 @@ struct ExecutionRuntime {
     lookup_table: Arc<AddressLookupTableAccount>,
     blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
     candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
-    rejection_sender: mpsc::Sender<CandidateQuoteKey>,
+    rejection_sender: mpsc::Sender<CandidateRejection>,
+}
+
+fn candidate_feedback_keys(
+    candidate: &arb_contracts::CandidateUpdate,
+) -> (CandidateQuoteKey, CandidateStateKey) {
+    (
+        CandidateQuoteKey::from(candidate),
+        CandidateStateKey::from(candidate),
+    )
+}
+
+fn candidate_validity(candidate: &arb_contracts::CandidateUpdate) -> (u64, u64) {
+    (candidate.snapshot.source_slot, candidate.valid_until_slot)
 }
 
 struct SubmissionNonceSequence {
@@ -155,7 +168,7 @@ fn initialize_tracing() {
 
 fn spawn_outcome_feedback(
     transport: RpcTransport,
-    rejection_sender: mpsc::Sender<CandidateQuoteKey>,
+    rejection_sender: mpsc::Sender<CandidateRejection>,
 ) -> (mpsc::Sender<MonitoredAttempt>, JoinHandle<()>) {
     let (sender, receiver) = mpsc::channel(OUTCOME_FEEDBACK_CHANNEL_CAPACITY);
     let task = tokio::spawn(outcome_feedback::run(transport, receiver, rejection_sender));
@@ -191,9 +204,8 @@ async fn run_continuous(
         if blockhash.fetched_at.elapsed() > config.blockhash_max_age {
             continue;
         }
-        let candidate_source_slot = candidate.snapshot.source_slot;
-        let candidate_valid_until_slot = candidate.valid_until_slot;
-        let candidate_quote_key = CandidateQuoteKey::from(&candidate);
+        let (candidate_source_slot, candidate_valid_until_slot) = candidate_validity(&candidate);
+        let (candidate_quote_key, candidate_state_key) = candidate_feedback_keys(&candidate);
         let prepared = match build_and_sign(
             candidate,
             config.mode,
@@ -258,6 +270,7 @@ async fn run_continuous(
             let _ = outcome_sender
                 .send(MonitoredAttempt::from_prepared(
                     candidate_quote_key,
+                    candidate_state_key,
                     &prepared,
                 ))
                 .await;
@@ -367,9 +380,8 @@ async fn run_smoke(
         if blockhash.fetched_at.elapsed() > config.blockhash_max_age {
             continue;
         }
-        let candidate_source_slot = candidate.snapshot.source_slot;
-        let candidate_valid_until_slot = candidate.valid_until_slot;
-        let candidate_quote_key = CandidateQuoteKey::from(&candidate);
+        let (candidate_source_slot, candidate_valid_until_slot) = candidate_validity(&candidate);
+        let (candidate_quote_key, candidate_state_key) = candidate_feedback_keys(&candidate);
         let prepared = match build_and_sign(
             candidate,
             config.mode,
@@ -419,6 +431,7 @@ async fn run_smoke(
             let _ = outcome_sender
                 .send(MonitoredAttempt::from_prepared(
                     candidate_quote_key,
+                    candidate_state_key,
                     &prepared,
                 ))
                 .await;

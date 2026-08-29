@@ -770,6 +770,33 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   policy change; candidate contracts, executor behavior and the Program ABI are
   unchanged.
 
+## ADR-043: Separate warm-route retention from execution publication and feedback
+
+- Status: accepted
+- Decision: the bounded Warm Set may retain a recently qualified route so its
+  execution accounts stay materialized, but the candidate feed publishes that
+  route only while its cross-venue observations are currently fresh and its
+  Opportunity state is currently active. Publication also requires the
+  direction-neutral observed gap to cover both venues' observed fee rates, the
+  configured minimum-profit ratio and a configurable conservative margin.
+- Decision: this observed-gap check is a cheap admission signal, not an
+  off-chain quote. It never selects direction or replaces execution-time quote,
+  coverage, full-fill and final-profit checks in the Program.
+- Decision: an on-chain quote-coverage failure cools the affected support-account
+  shape for a bounded interval. An on-chain no-profitable-direction result
+  suppresses only the exact candidate revision that failed; a newer Searcher
+  revision is immediately eligible again. Operational reports use symbolic,
+  redacted error classes for both outcomes.
+- Rationale: retained stale candidates are useful for avoiding repeated route
+  hydration, but repeatedly broadcasting them wastes fees. Likewise, retrying
+  an unchanged candidate revision after the Program has rejected both directions
+  cannot create new information. The two failure classes have different recovery
+  conditions and must not share one cooldown key.
+- Consequence: brief venue silence no longer discards warm execution state, while
+  the sender receives only current, conservatively viable signals. Candidate
+  contracts and the on-chain Program ABI remain unchanged. Private production
+  thresholds remain runtime configuration and are not recorded here.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR
