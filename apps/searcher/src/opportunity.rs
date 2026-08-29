@@ -221,6 +221,62 @@ struct ObservedGap {
     direction: Option<GapDirection>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DirectionNeutralGapStage {
+    #[default]
+    MissingBoth,
+    MissingPump,
+    MissingMeteora,
+    Stale,
+    NotionalMismatch,
+    Valid,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DirectionNeutralGapEvaluation {
+    stage: DirectionNeutralGapStage,
+    gap: Option<ObservedGap>,
+}
+
+impl DirectionNeutralGapEvaluation {
+    #[must_use]
+    pub const fn pump_trade_present(self) -> bool {
+        !matches!(
+            self.stage,
+            DirectionNeutralGapStage::MissingBoth | DirectionNeutralGapStage::MissingPump
+        )
+    }
+
+    #[must_use]
+    pub const fn meteora_trade_present(self) -> bool {
+        !matches!(
+            self.stage,
+            DirectionNeutralGapStage::MissingBoth | DirectionNeutralGapStage::MissingMeteora
+        )
+    }
+
+    #[must_use]
+    pub const fn both_prices_fresh(self) -> bool {
+        matches!(
+            self.stage,
+            DirectionNeutralGapStage::NotionalMismatch | DirectionNeutralGapStage::Valid
+        )
+    }
+
+    #[must_use]
+    pub const fn comparable_notional(self) -> bool {
+        matches!(self.stage, DirectionNeutralGapStage::Valid)
+    }
+
+    #[must_use]
+    pub const fn observed_gap_bps(self) -> Option<u32> {
+        match self.gap {
+            Some(gap) => Some(gap.bps),
+            None => None,
+        }
+    }
+}
+
 impl OpportunityWindow {
     pub fn refresh(
         &mut self,
@@ -230,13 +286,14 @@ impl OpportunityWindow {
         policy: OpportunityPolicy,
     ) {
         debug_assert!(policy.is_valid());
-        let gap = fresh_direction_neutral_gap(
+        let gap = evaluate_direction_neutral_gap(
             pump,
             meteora,
             now,
             policy.maximum_price_age,
             policy.maximum_notional_ratio_bps,
-        );
+        )
+        .gap;
         self.latest_gap = gap;
         match (self.state, gap) {
             (
@@ -361,6 +418,7 @@ impl OpportunityWindow {
     }
 }
 
+#[cfg(test)]
 fn fresh_direction_neutral_gap(
     pump: VenuePrices,
     meteora: VenuePrices,
@@ -368,14 +426,45 @@ fn fresh_direction_neutral_gap(
     maximum_age: Duration,
     maximum_notional_ratio_bps: u32,
 ) -> Option<ObservedGap> {
-    let (pump, meteora) = pump.latest_trade.zip(meteora.latest_trade)?;
-    if !fresh(pump, now, maximum_age)
-        || !fresh(meteora, now, maximum_age)
-        || !comparable_notional(pump, meteora, maximum_notional_ratio_bps)
-    {
-        return None;
+    evaluate_direction_neutral_gap(pump, meteora, now, maximum_age, maximum_notional_ratio_bps).gap
+}
+
+pub(crate) fn evaluate_direction_neutral_gap(
+    pump: VenuePrices,
+    meteora: VenuePrices,
+    now: Instant,
+    maximum_age: Duration,
+    maximum_notional_ratio_bps: u32,
+) -> DirectionNeutralGapEvaluation {
+    let (pump, meteora) = match (pump.latest_trade, meteora.latest_trade) {
+        (None, None) => return DirectionNeutralGapEvaluation::default(),
+        (None, Some(_)) => {
+            return DirectionNeutralGapEvaluation {
+                stage: DirectionNeutralGapStage::MissingPump,
+                gap: None,
+            };
+        }
+        (Some(_), None) => {
+            return DirectionNeutralGapEvaluation {
+                stage: DirectionNeutralGapStage::MissingMeteora,
+                gap: None,
+            };
+        }
+        (Some(pump), Some(meteora)) => (pump, meteora),
+    };
+    if !(fresh(pump, now, maximum_age) && fresh(meteora, now, maximum_age)) {
+        return DirectionNeutralGapEvaluation {
+            stage: DirectionNeutralGapStage::Stale,
+            gap: None,
+        };
     }
-    Some(match pump.price.cmp(meteora.price) {
+    if !comparable_notional(pump, meteora, maximum_notional_ratio_bps) {
+        return DirectionNeutralGapEvaluation {
+            stage: DirectionNeutralGapStage::NotionalMismatch,
+            gap: None,
+        };
+    }
+    let gap = match pump.price.cmp(meteora.price) {
         std::cmp::Ordering::Less => ObservedGap {
             bps: relative_gap_bps(meteora.price, pump.price),
             direction: Some(GapDirection::PumpToMeteora),
@@ -388,7 +477,11 @@ fn fresh_direction_neutral_gap(
             bps: 0,
             direction: None,
         },
-    })
+    };
+    DirectionNeutralGapEvaluation {
+        stage: DirectionNeutralGapStage::Valid,
+        gap: Some(gap),
+    }
 }
 
 fn fresh(price: TimedTradePrice, now: Instant, maximum_age: Duration) -> bool {
@@ -523,6 +616,13 @@ mod tests {
                 direction: Some(GapDirection::PumpToMeteora),
             })
         );
+        let evaluation =
+            evaluate_direction_neutral_gap(pump, meteora, now, Duration::from_secs(1), 20_000);
+        assert!(evaluation.pump_trade_present());
+        assert!(evaluation.meteora_trade_present());
+        assert!(evaluation.both_prices_fresh());
+        assert!(evaluation.comparable_notional());
+        assert_eq!(evaluation.observed_gap_bps(), Some(100));
     }
 
     #[test]
@@ -601,6 +701,45 @@ mod tests {
             fresh_direction_neutral_gap(pump, meteora, now, Duration::from_secs(1), 20_000),
             None,
         );
+        let evaluation =
+            evaluate_direction_neutral_gap(pump, meteora, now, Duration::from_secs(1), 20_000);
+        assert!(evaluation.pump_trade_present());
+        assert!(evaluation.meteora_trade_present());
+        assert!(evaluation.both_prices_fresh());
+        assert!(!evaluation.comparable_notional());
+        assert_eq!(evaluation.observed_gap_bps(), None);
+    }
+
+    #[test]
+    fn diagnostics_distinguish_missing_and_stale_prices() {
+        let now = Instant::now();
+        let pump_trade = price(now, 100, 100);
+        let missing = evaluate_direction_neutral_gap(
+            VenuePrices {
+                latest_trade: Some(pump_trade),
+                buy_ask: Some(pump_trade),
+                sell_bid: None,
+            },
+            VenuePrices::default(),
+            now,
+            Duration::from_secs(1),
+            20_000,
+        );
+        assert!(missing.pump_trade_present());
+        assert!(!missing.meteora_trade_present());
+        assert!(!missing.both_prices_fresh());
+
+        let (pump, meteora) = prices(now, (100, 100), (101, 100));
+        let stale = evaluate_direction_neutral_gap(
+            pump,
+            meteora,
+            now + Duration::from_secs(2),
+            Duration::from_secs(1),
+            20_000,
+        );
+        assert!(stale.pump_trade_present() && stale.meteora_trade_present());
+        assert!(!stale.both_prices_fresh());
+        assert!(!stale.comparable_notional());
     }
 
     #[test]

@@ -20,10 +20,11 @@ use sol_arb_searcher::{
         ChainEvent, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan, WssRealtimeSource,
     },
     materializer::{self, MaterializationFailureClass, MaterializationOutcome, MaterializedRoute},
-    pool_registry::{PoolRegistry, RegistryHealth},
+    pool_registry::{PoolRegistry, RegistryHealth, SwapObservationResult, WarmRouteDiagnostics},
     publisher::CandidatePublisher,
     recovery::RecoveryBuffer,
     rpc::{ReconciliationSnapshot, RpcReconciler, SupportReconciliationSnapshot},
+    swap_observation::SwapObservation,
     universe::MarketUniverse,
     yellowstone::YellowstoneSource,
 };
@@ -51,6 +52,31 @@ struct IngestionDiagnostics {
     token_owner_lookup_failed: u64,
     token_owner_missing: u64,
     gaps: u64,
+    pump_swaps_received: u64,
+    pump_swaps_mapped: u64,
+    pump_swaps_unmapped: u64,
+    pump_swaps_rejected: u64,
+    pump_swaps_ignored_while_disabled: u64,
+    meteora_swaps_received: u64,
+    meteora_swaps_mapped: u64,
+    meteora_swaps_unmapped: u64,
+    meteora_swaps_rejected: u64,
+    meteora_swaps_ignored_while_disabled: u64,
+}
+
+impl IngestionDiagnostics {
+    fn reset_swap_funnel(&mut self) {
+        self.pump_swaps_received = 0;
+        self.pump_swaps_mapped = 0;
+        self.pump_swaps_unmapped = 0;
+        self.pump_swaps_rejected = 0;
+        self.pump_swaps_ignored_while_disabled = 0;
+        self.meteora_swaps_received = 0;
+        self.meteora_swaps_mapped = 0;
+        self.meteora_swaps_unmapped = 0;
+        self.meteora_swaps_rejected = 0;
+        self.meteora_swaps_ignored_while_disabled = 0;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -377,11 +403,64 @@ async fn main() -> Result<()> {
                 let Some(swap) = swap else {
                     break;
                 };
+                let is_pump = matches!(&swap, SwapObservation::Pump { .. });
+                if is_pump {
+                    ingestion_diagnostics.pump_swaps_received =
+                        ingestion_diagnostics.pump_swaps_received.saturating_add(1);
+                } else {
+                    ingestion_diagnostics.meteora_swaps_received =
+                        ingestion_diagnostics.meteora_swaps_received.saturating_add(1);
+                }
                 if accept_swap_metrics {
                     registry.observe_slot(swap.slot());
-                    if let Some(target) = registry.observe_swap(swap) {
-                        dirty_candidates.merge(DirtyImpact::Target(target));
+                    match registry.observe_swap(swap) {
+                        SwapObservationResult::Mapped(target) => {
+                            if is_pump {
+                                ingestion_diagnostics.pump_swaps_mapped = ingestion_diagnostics
+                                    .pump_swaps_mapped
+                                    .saturating_add(1);
+                            } else {
+                                ingestion_diagnostics.meteora_swaps_mapped = ingestion_diagnostics
+                                    .meteora_swaps_mapped
+                                    .saturating_add(1);
+                            }
+                            dirty_candidates.merge(DirtyImpact::Target(target));
+                        }
+                        SwapObservationResult::Unmapped => {
+                            if is_pump {
+                                ingestion_diagnostics.pump_swaps_unmapped = ingestion_diagnostics
+                                    .pump_swaps_unmapped
+                                    .saturating_add(1);
+                            } else {
+                                ingestion_diagnostics.meteora_swaps_unmapped =
+                                    ingestion_diagnostics
+                                        .meteora_swaps_unmapped
+                                        .saturating_add(1);
+                            }
+                        }
+                        SwapObservationResult::Rejected => {
+                            if is_pump {
+                                ingestion_diagnostics.pump_swaps_rejected = ingestion_diagnostics
+                                    .pump_swaps_rejected
+                                    .saturating_add(1);
+                            } else {
+                                ingestion_diagnostics.meteora_swaps_rejected =
+                                    ingestion_diagnostics
+                                        .meteora_swaps_rejected
+                                        .saturating_add(1);
+                            }
+                        }
                     }
+                } else if is_pump {
+                    ingestion_diagnostics.pump_swaps_ignored_while_disabled =
+                        ingestion_diagnostics
+                            .pump_swaps_ignored_while_disabled
+                            .saturating_add(1);
+                } else {
+                    ingestion_diagnostics.meteora_swaps_ignored_while_disabled =
+                        ingestion_diagnostics
+                            .meteora_swaps_ignored_while_disabled
+                            .saturating_add(1);
                 }
             }
             _ = expiration_tick.tick() => {
@@ -418,10 +497,12 @@ async fn main() -> Result<()> {
                 if !source_ready {
                     accept_swap_metrics = false;
                     registry.reset_rolling_metrics(Instant::now());
+                    ingestion_diagnostics.reset_swap_funnel();
                     metrics_were_warm = false;
                     publisher.clear();
                 } else if !replay_active {
                     registry.reset_rolling_metrics(Instant::now());
+                    ingestion_diagnostics.reset_swap_funnel();
                     metrics_were_warm = false;
                     accept_swap_metrics = true;
                 }
@@ -549,6 +630,16 @@ async fn main() -> Result<()> {
                     for (mint, program) in token_programs {
                         registry.set_token_program(mint, program);
                     }
+                    restart_rolling_warmup_after_reconciliation(
+                        &mut registry,
+                        &mut accept_swap_metrics,
+                        &mut metrics_were_warm,
+                        Instant::now(),
+                    );
+                    ingestion_diagnostics.reset_swap_funnel();
+                    tracing::info!(
+                        "searcher rolling market warm-up restarted after reconciliation"
+                    );
                     let current_support_accounts = registry.support_account_addresses();
                     if config.ingestion_transport == IngestionTransport::Yellowstone
                         && current_support_accounts != snapshot_support_accounts
@@ -579,11 +670,6 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     registry.set_health(RegistryHealth::Synced);
-                    if !accept_swap_metrics {
-                        registry.reset_rolling_metrics(Instant::now());
-                        metrics_were_warm = false;
-                        accept_swap_metrics = true;
-                    }
                     recovery_needed = false;
                     dirty_candidates.merge(DirtyImpact::All);
                     subscription_sender.send_replace(SubscriptionPlan::targeted(
@@ -857,6 +943,7 @@ async fn main() -> Result<()> {
                         }
                         replay_active = false;
                         registry.reset_rolling_metrics(Instant::now());
+                        ingestion_diagnostics.reset_swap_funnel();
                         metrics_were_warm = false;
                         accept_swap_metrics = true;
                         registry.set_health(RegistryHealth::Synced);
@@ -974,6 +1061,22 @@ async fn main() -> Result<()> {
                 .expect("diagnostics emission always performs a full candidate evaluation");
             let ranking_diagnostics = ranking_diagnostics
                 .expect("diagnostics emission always performs a full ranking evaluation");
+            let retry_excluded: BTreeSet<_> =
+                materialization_state.retry_after.keys().copied().collect();
+            let warm_diagnostics = registry
+                .evaluate_warm_routes(Instant::now(), &retry_excluded, config.warm_set_size)
+                .diagnostics;
+            emit_warm_route_funnel(
+                warm_diagnostics,
+                &ingestion_diagnostics,
+                &materialization_state,
+                registry.rolling_metrics_are_warm(Instant::now()),
+                registry
+                    .rolling_warmup_remaining(Instant::now())
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+            );
             if candidates.is_empty() {
                 tracing::warn!(
                     registry_health = ?registry_diagnostics.health,
@@ -1176,6 +1279,67 @@ fn reconcile_materializations(
             let _ = sender.send((key, generation, latency_ms, result)).await;
         });
     }
+}
+
+fn restart_rolling_warmup_after_reconciliation(
+    registry: &mut PoolRegistry,
+    accept_swap_metrics: &mut bool,
+    metrics_were_warm: &mut bool,
+    now: Instant,
+) {
+    registry.reset_rolling_metrics(now);
+    *metrics_were_warm = false;
+    *accept_swap_metrics = true;
+}
+
+#[allow(clippy::too_many_lines)]
+fn emit_warm_route_funnel(
+    diagnostics: WarmRouteDiagnostics,
+    ingestion: &IngestionDiagnostics,
+    materialization: &MaterializationState,
+    warmup_ready: bool,
+    warmup_remaining_ms: u64,
+) {
+    tracing::info!(
+        warmup_ready,
+        warmup_remaining_ms,
+        pump_swaps_received = ingestion.pump_swaps_received,
+        pump_swaps_mapped = ingestion.pump_swaps_mapped,
+        pump_swaps_unmapped = ingestion.pump_swaps_unmapped,
+        pump_swaps_rejected = ingestion.pump_swaps_rejected,
+        pump_swaps_ignored_while_disabled = ingestion.pump_swaps_ignored_while_disabled,
+        meteora_swaps_received = ingestion.meteora_swaps_received,
+        meteora_swaps_mapped = ingestion.meteora_swaps_mapped,
+        meteora_swaps_unmapped = ingestion.meteora_swaps_unmapped,
+        meteora_swaps_rejected = ingestion.meteora_swaps_rejected,
+        meteora_swaps_ignored_while_disabled = ingestion.meteora_swaps_ignored_while_disabled,
+        universe_mints = diagnostics.universe_mints,
+        universe_routes = diagnostics.universe_routes,
+        primary_pump_mints = diagnostics.primary_pump_mints,
+        pump_trades_10s_pass_mints = diagnostics.pump_trades_10s_pass_mints,
+        pump_trades_60s_pass_mints = diagnostics.pump_trades_60s_pass_mints,
+        pump_last_trade_fresh_pass_mints = diagnostics.pump_last_trade_fresh_pass_mints,
+        pump_activity_eligible_mints = diagnostics.pump_activity_eligible_mints,
+        routes_after_pump_activity = diagnostics.routes_after_pump_activity,
+        retry_excluded_routes = diagnostics.retry_excluded_routes,
+        pump_price_present_routes = diagnostics.pump_price_present_routes,
+        meteora_price_present_routes = diagnostics.meteora_price_present_routes,
+        both_prices_present_routes = diagnostics.both_prices_present_routes,
+        both_prices_fresh_routes = diagnostics.both_prices_fresh_routes,
+        comparable_notional_routes = diagnostics.comparable_notional_routes,
+        current_gap_at_or_above_start_routes = diagnostics.current_gap_at_or_above_start_routes,
+        opportunity_tracker_routes = diagnostics.opportunity_tracker_routes,
+        price_gap_valid_routes = diagnostics.price_gap_valid_routes,
+        opportunity_count_pass_routes = diagnostics.opportunity_count_pass_routes,
+        average_duration_pass_routes = diagnostics.average_duration_pass_routes,
+        opportunity_eligible_routes = diagnostics.opportunity_eligible_routes,
+        warm_eligible_mints = diagnostics.warm_eligible_mints,
+        warm_routes_returned = diagnostics.warm_routes_returned,
+        warm_set_desired = materialization.desired.len(),
+        warm_set_in_flight = materialization.in_flight.len(),
+        warm_set_materialized = materialization.materialized_at.len(),
+        "searcher observed-market warm-set funnel"
+    );
 }
 
 async fn wait_for_source_ready(receiver: &mut watch::Receiver<bool>) -> Result<()> {
@@ -1459,5 +1623,52 @@ mod tests {
         state.invalidate_target(first.target_mint);
         assert!(!state.in_flight.contains(&first));
         assert!(state.in_flight.contains(&second));
+    }
+
+    #[test]
+    fn reconciliation_restarts_the_full_rolling_warmup_window() {
+        let now = Instant::now();
+        let old_start = now.checked_sub(Duration::from_secs(61)).unwrap();
+        let mut registry = PoolRegistry::new_with_metrics(
+            sol_arb_searcher::coverage::CoveragePolicy::default(),
+            0,
+            old_start,
+        );
+        assert!(registry.rolling_metrics_are_warm(now));
+        let mut accept_swap_metrics = false;
+        let mut metrics_were_warm = true;
+
+        restart_rolling_warmup_after_reconciliation(
+            &mut registry,
+            &mut accept_swap_metrics,
+            &mut metrics_were_warm,
+            now,
+        );
+
+        assert!(!registry.rolling_metrics_are_warm(now));
+        assert_eq!(
+            registry.rolling_warmup_remaining(now),
+            Duration::from_secs(60)
+        );
+        assert!(accept_swap_metrics);
+        assert!(!metrics_were_warm);
+    }
+
+    #[test]
+    fn swap_funnel_reset_preserves_non_swap_ingestion_counters() {
+        let mut diagnostics = IngestionDiagnostics {
+            pump_pools: 7,
+            pump_swaps_received: 9,
+            pump_swaps_mapped: 4,
+            meteora_swaps_received: 8,
+            meteora_swaps_unmapped: 3,
+            ..IngestionDiagnostics::default()
+        };
+        diagnostics.reset_swap_funnel();
+        assert_eq!(diagnostics.pump_pools, 7);
+        assert_eq!(diagnostics.pump_swaps_received, 0);
+        assert_eq!(diagnostics.pump_swaps_mapped, 0);
+        assert_eq!(diagnostics.meteora_swaps_received, 0);
+        assert_eq!(diagnostics.meteora_swaps_unmapped, 0);
     }
 }

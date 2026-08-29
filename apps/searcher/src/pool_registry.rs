@@ -16,7 +16,10 @@ use arb_protocol_adapters::{
 use crate::{
     coverage::{self, CoverageError, CoveragePolicy, SUPPORT_ACCOUNT_ARRAY_RADIUS},
     materializer::{MaterializationRequest, MaterializedRoute, PairMaterializationRef},
-    opportunity::{OpportunitySelectionPolicy, OpportunitySummary, OpportunityWindow},
+    opportunity::{
+        evaluate_direction_neutral_gap, OpportunitySelectionPolicy, OpportunitySummary,
+        OpportunityWindow,
+    },
     rolling_metrics::{PumpMetrics, RollingMetrics},
     swap_observation::SwapObservation,
     universe::{MarketUniverse, TokenUniverseEntry},
@@ -76,6 +79,45 @@ pub struct CandidateDiagnostics {
 pub struct CandidateEvaluation {
     pub candidates: Vec<CandidateContext>,
     pub diagnostics: CandidateDiagnostics,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SwapObservationResult {
+    Mapped(Address),
+    Unmapped,
+    Rejected,
+}
+
+/// Aggregate, address-free explanation of the observed-market Warm Set funnel.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WarmRouteDiagnostics {
+    pub universe_mints: usize,
+    pub universe_routes: usize,
+    pub primary_pump_mints: usize,
+    pub pump_trades_10s_pass_mints: usize,
+    pub pump_trades_60s_pass_mints: usize,
+    pub pump_last_trade_fresh_pass_mints: usize,
+    pub pump_activity_eligible_mints: usize,
+    pub routes_after_pump_activity: usize,
+    pub retry_excluded_routes: usize,
+    pub pump_price_present_routes: usize,
+    pub meteora_price_present_routes: usize,
+    pub both_prices_present_routes: usize,
+    pub both_prices_fresh_routes: usize,
+    pub comparable_notional_routes: usize,
+    pub current_gap_at_or_above_start_routes: usize,
+    pub opportunity_tracker_routes: usize,
+    pub price_gap_valid_routes: usize,
+    pub opportunity_count_pass_routes: usize,
+    pub average_duration_pass_routes: usize,
+    pub opportunity_eligible_routes: usize,
+    pub warm_eligible_mints: usize,
+    pub warm_routes_returned: usize,
+}
+
+pub struct WarmRouteEvaluation {
+    pub routes: Vec<CandidateKey>,
+    pub diagnostics: WarmRouteDiagnostics,
 }
 
 pub struct PoolRegistry {
@@ -227,14 +269,22 @@ impl PoolRegistry {
         self.rolling_metrics.warmup_remaining(now)
     }
 
-    pub fn observe_swap(&mut self, observation: SwapObservation) -> Option<Address> {
+    pub fn observe_swap(&mut self, observation: SwapObservation) -> SwapObservationResult {
         let observed_at = observation.ingress_observed_at();
         let pool = observation.pool();
         let target_is_x = self.universe.meteora_target_is_x(pool);
-        self.rolling_metrics.observe(observation, target_is_x)?;
-        let target = self.target_mint_for_pool(pool)?;
+        if self
+            .rolling_metrics
+            .observe(observation, target_is_x)
+            .is_none()
+        {
+            return SwapObservationResult::Rejected;
+        }
+        let Some(target) = self.target_mint_for_pool(pool) else {
+            return SwapObservationResult::Unmapped;
+        };
         self.refresh_target_opportunities(target, observed_at);
-        Some(target)
+        SwapObservationResult::Mapped(target)
     }
 
     pub fn expire_rolling_metrics(&mut self, now: Instant) -> BTreeSet<Address> {
@@ -529,49 +579,173 @@ impl PoolRegistry {
         excluded: &BTreeSet<CandidateKey>,
         limit: usize,
     ) -> Vec<CandidateKey> {
-        let mut routes: Vec<_> = self
-            .universe
-            .entries()
-            .filter_map(|entry| {
-                let pump_pool = self.primary_pump(entry, now)?;
-                let metrics = self.rolling_metrics.pump(pump_pool, now);
-                if !self.pump_activity_is_eligible(metrics) {
-                    return None;
+        self.evaluate_warm_routes(now, excluded, limit).routes
+    }
+
+    /// Builds the cheap Warm Set and an aggregate explanation of every gate.
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // Keep the ordered, address-free funnel visible in one path.
+    pub fn evaluate_warm_routes(
+        &self,
+        now: Instant,
+        excluded: &BTreeSet<CandidateKey>,
+        limit: usize,
+    ) -> WarmRouteEvaluation {
+        let mut diagnostics = WarmRouteDiagnostics::default();
+        let mut routes = Vec::new();
+        let maximum_pump_age_ms = self
+            .opportunity_policy
+            .maximum_pump_last_trade_age
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let minimum_average_duration_ms = self
+            .opportunity_policy
+            .minimum_average_started_duration
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        for entry in self.universe.entries() {
+            diagnostics.universe_mints = diagnostics.universe_mints.saturating_add(1);
+            diagnostics.universe_routes = diagnostics
+                .universe_routes
+                .saturating_add(entry.meteora_pairs.len());
+            let Some(pump_pool) = self.primary_pump(entry, now) else {
+                continue;
+            };
+            diagnostics.primary_pump_mints = diagnostics.primary_pump_mints.saturating_add(1);
+            let metrics = self.rolling_metrics.pump(pump_pool, now);
+            if metrics.swap_count_10s < self.opportunity_policy.minimum_pump_trades_10s {
+                continue;
+            }
+            diagnostics.pump_trades_10s_pass_mints =
+                diagnostics.pump_trades_10s_pass_mints.saturating_add(1);
+            if metrics.swap_count_60s < self.opportunity_policy.minimum_pump_trades_60s {
+                continue;
+            }
+            diagnostics.pump_trades_60s_pass_mints =
+                diagnostics.pump_trades_60s_pass_mints.saturating_add(1);
+            if metrics.last_trade_age_ms > maximum_pump_age_ms {
+                continue;
+            }
+            diagnostics.pump_last_trade_fresh_pass_mints = diagnostics
+                .pump_last_trade_fresh_pass_mints
+                .saturating_add(1);
+            debug_assert!(self.pump_activity_is_eligible(metrics));
+            diagnostics.pump_activity_eligible_mints =
+                diagnostics.pump_activity_eligible_mints.saturating_add(1);
+            diagnostics.routes_after_pump_activity = diagnostics
+                .routes_after_pump_activity
+                .saturating_add(entry.meteora_pairs.len());
+            let pump_prices = self.rolling_metrics.pump_prices(pump_pool);
+            let mut best_route = None;
+            for pair in &entry.meteora_pairs {
+                let key = CandidateKey {
+                    target_mint: entry.mint,
+                    pump_pool,
+                    meteora_pool: *pair,
+                };
+                if excluded.contains(&key) {
+                    diagnostics.retry_excluded_routes =
+                        diagnostics.retry_excluded_routes.saturating_add(1);
+                    continue;
                 }
-                entry
-                    .meteora_pairs
-                    .iter()
-                    .filter_map(|pair| {
-                        let key = CandidateKey {
-                            target_mint: entry.mint,
-                            pump_pool,
-                            meteora_pool: *pair,
-                        };
-                        if excluded.contains(&key) {
-                            return None;
-                        }
-                        let opportunity = self.opportunities.get(&key)?.summary(now);
-                        self.opportunity_is_eligible(opportunity)
-                            .then_some(WarmRouteRank {
-                                key,
-                                opportunity,
-                                pump: metrics,
-                                meteora_fee_rate: self
-                                    .meteora_fee_rates
-                                    .get(pair)
-                                    .copied()
-                                    .unwrap_or(u128::MAX),
-                            })
-                    })
-                    .max()
-            })
-            .collect();
+                let gap = evaluate_direction_neutral_gap(
+                    pump_prices,
+                    self.rolling_metrics.meteora_prices(*pair),
+                    now,
+                    self.opportunity_policy.tracker.maximum_price_age,
+                    self.opportunity_policy.tracker.maximum_notional_ratio_bps,
+                );
+                if gap.pump_trade_present() {
+                    diagnostics.pump_price_present_routes =
+                        diagnostics.pump_price_present_routes.saturating_add(1);
+                }
+                if gap.meteora_trade_present() {
+                    diagnostics.meteora_price_present_routes =
+                        diagnostics.meteora_price_present_routes.saturating_add(1);
+                }
+                if !(gap.pump_trade_present() && gap.meteora_trade_present()) {
+                    continue;
+                }
+                diagnostics.both_prices_present_routes =
+                    diagnostics.both_prices_present_routes.saturating_add(1);
+                if !gap.both_prices_fresh() {
+                    continue;
+                }
+                diagnostics.both_prices_fresh_routes =
+                    diagnostics.both_prices_fresh_routes.saturating_add(1);
+                if !gap.comparable_notional() {
+                    continue;
+                }
+                diagnostics.comparable_notional_routes =
+                    diagnostics.comparable_notional_routes.saturating_add(1);
+                if gap
+                    .observed_gap_bps()
+                    .is_some_and(|bps| bps >= self.opportunity_policy.tracker.start_bps)
+                {
+                    diagnostics.current_gap_at_or_above_start_routes = diagnostics
+                        .current_gap_at_or_above_start_routes
+                        .saturating_add(1);
+                }
+                let Some(window) = self.opportunities.get(&key) else {
+                    continue;
+                };
+                diagnostics.opportunity_tracker_routes =
+                    diagnostics.opportunity_tracker_routes.saturating_add(1);
+                let opportunity = window.summary(now);
+                if !opportunity.price_gap_valid {
+                    continue;
+                }
+                diagnostics.price_gap_valid_routes =
+                    diagnostics.price_gap_valid_routes.saturating_add(1);
+                if opportunity.opportunity_start_count_60s
+                    < self.opportunity_policy.minimum_opportunity_starts_60s
+                {
+                    continue;
+                }
+                diagnostics.opportunity_count_pass_routes =
+                    diagnostics.opportunity_count_pass_routes.saturating_add(1);
+                if opportunity.average_started_opportunity_duration_ms_60s
+                    < minimum_average_duration_ms
+                {
+                    continue;
+                }
+                diagnostics.average_duration_pass_routes =
+                    diagnostics.average_duration_pass_routes.saturating_add(1);
+                debug_assert!(self.opportunity_is_eligible(opportunity));
+                diagnostics.opportunity_eligible_routes =
+                    diagnostics.opportunity_eligible_routes.saturating_add(1);
+                let rank = WarmRouteRank {
+                    key,
+                    opportunity,
+                    pump: metrics,
+                    meteora_fee_rate: self
+                        .meteora_fee_rates
+                        .get(pair)
+                        .copied()
+                        .unwrap_or(u128::MAX),
+                };
+                if best_route.as_ref().is_none_or(|current| rank > *current) {
+                    best_route = Some(rank);
+                }
+            }
+            if let Some(route) = best_route {
+                diagnostics.warm_eligible_mints = diagnostics.warm_eligible_mints.saturating_add(1);
+                routes.push(route);
+            }
+        }
         routes.sort_unstable_by(|left, right| right.cmp(left));
-        routes
+        let routes: Vec<_> = routes
             .into_iter()
             .take(limit)
             .map(|rank| rank.key)
-            .collect()
+            .collect();
+        diagnostics.warm_routes_returned = routes.len();
+        WarmRouteEvaluation {
+            routes,
+            diagnostics,
+        }
     }
 
     /// Builds executable candidates from synchronized supported pool state.
@@ -1348,6 +1522,31 @@ mod tests {
     }
 
     #[test]
+    fn swap_observation_result_distinguishes_mapped_unmapped_and_rejected_events() {
+        let mut registry = normalized_replay_fixture(false);
+        let now = Instant::now();
+        let mapped = pump_observation(now, "mapped".to_owned(), 0, address(5), 100);
+        assert_eq!(
+            registry.observe_swap(mapped.clone()),
+            SwapObservationResult::Mapped(address(1))
+        );
+        assert_eq!(
+            registry.observe_swap(mapped),
+            SwapObservationResult::Rejected
+        );
+        assert_eq!(
+            registry.observe_swap(pump_observation(
+                now,
+                "unmapped".to_owned(),
+                0,
+                address(99),
+                100,
+            )),
+            SwapObservationResult::Unmapped
+        );
+    }
+
+    #[test]
     fn warm_set_requires_cross_venue_opportunity_and_ranks_recent_activity() {
         let wsol = wsol_address();
         let first_target = address(40);
@@ -1416,7 +1615,8 @@ mod tests {
                 amount_out: 11,
             });
         }
-        let routes = registry.warm_routes(now, &BTreeSet::new(), 2);
+        let evaluation = registry.evaluate_warm_routes(now, &BTreeSet::new(), 2);
+        let routes = evaluation.routes;
         assert_eq!(
             routes
                 .iter()
@@ -1424,5 +1624,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![first_target, second_target],
         );
+        assert_eq!(evaluation.diagnostics.universe_mints, 2);
+        assert_eq!(evaluation.diagnostics.universe_routes, 2);
+        assert_eq!(evaluation.diagnostics.pump_trades_10s_pass_mints, 2);
+        assert_eq!(evaluation.diagnostics.pump_trades_60s_pass_mints, 2);
+        assert_eq!(evaluation.diagnostics.pump_last_trade_fresh_pass_mints, 2);
+        assert_eq!(evaluation.diagnostics.both_prices_present_routes, 2);
+        assert_eq!(evaluation.diagnostics.both_prices_fresh_routes, 2);
+        assert_eq!(evaluation.diagnostics.comparable_notional_routes, 2);
+        assert_eq!(
+            evaluation.diagnostics.current_gap_at_or_above_start_routes,
+            2
+        );
+        assert_eq!(evaluation.diagnostics.opportunity_eligible_routes, 2);
+        assert_eq!(evaluation.diagnostics.warm_eligible_mints, 2);
+        assert_eq!(evaluation.diagnostics.warm_routes_returned, 2);
     }
 }

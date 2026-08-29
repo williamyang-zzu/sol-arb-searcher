@@ -721,6 +721,32 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   direction, checking account coverage and enforcing profit. Candidate contracts
   and the Program ABI remain unchanged.
 
+## ADR-041: Start rolling warm-up only after a usable universe is reconciled
+
+- Status: accepted
+- Decision: a full Snapshot reconciliation resets all rolling Swap and
+  Opportunity state after the compact Pump/Meteora universe has been applied.
+  The complete rolling warm-up window starts at that reset, not when the process
+  first connects to Yellowstone or begins the potentially long RPC directory
+  scan. Swap-funnel counters share the same continuity epoch and are reset with
+  the rolling state.
+- Decision: periodic diagnostics expose an address-free cumulative funnel for
+  successful Pump and Meteora events, universe mapping, Pump activity, observed
+  price presence, freshness, notional comparability, current gap, Opportunity
+  quality, Warm Set selection and materialization state. Mint-level and
+  route-level counts are named separately. The diagnostics never include an RPC
+  endpoint, credential, signature, account address, trade amount or raw payload.
+- Rationale: metrics collected before the cross-DEX universe exists cannot form
+  complete route observations, so counting Snapshot time as market warm-up made
+  readiness premature. Aggregate stage counts are required to distinguish real
+  market scarcity from an event-mapping or policy-gate bottleneck without
+  weakening the Searcher confidentiality boundary.
+- Consequence: a cold start takes the full rolling window after reconciliation
+  before candidates can be published. This deliberately adds bounded startup
+  latency in exchange for complete evidence. The funnel is observability only;
+  it does not change ranking thresholds, candidate contracts, executor behavior
+  or the on-chain Program.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR
