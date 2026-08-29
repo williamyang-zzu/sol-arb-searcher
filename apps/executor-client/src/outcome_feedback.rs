@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 
 use crate::{
     broadcaster::{RpcTransport, SignatureOutcome},
-    candidate_selector::{CandidateQuoteKey, CandidateRejection, CandidateStateKey},
-    failure::{is_best_direction_quote_incomplete, is_no_profitable_direction},
+    candidate_selector::CandidateQuoteKey,
+    failure::is_best_direction_quote_incomplete,
     transaction_builder::PreparedTransaction,
 };
 
@@ -18,21 +18,15 @@ const STATUS_BATCH_SIZE: usize = 256;
 #[derive(Clone)]
 pub struct MonitoredAttempt {
     pub quote_key: CandidateQuoteKey,
-    pub state_key: CandidateStateKey,
     pub signature: Signature,
     pub last_valid_block_height: u64,
 }
 
 impl MonitoredAttempt {
     #[must_use]
-    pub fn from_prepared(
-        quote_key: CandidateQuoteKey,
-        state_key: CandidateStateKey,
-        prepared: &PreparedTransaction,
-    ) -> Self {
+    pub fn from_prepared(quote_key: CandidateQuoteKey, prepared: &PreparedTransaction) -> Self {
         Self {
             quote_key,
-            state_key,
             signature: prepared.signature,
             last_valid_block_height: prepared.last_valid_block_height,
         }
@@ -42,7 +36,7 @@ impl MonitoredAttempt {
 pub async fn run(
     transport: RpcTransport,
     mut attempts: mpsc::Receiver<MonitoredAttempt>,
-    rejections: mpsc::Sender<CandidateRejection>,
+    rejections: mpsc::Sender<CandidateQuoteKey>,
 ) {
     let mut pending = Vec::new();
     let mut source_closed = false;
@@ -70,7 +64,7 @@ pub async fn run(
 async fn poll_pending(
     transport: &RpcTransport,
     pending: Vec<MonitoredAttempt>,
-    rejections: &mpsc::Sender<CandidateRejection>,
+    rejections: &mpsc::Sender<CandidateQuoteKey>,
 ) -> Vec<MonitoredAttempt> {
     let current_block_height = transport.current_block_height().await.ok();
     let mut next = Vec::with_capacity(pending.len());
@@ -103,14 +97,11 @@ async fn poll_pending(
 fn quote_rejection(
     attempt: &MonitoredAttempt,
     outcome: &SignatureOutcome,
-) -> Option<CandidateRejection> {
+) -> Option<CandidateQuoteKey> {
     match outcome {
-        SignatureOutcome::Failed(error) if is_best_direction_quote_incomplete(error) => Some(
-            CandidateRejection::QuoteIncomplete(attempt.quote_key.clone()),
-        ),
-        SignatureOutcome::Failed(error) if is_no_profitable_direction(error) => Some(
-            CandidateRejection::NoProfitableDirection(attempt.state_key.clone()),
-        ),
+        SignatureOutcome::Failed(error) if is_best_direction_quote_incomplete(error) => {
+            Some(attempt.quote_key.clone())
+        }
         SignatureOutcome::Pending | SignatureOutcome::Confirmed | SignatureOutcome::Failed(_) => {
             None
         }
@@ -140,17 +131,13 @@ mod tests {
         };
         let attempt = MonitoredAttempt {
             quote_key: quote_key.clone(),
-            state_key: CandidateStateKey {
-                id: CandidateId([1; 32]),
-                candidate_version: 7,
-            },
             signature: Signature::default(),
             last_valid_block_height: 10,
         };
         assert_eq!(attempt.quote_key, quote_key);
         assert_eq!(
             quote_rejection(&attempt, &SignatureOutcome::Failed(error.to_owned())),
-            Some(CandidateRejection::QuoteIncomplete(quote_key))
+            Some(quote_key)
         );
         let no_profit_error = r#"{"InstructionError":[2,{"Custom":6017}]}"#;
         assert_eq!(
@@ -162,9 +149,7 @@ mod tests {
                 &attempt,
                 &SignatureOutcome::Failed(no_profit_error.to_owned())
             ),
-            Some(CandidateRejection::NoProfitableDirection(
-                attempt.state_key.clone()
-            ))
+            None
         );
     }
 }

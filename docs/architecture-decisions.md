@@ -772,7 +772,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-043: Separate warm-route retention from execution publication and feedback
 
-- Status: accepted
+- Status: superseded by ADR-044
 - Decision: the bounded Warm Set may retain a recently qualified route so its
   execution accounts stay materialized, but the candidate feed publishes that
   route only while its cross-venue observations are currently fresh and its
@@ -796,6 +796,35 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   the sender receives only current, conservatively viable signals. Candidate
   contracts and the on-chain Program ABI remain unchanged. Private production
   thresholds remain runtime configuration and are not recorded here.
+
+## ADR-044: Publish historically qualified routes for probabilistic on-chain execution
+
+- Status: accepted
+- Decision: Searcher admission is driven by rolling Opportunity evidence,
+  recent Pump activity, average Opportunity duration, structural venue-fee
+  policy and execution-account readiness. A route that remains qualified under
+  the bounded historical retention policy may be published even when the latest
+  direction-neutral observed gap is stale, inactive or below an estimated
+  break-even threshold.
+- Decision: current observed gap and current Opportunity remain telemetry and
+  deterministic soft-ranking inputs. They are not a pre-send profit oracle and
+  do not select execution direction. The Program remains the sole authority for
+  execution-time bidirectional quote, direction selection, coverage, full fill
+  and final profit enforcement.
+- Decision: quote-account incompleteness continues to cool the affected support
+  shape because retrying the same incomplete account set cannot execute safely.
+  A no-profitable-direction result remains a symbolic operational outcome but
+  does not reject or cool the candidate; subsequent scheduled attempts remain
+  eligible.
+- Rationale: the intended execution model selects routes that repeatedly exhibit
+  short-lived dislocations and samples them at a fixed cadence. A latest-trade
+  hard gate reduces recall because off-chain observations can be stale before
+  landing, while a currently quiet route can become profitable before a later
+  transaction executes. This design explicitly accepts more no-profit rollbacks
+  in exchange for broader temporal opportunity coverage.
+- Consequence: Searcher no longer consumes execution amount or minimum-profit
+  settings for candidate admission. Structural fee caps and account-safety gates
+  remain fail closed. Candidate contracts and the Program ABI are unchanged.
 
 ## Decision update rule
 

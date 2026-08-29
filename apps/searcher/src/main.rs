@@ -13,7 +13,7 @@ use arb_candidate_feed::{
 use arb_contracts::{Address, CandidateKey};
 use arb_protocol_adapters::{meteora, pump};
 use sol_arb_searcher::{
-    candidate::{ExecutionGatePolicy, RankedCandidateSet},
+    candidate::RankedCandidateSet,
     checkpoint::{CheckpointData, CheckpointHandle, CheckpointLoad, CheckpointStore},
     config::{IngestionTransport, SearcherConfig},
     ingestion::{
@@ -350,10 +350,6 @@ async fn main() -> Result<()> {
         config.profile_id,
         config.candidate_ttl_slots,
         config.max_total_fee_bps,
-        Some(ExecutionGatePolicy {
-            minimum_profit_bps: config.minimum_profit_bps,
-            safety_margin_bps: config.observed_gap_safety_bps,
-        }),
         config.excluded_target_mints.clone(),
         config.opportunity_selection,
     );
@@ -1111,8 +1107,6 @@ async fn main() -> Result<()> {
                     target_filtered = ranking_diagnostics.target_filtered,
                     activity_filtered = ranking_diagnostics.activity_filtered,
                     opportunity_filtered = ranking_diagnostics.opportunity_filtered,
-                    execution_state_filtered = ranking_diagnostics.execution_state_filtered,
-                    edge_filtered = ranking_diagnostics.edge_filtered,
                     eligible_candidates = ranking_diagnostics.eligible_candidates,
                     fresh_candidates,
                     stream_pump_pool_updates = ingestion_diagnostics.pump_pools,
@@ -1156,8 +1150,6 @@ async fn main() -> Result<()> {
                     target_filtered = ranking_diagnostics.target_filtered,
                     activity_filtered = ranking_diagnostics.activity_filtered,
                     opportunity_filtered = ranking_diagnostics.opportunity_filtered,
-                    execution_state_filtered = ranking_diagnostics.execution_state_filtered,
-                    edge_filtered = ranking_diagnostics.edge_filtered,
                     fresh_candidates,
                     materialization_attempts = materialization_diagnostics.attempts,
                     materialization_successes = materialization_diagnostics.successes,

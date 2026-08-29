@@ -63,15 +63,8 @@ pub struct RankedCandidateSet {
     profile_id: ExecutionProfileId,
     ttl_slots: u64,
     max_total_fee_bps: u32,
-    execution_gate: Option<ExecutionGatePolicy>,
     excluded_target_mints: BTreeSet<Address>,
     policy: OpportunitySelectionPolicy,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ExecutionGatePolicy {
-    pub minimum_profit_bps: u32,
-    pub safety_margin_bps: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,8 +74,6 @@ pub struct RankingDiagnostics {
     pub fee_filtered: usize,
     pub activity_filtered: usize,
     pub opportunity_filtered: usize,
-    pub execution_state_filtered: usize,
-    pub edge_filtered: usize,
     pub eligible_candidates: usize,
 }
 
@@ -93,20 +84,12 @@ struct RankedEntry {
     version: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExecutionGateResult {
-    Eligible,
-    StateFiltered,
-    EdgeFiltered,
-}
-
 impl RankedCandidateSet {
     #[must_use]
     pub fn new(
         profile_id: ExecutionProfileId,
         ttl_slots: u64,
         max_total_fee_bps: u32,
-        execution_gate: Option<ExecutionGatePolicy>,
         excluded_target_mints: BTreeSet<Address>,
         policy: OpportunitySelectionPolicy,
     ) -> Self {
@@ -117,7 +100,6 @@ impl RankedCandidateSet {
             profile_id,
             ttl_slots,
             max_total_fee_bps,
-            execution_gate,
             excluded_target_mints,
             policy,
         }
@@ -186,8 +168,6 @@ impl RankedCandidateSet {
         let mut fee_filtered = 0_usize;
         let mut activity_filtered = 0_usize;
         let mut opportunity_filtered = 0_usize;
-        let mut execution_state_filtered = 0_usize;
-        let mut edge_filtered = 0_usize;
         for context in candidates {
             if self
                 .excluded_target_mints
@@ -223,16 +203,6 @@ impl RankedCandidateSet {
                         < minimum_average_ms)
             {
                 opportunity_filtered = opportunity_filtered.saturating_add(1);
-                continue;
-            }
-            let gate_result = self.execution_gate_result(&context, total_fee);
-            execution_state_filtered = execution_state_filtered.saturating_add(usize::from(
-                gate_result == ExecutionGateResult::StateFiltered,
-            ));
-            edge_filtered = edge_filtered.saturating_add(usize::from(
-                gate_result == ExecutionGateResult::EdgeFiltered,
-            ));
-            if gate_result != ExecutionGateResult::Eligible {
                 continue;
             }
             let id = context.key.id();
@@ -272,30 +242,7 @@ impl RankedCandidateSet {
             fee_filtered,
             activity_filtered,
             opportunity_filtered,
-            execution_state_filtered,
-            edge_filtered,
             eligible_candidates: self.entries.len(),
-        }
-    }
-
-    fn execution_gate_result(
-        &self,
-        context: &CandidateContext,
-        total_fee_bps: u32,
-    ) -> ExecutionGateResult {
-        let Some(gate) = self.execution_gate else {
-            return ExecutionGateResult::Eligible;
-        };
-        if !context.opportunity.price_gap_valid || !context.opportunity.current_opportunity {
-            return ExecutionGateResult::StateFiltered;
-        }
-        let required_gap_bps = total_fee_bps
-            .saturating_add(gate.minimum_profit_bps)
-            .saturating_add(gate.safety_margin_bps);
-        if context.opportunity.observed_gap_bps < required_gap_bps {
-            ExecutionGateResult::EdgeFiltered
-        } else {
-            ExecutionGateResult::Eligible
         }
     }
 
@@ -410,10 +357,6 @@ mod tests {
             ExecutionProfileId(1),
             32,
             500,
-            Some(ExecutionGatePolicy {
-                minimum_profit_bps: 20,
-                safety_margin_bps: 10,
-            }),
             BTreeSet::new(),
             OpportunitySelectionPolicy {
                 tracker: OpportunityPolicy::default(),
@@ -445,15 +388,14 @@ mod tests {
     }
 
     #[test]
-    fn held_candidate_is_retained_by_observation_policy_but_not_published() {
+    fn stale_qualified_candidate_is_held_then_filtered_after_deadline() {
         let mut ranked = set();
         let mut held = context(1, 1, 10, 1_000, 20, 20, 1);
         held.opportunity.price_gap_valid = false;
         held.opportunity.current_opportunity = false;
         held.opportunity.last_valid_gap_age_ms = 3_000;
         let diagnostics = ranked.replace(vec![held.clone()]);
-        assert_eq!(diagnostics.eligible_candidates, 0);
-        assert_eq!(diagnostics.execution_state_filtered, 1);
+        assert_eq!(diagnostics.eligible_candidates, 1);
 
         held.opportunity.last_valid_gap_age_ms = 15_001;
         let diagnostics = ranked.replace(vec![held]);
@@ -462,19 +404,13 @@ mod tests {
     }
 
     #[test]
-    fn observed_gap_must_cover_fees_profit_and_safety_margin() {
+    fn current_gap_does_not_gate_a_historically_qualified_candidate() {
         let mut ranked = set();
-        let mut below = context(1, 1, 10, 1_000, 20, 20, 1);
-        below.opportunity.observed_gap_bps = 49;
-        let mut boundary = context(2, 2, 10, 1_000, 20, 20, 1);
-        boundary.opportunity.observed_gap_bps = 50;
-        let diagnostics = ranked.replace(vec![below, boundary]);
-        assert_eq!(diagnostics.edge_filtered, 1);
+        let mut candidate = context(1, 1, 10, 1_000, 200, 200, 2);
+        candidate.opportunity.observed_gap_bps = 1;
+        let diagnostics = ranked.replace(vec![candidate]);
         assert_eq!(diagnostics.eligible_candidates, 1);
-        assert_eq!(
-            ranked.best(1, 100).unwrap().key.target_mint,
-            Address::new([2; 32])
-        );
+        assert!(ranked.best(1, 100).is_some());
     }
 
     #[test]

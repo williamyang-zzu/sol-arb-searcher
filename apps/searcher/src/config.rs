@@ -62,8 +62,6 @@ pub struct SearcherConfig {
     pub bin_array_budget: usize,
     pub evaluation_interval: Duration,
     pub max_total_fee_bps: u32,
-    pub minimum_profit_bps: u32,
-    pub observed_gap_safety_bps: u32,
     pub excluded_target_mints: BTreeSet<Address>,
     pub opportunity_selection: OpportunitySelectionPolicy,
     pub min_pump_swap_quote_lamports: u64,
@@ -221,9 +219,6 @@ impl SearcherConfig {
                 "50",
             )?),
         };
-        let wsol_amount_in = parse("WSOL_AMOUNT_IN", "5000000")?;
-        let min_profit_lamports = parse("MIN_PROFIT_LAMPORTS", "10000")?;
-        let minimum_profit_bps = minimum_profit_bps(wsol_amount_in, min_profit_lamports)?;
         if !opportunity_selection.is_valid()
             || opportunity_selection.tracker.maximum_price_age > Duration::from_secs(60)
             || opportunity_selection.maximum_pump_last_trade_age > Duration::from_secs(60)
@@ -249,8 +244,6 @@ impl SearcherConfig {
             bin_array_budget,
             evaluation_interval,
             max_total_fee_bps: parse("SEARCHER_MAX_TOTAL_FEE_BPS", "500")?,
-            minimum_profit_bps,
-            observed_gap_safety_bps: parse("SEARCHER_OBSERVED_GAP_SAFETY_BPS", "20")?,
             excluded_target_mints,
             opportunity_selection,
             min_pump_swap_quote_lamports: parse("SEARCHER_MIN_PUMP_SWAP_QUOTE_LAMPORTS", "0")?,
@@ -274,20 +267,6 @@ impl SearcherConfig {
             bin_array_budget: self.bin_array_budget,
         }
     }
-}
-
-fn minimum_profit_bps(wsol_amount_in: u64, min_profit_lamports: u64) -> Result<u32> {
-    if wsol_amount_in == 0 {
-        bail!("WSOL_AMOUNT_IN must be greater than zero");
-    }
-    let numerator = u128::from(min_profit_lamports)
-        .checked_mul(10_000)
-        .context("minimum-profit basis-point conversion overflowed")?;
-    let rounded_up = numerator
-        .checked_add(u128::from(wsol_amount_in) - 1)
-        .context("minimum-profit basis-point rounding overflowed")?
-        / u128::from(wsol_amount_in);
-    u32::try_from(rounded_up).context("minimum profit ratio exceeds u32 basis points")
 }
 
 fn required(name: &'static str) -> Result<String> {
@@ -320,20 +299,4 @@ fn parse_address_set(name: &'static str, default: &'static str) -> Result<BTreeS
         .filter(|value| !value.is_empty())
         .map(|value| Address::from_str(value).with_context(|| format!("invalid address in {name}")))
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::minimum_profit_bps;
-
-    #[test]
-    fn minimum_profit_ratio_rounds_up() {
-        assert_eq!(minimum_profit_bps(5_000_000, 10_000).unwrap(), 20);
-        assert_eq!(minimum_profit_bps(3, 1).unwrap(), 3_334);
-    }
-
-    #[test]
-    fn zero_input_is_rejected() {
-        assert!(minimum_profit_bps(0, 1).is_err());
-    }
 }
