@@ -1,0 +1,196 @@
+//! Short-lived, transport-neutral execution-trigger contracts.
+
+use core::fmt;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::{CandidateUpdate, ContractError, ExecutionProfileId};
+
+pub const CURRENT_TRIGGER_SCHEMA_VERSION: u16 = 1;
+
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct TriggerId(pub [u8; 32]);
+
+impl TriggerId {
+    #[must_use]
+    pub fn is_default(self) -> bool {
+        self.0 == [0; 32]
+    }
+}
+
+impl fmt::Debug for TriggerId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "TriggerId({})",
+            bs58::encode(self.0).into_string()
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TriggerVenue {
+    Pump,
+    Meteora,
+}
+
+/// One short-lived permission to build at most one unique transaction.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionTrigger {
+    pub trigger_id: TriggerId,
+    pub execution_profile_id: ExecutionProfileId,
+    pub trigger_venue: TriggerVenue,
+    pub trigger_slot: u64,
+    pub observed_at_unix_ms: u64,
+    pub trigger_signature: String,
+    pub trigger_trade_quote_lamports: u64,
+    pub trigger_price_move_bps: u32,
+    pub observed_gap_bps: u32,
+    pub pump_fee_bps: u32,
+    pub meteora_fee_bps: u32,
+    pub required_gap_bps: u32,
+    pub valid_until_slot: u64,
+    pub candidate: CandidateUpdate,
+}
+
+impl ExecutionTrigger {
+    /// Validates the event identity, profile, slot deadline and nested route.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed contract error when identity, telemetry, profile,
+    /// validity or nested candidate invariants do not hold.
+    pub fn validate(&self, observed_slot: u64) -> Result<(), TriggerContractError> {
+        if self.trigger_id.is_default() {
+            return Err(TriggerContractError::DefaultTriggerId);
+        }
+        if self.trigger_signature.is_empty()
+            || self.trigger_trade_quote_lamports == 0
+            || self.observed_gap_bps < self.required_gap_bps
+        {
+            return Err(TriggerContractError::InvalidTelemetry);
+        }
+        if self.execution_profile_id != self.candidate.execution_profile_id {
+            return Err(TriggerContractError::ExecutionProfileMismatch);
+        }
+        if self.valid_until_slot < self.trigger_slot || observed_slot > self.valid_until_slot {
+            return Err(TriggerContractError::ExpiredTrigger);
+        }
+        self.candidate
+            .validate(observed_slot)
+            .map_err(TriggerContractError::Candidate)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TriggerEnvelope {
+    pub schema_version: u16,
+    pub stream_epoch: u64,
+    pub sequence: u64,
+    pub trigger: ExecutionTrigger,
+}
+
+impl TriggerEnvelope {
+    /// Validates the stream envelope and its nested execution trigger.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed contract error for an unsupported schema, zero stream
+    /// coordinates, or an invalid nested trigger.
+    pub fn validate(&self, observed_slot: u64) -> Result<(), TriggerContractError> {
+        if self.schema_version != CURRENT_TRIGGER_SCHEMA_VERSION {
+            return Err(TriggerContractError::UnsupportedSchemaVersion(
+                self.schema_version,
+            ));
+        }
+        if self.stream_epoch == 0 || self.sequence == 0 {
+            return Err(TriggerContractError::ZeroVersion);
+        }
+        self.trigger.validate(observed_slot)
+    }
+}
+
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum TriggerContractError {
+    #[error("unsupported trigger schema version {0}")]
+    UnsupportedSchemaVersion(u16),
+    #[error("trigger stream epoch and sequence must be non-zero")]
+    ZeroVersion,
+    #[error("trigger id must not be the default value")]
+    DefaultTriggerId,
+    #[error("trigger and candidate execution profiles do not match")]
+    ExecutionProfileMismatch,
+    #[error("execution trigger telemetry is missing or internally inconsistent")]
+    InvalidTelemetry,
+    #[error("execution trigger is expired or has an invalid validity range")]
+    ExpiredTrigger,
+    #[error("nested candidate is invalid: {0}")]
+    Candidate(ContractError),
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Address, CandidateKey, MarketExecutionContext, SnapshotRef};
+
+    use super::*;
+
+    fn trigger() -> ExecutionTrigger {
+        let key = CandidateKey {
+            target_mint: Address::new([1; 32]),
+            pump_pool: Address::new([2; 32]),
+            meteora_pool: Address::new([3; 32]),
+        };
+        ExecutionTrigger {
+            trigger_id: TriggerId([9; 32]),
+            execution_profile_id: ExecutionProfileId(7),
+            trigger_venue: TriggerVenue::Pump,
+            trigger_slot: 100,
+            observed_at_unix_ms: 10,
+            trigger_signature: "signature".to_owned(),
+            trigger_trade_quote_lamports: 50_000_000,
+            trigger_price_move_bps: 700,
+            observed_gap_bps: 500,
+            pump_fee_bps: 100,
+            meteora_fee_bps: 200,
+            required_gap_bps: 320,
+            valid_until_slot: 105,
+            candidate: CandidateUpdate {
+                candidate_id: key.id(),
+                candidate_version: 1,
+                execution_profile_id: ExecutionProfileId(7),
+                key,
+                snapshot: SnapshotRef {
+                    source_slot: 100,
+                    version: 1,
+                    observed_at_unix_ms: 10,
+                },
+                valid_until_slot: 105,
+                market: MarketExecutionContext {
+                    target_token_program: Address::new([4; 32]),
+                    pump_is_cashback_coin: false,
+                    pump_global_config: Address::new([5; 32]),
+                    pump_base_vault: Address::new([6; 32]),
+                    pump_quote_vault: Address::new([7; 32]),
+                    pump_protocol_fee_recipient: Address::new([8; 32]),
+                    pump_buyback_fee_recipient: Address::new([9; 32]),
+                    pump_coin_creator: Address::new([10; 32]),
+                    meteora_bitmap_extension: None,
+                    meteora_reserve_x: Address::new([11; 32]),
+                    meteora_reserve_y: Address::new([12; 32]),
+                    meteora_oracle: Address::new([13; 32]),
+                    meteora_bin_arrays: vec![Address::new([14; 32])],
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn validates_live_trigger_and_rejects_expiry() {
+        assert_eq!(trigger().validate(104), Ok(()));
+        assert_eq!(
+            trigger().validate(106),
+            Err(TriggerContractError::ExpiredTrigger)
+        );
+    }
+}

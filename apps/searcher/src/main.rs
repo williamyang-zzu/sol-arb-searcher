@@ -1,7 +1,7 @@
 //! Market-data process entry point.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -11,7 +11,12 @@ use arb_candidate_feed::{
     pb::candidate_feed_server::CandidateFeedServer, server::CandidateFeedService,
 };
 use arb_contracts::{Address, CandidateKey};
+use arb_contracts::{
+    CandidateUpdate, ExecutionTrigger, SnapshotRef, TriggerEnvelope, TriggerId, TriggerVenue,
+    CURRENT_TRIGGER_SCHEMA_VERSION,
+};
 use arb_protocol_adapters::{meteora, pump};
+use arb_trigger_feed::{pb::trigger_feed_server::TriggerFeedServer, server::TriggerFeedService};
 use sol_arb_searcher::{
     candidate::RankedCandidateSet,
     checkpoint::{CheckpointData, CheckpointHandle, CheckpointLoad, CheckpointStore},
@@ -19,8 +24,12 @@ use sol_arb_searcher::{
     ingestion::{
         ChainEvent, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan, WssRealtimeSource,
     },
+    material_event::{MaterialEventDetector, MaterialSignal, SelectionMode},
     materializer::{self, MaterializationFailureClass, MaterializationOutcome, MaterializedRoute},
-    pool_registry::{PoolRegistry, RegistryHealth, SwapObservationResult, WarmRouteDiagnostics},
+    pool_registry::{
+        MaterialRouteSelection, PoolRegistry, RegistryHealth, SwapObservationResult,
+        WarmRouteDiagnostics,
+    },
     publisher::CandidatePublisher,
     recovery::RecoveryBuffer,
     rpc::{ReconciliationSnapshot, RpcReconciler, SupportReconciliationSnapshot},
@@ -28,7 +37,7 @@ use sol_arb_searcher::{
     universe::MarketUniverse,
     yellowstone::YellowstoneSource,
 };
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio::time::MissedTickBehavior;
 use tonic::transport::Server;
 
@@ -62,6 +71,87 @@ struct IngestionDiagnostics {
     meteora_swaps_unmapped: u64,
     meteora_swaps_rejected: u64,
     meteora_swaps_ignored_while_disabled: u64,
+}
+
+#[derive(Default)]
+struct MaterialDiagnostics {
+    amount_pass: u64,
+    price_move_pass: u64,
+    detected: u64,
+    cross_venue_rejected: u64,
+    enqueued: u64,
+    queue_evicted: u64,
+    expired: u64,
+    route_changed: u64,
+    published: u64,
+    no_subscriber: u64,
+}
+
+struct PendingMaterialEvent {
+    selection: MaterialRouteSelection,
+    signal: MaterialSignal,
+}
+
+struct MaterialRuntime {
+    detector: MaterialEventDetector,
+    pending: VecDeque<PendingMaterialEvent>,
+    seen: HashMap<TriggerId, Instant>,
+    sender: broadcast::Sender<TriggerEnvelope>,
+    epoch: u64,
+    sequence: u64,
+    next_candidate_version: u64,
+    capacity: usize,
+    event_ttl: Duration,
+    diagnostics: MaterialDiagnostics,
+}
+
+impl MaterialRuntime {
+    fn new(
+        sender: broadcast::Sender<TriggerEnvelope>,
+        epoch: u64,
+        capacity: usize,
+        event_ttl: Duration,
+    ) -> Self {
+        Self {
+            detector: MaterialEventDetector::default(),
+            pending: VecDeque::with_capacity(capacity),
+            seen: HashMap::with_capacity(capacity.saturating_mul(2)),
+            sender,
+            epoch,
+            sequence: 0,
+            next_candidate_version: 1,
+            capacity,
+            event_ttl,
+            diagnostics: MaterialDiagnostics::default(),
+        }
+    }
+
+    fn enqueue(&mut self, selection: MaterialRouteSelection, signal: MaterialSignal) {
+        let now = Instant::now();
+        self.seen.retain(|_, expires_at| *expires_at > now);
+        if self.seen.contains_key(&signal.trigger_id) {
+            return;
+        }
+        self.seen
+            .insert(signal.trigger_id, signal.observed_at + self.event_ttl);
+        if self.pending.len() >= self.capacity {
+            self.pending.pop_front();
+            self.diagnostics.queue_evicted = self.diagnostics.queue_evicted.saturating_add(1);
+        }
+        self.pending
+            .push_back(PendingMaterialEvent { selection, signal });
+        self.diagnostics.enqueued = self.diagnostics.enqueued.saturating_add(1);
+    }
+
+    fn pinned_routes(&self) -> BTreeSet<CandidateKey> {
+        self.pending.iter().map(|item| item.selection.key).collect()
+    }
+
+    fn clear_market_state(&mut self) {
+        self.detector.clear();
+        self.pending.clear();
+        self.seen.clear();
+    }
 }
 
 impl IngestionDiagnostics {
@@ -267,10 +357,13 @@ async fn main() -> Result<()> {
     let epoch = unix_ms()?.max(1);
     let (mut publisher, receiver) = CandidatePublisher::new(epoch);
     let feed_service = CandidateFeedService::new(receiver, config.profile_id);
+    let (trigger_sender, _) = broadcast::channel(config.trigger_feed_capacity);
+    let trigger_service = TriggerFeedService::new(trigger_sender.clone(), config.profile_id);
     let feed_address = config.feed_bind;
     tokio::spawn(async move {
         if let Err(error) = Server::builder()
             .add_service(CandidateFeedServer::new(feed_service))
+            .add_service(TriggerFeedServer::new(trigger_service))
             .serve(feed_address)
             .await
         {
@@ -353,6 +446,12 @@ async fn main() -> Result<()> {
         config.excluded_target_mints.clone(),
         config.opportunity_selection,
     );
+    let mut material_runtime = MaterialRuntime::new(
+        trigger_sender,
+        epoch,
+        config.trigger_feed_capacity,
+        config.material_event.ttl,
+    );
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
     let (support_refresh_sender, mut support_refresh_receiver) = mpsc::channel(1);
     let (materialization_sender, mut materialization_receiver) =
@@ -413,6 +512,8 @@ async fn main() -> Result<()> {
                 }
                 if accept_swap_metrics {
                     registry.observe_slot(swap.slot());
+                    let material_observation = swap.clone();
+                    let meteora_target_is_x = registry.meteora_target_is_x(swap.pool());
                     match registry.observe_swap(swap) {
                         SwapObservationResult::Mapped(target) => {
                             if is_pump {
@@ -425,6 +526,51 @@ async fn main() -> Result<()> {
                                     .saturating_add(1);
                             }
                             dirty_candidates.merge(DirtyImpact::Target(target));
+                            if config.selection_mode == SelectionMode::MaterialEvent {
+                                let evaluation = material_runtime.detector.evaluate(
+                                    target,
+                                    &material_observation,
+                                    meteora_target_is_x,
+                                    unix_ms()?,
+                                    config.material_event,
+                                );
+                                if evaluation.amount_pass {
+                                    material_runtime.diagnostics.amount_pass = material_runtime
+                                        .diagnostics
+                                        .amount_pass
+                                        .saturating_add(1);
+                                }
+                                if evaluation.price_move_pass {
+                                    material_runtime.diagnostics.price_move_pass = material_runtime
+                                        .diagnostics
+                                        .price_move_pass
+                                        .saturating_add(1);
+                                }
+                                if let Some(signal) = evaluation.signal {
+                                    material_runtime.diagnostics.detected = material_runtime
+                                        .diagnostics
+                                        .detected
+                                        .saturating_add(1);
+                                    let preferred_pump_pool =
+                                        (signal.trigger_venue == TriggerVenue::Pump)
+                                            .then_some(signal.trigger_pool);
+                                    if let Some(selection) = registry.material_route(
+                                        target,
+                                        preferred_pump_pool,
+                                        config.material_event.safety_buffer_bps,
+                                        config.material_event.minimum_net_gap_bps,
+                                        Instant::now(),
+                                    ) {
+                                        material_runtime.enqueue(selection, signal);
+                                    } else {
+                                        material_runtime.diagnostics.cross_venue_rejected =
+                                            material_runtime
+                                                .diagnostics
+                                                .cross_venue_rejected
+                                                .saturating_add(1);
+                                    }
+                                }
+                            }
                         }
                         SwapObservationResult::Unmapped => {
                             if is_pump {
@@ -500,11 +646,13 @@ async fn main() -> Result<()> {
                     ingestion_diagnostics.reset_swap_funnel();
                     metrics_were_warm = false;
                     publisher.clear();
+                    material_runtime.clear_market_state();
                 } else if !replay_active {
                     registry.reset_rolling_metrics(Instant::now());
                     ingestion_diagnostics.reset_swap_funnel();
                     metrics_were_warm = false;
                     accept_swap_metrics = true;
+                    material_runtime.clear_market_state();
                 }
                 if source_ready
                     && recovery_needed
@@ -1025,7 +1173,8 @@ async fn main() -> Result<()> {
         if evaluation_due
             && dirty_candidates.is_dirty()
             && registry.health() == RegistryHealth::Synced
-            && registry.rolling_metrics_are_warm(Instant::now())
+            && (config.selection_mode == SelectionMode::MaterialEvent
+                || registry.rolling_metrics_are_warm(Instant::now()))
         {
             reconcile_materializations(
                 &mut registry,
@@ -1034,7 +1183,11 @@ async fn main() -> Result<()> {
                 &materialization_sender,
                 &materialization_semaphore,
                 &mut materialization_state,
+                &material_runtime.pinned_routes(),
             );
+        }
+        if config.selection_mode == SelectionMode::MaterialEvent {
+            publish_ready_material_triggers(&registry, &config, &mut material_runtime, unix_ms()?);
         }
         if !(emit_diagnostics || evaluation_due && dirty_candidates.is_dirty()) {
             continue;
@@ -1129,6 +1282,16 @@ async fn main() -> Result<()> {
                     zero_tvl_filter_events = materialization_diagnostics.zero_tvl_filter_events,
                     zero_tvl_pools_filtered = materialization_diagnostics.zero_tvl_pools_filtered,
                     materialization_failures_by_class = ?materialization_diagnostics.failures_by_class,
+                    material_amount_pass = material_runtime.diagnostics.amount_pass,
+                    material_price_move_pass = material_runtime.diagnostics.price_move_pass,
+                    material_events_detected = material_runtime.diagnostics.detected,
+                    material_cross_venue_rejected = material_runtime.diagnostics.cross_venue_rejected,
+                    material_events_enqueued = material_runtime.diagnostics.enqueued,
+                    material_queue_evicted = material_runtime.diagnostics.queue_evicted,
+                    material_events_expired = material_runtime.diagnostics.expired,
+                    material_route_changed = material_runtime.diagnostics.route_changed,
+                    material_triggers_published = material_runtime.diagnostics.published,
+                    material_trigger_no_subscriber = material_runtime.diagnostics.no_subscriber,
                     "searcher candidate pipeline has no publishable candidate"
                 );
             } else {
@@ -1164,7 +1327,12 @@ async fn main() -> Result<()> {
             }
         }
         let metrics_are_warm = registry.rolling_metrics_are_warm(Instant::now());
-        if !metrics_are_warm {
+        if config.selection_mode == SelectionMode::MaterialEvent {
+            // The legacy latest-state Candidate Feed remains available for an
+            // explicit historical-spam deployment, but is never a scheduling
+            // source in the default one-event/one-send mode.
+            publisher.clear();
+        } else if !metrics_are_warm {
             if emit_diagnostics {
                 tracing::info!(
                     remaining_ms = registry
@@ -1190,6 +1358,7 @@ fn reconcile_materializations(
     sender: &mpsc::Sender<MaterializationMessage>,
     semaphore: &Arc<Semaphore>,
     state: &mut MaterializationState,
+    pinned_routes: &BTreeSet<CandidateKey>,
 ) {
     const HARD_WARM_SET_CAP: usize = 64;
     let now = Instant::now();
@@ -1198,25 +1367,34 @@ fn reconcile_materializations(
         .retry_after
         .retain(|_, retry_after| *retry_after > now);
     let excluded: BTreeSet<_> = state.retry_after.keys().copied().collect();
-    let backfill = excluded.len();
-    let desired_limit = config
-        .warm_set_size
-        .saturating_add(backfill)
-        .min(HARD_WARM_SET_CAP);
-    let ranked_routes = registry.warm_routes(
-        now,
-        &excluded,
-        desired_limit.saturating_add(4).min(HARD_WARM_SET_CAP),
-    );
+    let (desired_limit, ranked_routes) = match config.selection_mode {
+        SelectionMode::MaterialEvent => (pinned_routes.len().min(HARD_WARM_SET_CAP), Vec::new()),
+        SelectionMode::HistoricalSpam => {
+            let backfill = excluded.len();
+            let desired_limit = config
+                .warm_set_size
+                .saturating_add(backfill)
+                .saturating_add(pinned_routes.len())
+                .min(HARD_WARM_SET_CAP);
+            let ranked_routes = registry.warm_routes(
+                now,
+                &excluded,
+                desired_limit.saturating_add(4).min(HARD_WARM_SET_CAP),
+            );
+            (desired_limit, ranked_routes)
+        }
+    };
     // A small rank buffer retains an already-warm route through boundary
     // jitter, then fills remaining capacity in current rank order.
     let hysteresis_window: BTreeSet<_> = ranked_routes.iter().copied().collect();
-    let mut desired: BTreeSet<_> = state
-        .desired
-        .intersection(&hysteresis_window)
-        .copied()
-        .take(desired_limit)
-        .collect();
+    let mut desired: BTreeSet<_> = pinned_routes.iter().copied().take(desired_limit).collect();
+    desired.extend(
+        state
+            .desired
+            .intersection(&hysteresis_window)
+            .copied()
+            .take(desired_limit.saturating_sub(desired.len())),
+    );
     for key in ranked_routes {
         if desired.len() >= desired_limit {
             break;
@@ -1279,6 +1457,102 @@ fn reconcile_materializations(
             let _ = sender.send((key, generation, latency_ms, result)).await;
         });
     }
+}
+
+fn publish_ready_material_triggers(
+    registry: &PoolRegistry,
+    config: &SearcherConfig,
+    runtime: &mut MaterialRuntime,
+    now_unix_ms: u64,
+) {
+    let now = Instant::now();
+    let current_slot = registry.latest_slot();
+    let mut retained = VecDeque::with_capacity(runtime.pending.len());
+    while let Some(mut pending) = runtime.pending.pop_front() {
+        if pending
+            .signal
+            .expired(now, current_slot, config.material_event)
+        {
+            runtime.diagnostics.expired = runtime.diagnostics.expired.saturating_add(1);
+            continue;
+        }
+        let preferred_pump_pool = (pending.signal.trigger_venue == TriggerVenue::Pump)
+            .then_some(pending.signal.trigger_pool);
+        let Some(current_selection) = registry.material_route(
+            pending.signal.target_mint,
+            preferred_pump_pool,
+            config.material_event.safety_buffer_bps,
+            config.material_event.minimum_net_gap_bps,
+            now,
+        ) else {
+            runtime.diagnostics.cross_venue_rejected =
+                runtime.diagnostics.cross_venue_rejected.saturating_add(1);
+            continue;
+        };
+        if current_selection.key != pending.selection.key {
+            runtime.diagnostics.route_changed = runtime.diagnostics.route_changed.saturating_add(1);
+        }
+        pending.selection = current_selection;
+        let Some(context) = registry.candidate_for_key(pending.selection.key) else {
+            retained.push_back(pending);
+            continue;
+        };
+        let event_deadline = pending
+            .signal
+            .trigger_slot
+            .saturating_add(config.material_event.ttl_slots);
+        let route_deadline = context
+            .source_slot
+            .saturating_add(config.candidate_ttl_slots);
+        let valid_until_slot = event_deadline.min(route_deadline);
+        if valid_until_slot < context.source_slot || current_slot > valid_until_slot {
+            runtime.diagnostics.expired = runtime.diagnostics.expired.saturating_add(1);
+            continue;
+        }
+        let candidate_version = runtime.next_candidate_version;
+        runtime.next_candidate_version = runtime.next_candidate_version.saturating_add(1);
+        let candidate = CandidateUpdate {
+            candidate_id: context.key.id(),
+            candidate_version,
+            execution_profile_id: config.profile_id,
+            key: context.key,
+            snapshot: SnapshotRef {
+                source_slot: context.source_slot,
+                version: candidate_version,
+                observed_at_unix_ms: now_unix_ms,
+            },
+            valid_until_slot,
+            market: context.market,
+        };
+        runtime.sequence = runtime.sequence.saturating_add(1);
+        let envelope = TriggerEnvelope {
+            schema_version: CURRENT_TRIGGER_SCHEMA_VERSION,
+            stream_epoch: runtime.epoch,
+            sequence: runtime.sequence,
+            trigger: ExecutionTrigger {
+                trigger_id: pending.signal.trigger_id,
+                execution_profile_id: config.profile_id,
+                trigger_venue: pending.signal.trigger_venue,
+                trigger_slot: pending.signal.trigger_slot,
+                observed_at_unix_ms: pending.signal.observed_at_unix_ms,
+                trigger_signature: pending.signal.trigger_signature,
+                trigger_trade_quote_lamports: pending.signal.trigger_trade_quote_lamports,
+                trigger_price_move_bps: pending.signal.price_move_bps,
+                observed_gap_bps: pending.selection.observed_gap_bps,
+                pump_fee_bps: pending.selection.pump_fee_bps,
+                meteora_fee_bps: pending.selection.meteora_fee_bps,
+                required_gap_bps: pending.selection.required_gap_bps,
+                valid_until_slot,
+                candidate,
+            },
+        };
+        if runtime.sender.send(envelope).is_ok() {
+            runtime.diagnostics.published = runtime.diagnostics.published.saturating_add(1);
+        } else {
+            runtime.diagnostics.no_subscriber = runtime.diagnostics.no_subscriber.saturating_add(1);
+        }
+    }
+    runtime.pending = retained;
 }
 
 fn restart_rolling_warmup_after_reconciliation(
@@ -1672,5 +1946,46 @@ mod tests {
         assert_eq!(diagnostics.pump_swaps_mapped, 0);
         assert_eq!(diagnostics.meteora_swaps_received, 0);
         assert_eq!(diagnostics.meteora_swaps_unmapped, 0);
+    }
+
+    #[test]
+    fn material_runtime_deduplicates_events_not_tokens_and_evicts_oldest() {
+        let (sender, _) = broadcast::channel(4);
+        let mut runtime = MaterialRuntime::new(sender, 1, 2, Duration::from_secs(2));
+        let key = CandidateKey {
+            target_mint: Address::new([1; 32]),
+            pump_pool: Address::new([2; 32]),
+            meteora_pool: Address::new([3; 32]),
+        };
+        let selection = MaterialRouteSelection {
+            key,
+            observed_gap_bps: 500,
+            pump_fee_bps: 100,
+            meteora_fee_bps: 200,
+            required_gap_bps: 320,
+        };
+        let signal = |byte| MaterialSignal {
+            trigger_id: TriggerId([byte; 32]),
+            trigger_venue: TriggerVenue::Pump,
+            target_mint: key.target_mint,
+            trigger_pool: key.pump_pool,
+            trigger_slot: 10,
+            observed_at: Instant::now(),
+            observed_at_unix_ms: 1,
+            trigger_signature: format!("signature-{byte}"),
+            trigger_trade_quote_lamports: 50_000_000,
+            price_move_bps: 700,
+        };
+
+        runtime.enqueue(selection, signal(1));
+        runtime.enqueue(selection, signal(1));
+        assert_eq!(runtime.pending.len(), 1);
+        runtime.enqueue(selection, signal(2));
+        assert_eq!(runtime.pending.len(), 2);
+        runtime.enqueue(selection, signal(3));
+        assert_eq!(runtime.pending.len(), 2);
+        assert_eq!(runtime.diagnostics.queue_evicted, 1);
+        assert_eq!(runtime.pending[0].signal.trigger_id, TriggerId([2; 32]));
+        assert_eq!(runtime.pending[1].signal.trigger_id, TriggerId([3; 32]));
     }
 }

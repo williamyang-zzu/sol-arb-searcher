@@ -47,6 +47,15 @@ pub struct CandidateContext {
     pub market: MarketExecutionContext,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct MaterialRouteSelection {
+    pub key: CandidateKey,
+    pub observed_gap_bps: u32,
+    pub pump_fee_bps: u32,
+    pub meteora_fee_bps: u32,
+    pub required_gap_bps: u32,
+}
+
 /// Aggregate, address-free explanation of the registry's candidate pipeline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CandidateDiagnostics {
@@ -245,6 +254,11 @@ impl PoolRegistry {
         &self.universe
     }
 
+    #[must_use]
+    pub fn meteora_target_is_x(&self, pair: Address) -> Option<bool> {
+        self.universe.meteora_target_is_x(pair)
+    }
+
     pub fn set_token_program(&mut self, mint: Address, program: Address) {
         if token::classify_owner(program).is_ok() {
             self.token_programs.insert(mint, program);
@@ -287,6 +301,121 @@ impl PoolRegistry {
         };
         self.refresh_target_opportunities(target, observed_at);
         SwapObservationResult::Mapped(target)
+    }
+
+    /// Selects the strongest currently observed route for a material event.
+    ///
+    /// This uses successful-trade telemetry only. It does not quote a swap or
+    /// decide the direction that the on-chain Program will execute.
+    #[must_use]
+    pub fn material_route(
+        &self,
+        target: Address,
+        preferred_pump_pool: Option<Address>,
+        safety_buffer_bps: u32,
+        minimum_net_gap_bps: u32,
+        now: Instant,
+    ) -> Option<MaterialRouteSelection> {
+        let entry = self.universe.entry(target)?;
+        let pump_pool = preferred_pump_pool
+            .filter(|pool| entry.pump_pools.contains(pool))
+            .or_else(|| self.primary_pump(entry, now))?;
+        let pump_fee_bps = self.pump_global.as_ref()?.fees.total_bps();
+        entry
+            .meteora_pairs
+            .iter()
+            .filter_map(|meteora_pool| {
+                let key = CandidateKey {
+                    target_mint: target,
+                    pump_pool,
+                    meteora_pool: *meteora_pool,
+                };
+                let observed_gap_bps = evaluate_direction_neutral_gap(
+                    self.rolling_metrics.pump_prices(pump_pool),
+                    self.rolling_metrics.meteora_prices(*meteora_pool),
+                    now,
+                    self.opportunity_policy.tracker.maximum_price_age,
+                    self.opportunity_policy.tracker.maximum_notional_ratio_bps,
+                )
+                .valid_gap_bps()?;
+                let pair = self.meteora_pairs.get(meteora_pool)?;
+                let meteora_fee_rate = pair.fee_parameters.total_rate().ok()?;
+                let meteora_fee_bps = pair.fee_parameters.total_bps_ceil().ok()?;
+                let required_gap_bps = pump_fee_bps
+                    .saturating_add(meteora_fee_bps)
+                    .saturating_add(safety_buffer_bps)
+                    .saturating_add(minimum_net_gap_bps);
+                if observed_gap_bps < required_gap_bps {
+                    return None;
+                }
+                Some((
+                    observed_gap_bps,
+                    std::cmp::Reverse(meteora_fee_rate),
+                    MaterialRouteSelection {
+                        key,
+                        observed_gap_bps,
+                        pump_fee_bps,
+                        meteora_fee_bps,
+                        required_gap_bps,
+                    },
+                ))
+            })
+            .max()
+            .map(|(_, _, selection)| selection)
+    }
+
+    #[must_use]
+    pub fn candidate_for_key(&self, key: CandidateKey) -> Option<CandidateContext> {
+        if self.health != RegistryHealth::Synced || !self.is_materialized(key) {
+            return None;
+        }
+        let global = self.pump_global.as_ref()?;
+        let token_program = self.token_programs.get(&key.target_mint).copied()?;
+        let pump = self.pump_pools.get(&key.pump_pool)?;
+        let pair = self.meteora_pairs.get(&key.meteora_pool)?;
+        if pump.base_mint != key.target_mint
+            || pump.quote_mint != wsol_address()
+            || target_mint_for_pair(pair) != Some(key.target_mint)
+        {
+            return None;
+        }
+        let coverage = coverage::plan(
+            pair,
+            self.bitmap_extensions.get(&key.meteora_pool),
+            self.bin_arrays.get(&key.meteora_pool)?,
+            self.coverage_policy,
+        )
+        .ok()?;
+        let meteora_fee_rate = pair.fee_parameters.total_rate().ok()?;
+        let meteora_fee_bps = pair.fee_parameters.total_bps_ceil().ok()?;
+        let now = Instant::now();
+        let pump_metrics = self.rolling_metrics.pump(key.pump_pool, now);
+        let opportunity = self
+            .opportunities
+            .get(&key)
+            .map_or_else(OpportunitySummary::default, |window| window.summary(now));
+        Some(CandidateContext {
+            key,
+            source_slot: self
+                .materialized_slots
+                .get(&key.target_mint)
+                .copied()
+                .unwrap_or(self.latest_slot),
+            pump_fee_bps: global.fees.total_bps(),
+            meteora_fee_bps,
+            meteora_fee_rate,
+            pump_swap_count_10s: pump_metrics.swap_count_10s,
+            pump_swap_count_1m: pump_metrics.swap_count_60s,
+            pump_amplitude_1m_bps: pump_metrics.amplitude_bps,
+            opportunity,
+            market: self.market_context(
+                token_program,
+                pump,
+                global,
+                pair,
+                coverage.provided_bin_arrays,
+            ),
+        })
     }
 
     pub fn expire_rolling_metrics(&mut self, now: Instant) -> BTreeSet<Address> {
@@ -1559,6 +1688,68 @@ mod tests {
             )),
             SwapObservationResult::Unmapped
         );
+    }
+
+    #[test]
+    fn material_route_requires_fresh_gap_above_both_fees_and_buffer() {
+        let mut registry = normalized_replay_fixture(false);
+        let now = Instant::now();
+        assert_eq!(
+            registry.observe_swap(pump_observation(
+                now,
+                "pump-material".to_owned(),
+                0,
+                address(5),
+                100,
+            )),
+            SwapObservationResult::Mapped(address(1))
+        );
+        assert_eq!(
+            registry.observe_swap(SwapObservation::Meteora {
+                slot: 101,
+                ingress_observed_at: now,
+                id: SwapEventId {
+                    signature: "meteora-material".to_owned(),
+                    transaction_index: 0,
+                    event_ordinal: 0,
+                },
+                pool: address(9),
+                swap_for_y: true,
+                consumed_amount_in: 10,
+                amount_out: 11,
+            }),
+            SwapObservationResult::Mapped(address(1))
+        );
+
+        let selection = registry
+            .material_route(address(1), Some(address(5)), 20, 0, now)
+            .expect("fresh ten-percent gap must cover fixture fees");
+        assert_eq!(selection.key.pump_pool, address(5));
+        assert_eq!(selection.key.meteora_pool, address(9));
+        assert_eq!(
+            selection.required_gap_bps,
+            selection
+                .pump_fee_bps
+                .saturating_add(selection.meteora_fee_bps)
+                .saturating_add(20)
+        );
+        let excessive_buffer = selection
+            .observed_gap_bps
+            .saturating_sub(selection.pump_fee_bps)
+            .saturating_sub(selection.meteora_fee_bps)
+            .saturating_add(1);
+        assert!(registry
+            .material_route(address(1), Some(address(5)), excessive_buffer, 0, now)
+            .is_none());
+        assert!(registry
+            .material_route(
+                address(1),
+                Some(address(5)),
+                0,
+                0,
+                now + std::time::Duration::from_secs(3),
+            )
+            .is_none());
     }
 
     #[test]

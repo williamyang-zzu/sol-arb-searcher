@@ -5,6 +5,24 @@ use arb_contracts::{ExecutionMode, ExecutionProfileId};
 use solana_pubkey::Pubkey;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SchedulingMode {
+    MaterialEvent,
+    HistoricalSpam,
+}
+
+impl FromStr for SchedulingMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "material-event" => Ok(Self::MaterialEvent),
+            "historical-spam" => Ok(Self::HistoricalSpam),
+            _ => bail!("EXECUTOR_SCHEDULING_MODE must be material-event or historical-spam"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubmissionMode {
     LocalBuild { skip_account_readiness: bool },
     Simulate,
@@ -30,6 +48,10 @@ pub struct SmokeLimits {
 pub struct ExecutorConfig {
     pub rpc_url: String,
     pub candidate_feed_url: String,
+    pub trigger_feed_url: String,
+    pub scheduling_mode: SchedulingMode,
+    pub trigger_queue_capacity: usize,
+    pub material_event_ttl: Duration,
     pub wallet_path: PathBuf,
     pub lookup_table: Pubkey,
     pub profile_id: ExecutionProfileId,
@@ -83,14 +105,29 @@ impl ExecutorConfig {
             bail!("MIN_PROFIT_LAMPORTS must be greater than zero");
         }
         let interval = Duration::from_millis(parse("TRANSACTION_INTERVAL_MS", "1000")?);
+        let scheduling_mode = SchedulingMode::from_str(
+            &env::var("EXECUTOR_SCHEDULING_MODE").unwrap_or_else(|_| "material-event".to_owned()),
+        )?;
+        let trigger_queue_capacity = parse("EXECUTOR_EVENT_QUEUE_CAPACITY", "2")?;
+        let material_event_ttl = Duration::from_millis(parse("MATERIAL_EVENT_TTL_MS", "2000")?);
         let blockhash_refresh = Duration::from_millis(parse("BLOCKHASH_REFRESH_MS", "400")?);
         let blockhash_max_age = Duration::from_millis(parse("BLOCKHASH_MAX_AGE_MS", "1500")?);
         let rpc_timeout = Duration::from_millis(parse("EXECUTOR_RPC_TIMEOUT_MS", "3000")?);
         let startup_rpc_max_attempts = parse("EXECUTOR_STARTUP_RPC_MAX_ATTEMPTS", "5")?;
         let startup_rpc_initial_backoff =
             Duration::from_millis(parse("EXECUTOR_STARTUP_RPC_INITIAL_BACKOFF_MS", "200")?);
-        if interval.is_zero() || blockhash_refresh.is_zero() || rpc_timeout.is_zero() {
+        if interval.is_zero()
+            || blockhash_refresh.is_zero()
+            || rpc_timeout.is_zero()
+            || material_event_ttl.is_zero()
+        {
             bail!("executor timing intervals must be greater than zero");
+        }
+        if !(1..=64).contains(&trigger_queue_capacity) {
+            bail!("EXECUTOR_EVENT_QUEUE_CAPACITY must be between 1 and 64");
+        }
+        if material_event_ttl > Duration::from_secs(10) {
+            bail!("MATERIAL_EVENT_TTL_MS must not exceed 10000");
         }
         if !(1..=20).contains(&startup_rpc_max_attempts) {
             bail!("EXECUTOR_STARTUP_RPC_MAX_ATTEMPTS must be between 1 and 20");
@@ -103,9 +140,18 @@ impl ExecutorConfig {
         if blockhash_max_age < blockhash_refresh {
             bail!("BLOCKHASH_MAX_AGE_MS must not be less than BLOCKHASH_REFRESH_MS");
         }
+        let candidate_feed_url = required("CANDIDATE_FEED_URL")?;
+        let trigger_feed_url = env::var("TRIGGER_FEED_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| candidate_feed_url.clone());
         Ok(Self {
             rpc_url: required("EXECUTOR_RPC_URL")?,
-            candidate_feed_url: required("CANDIDATE_FEED_URL")?,
+            candidate_feed_url,
+            trigger_feed_url,
+            scheduling_mode,
+            trigger_queue_capacity,
+            material_event_ttl,
             wallet_path: PathBuf::from(required("WALLET_PATH")?),
             lookup_table: required_parse("ADDRESS_LOOKUP_TABLE")?,
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),

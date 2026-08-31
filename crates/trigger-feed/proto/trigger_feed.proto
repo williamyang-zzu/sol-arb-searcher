@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package arb.trigger.v1;
+
+service TriggerFeed {
+  rpc Subscribe(SubscribeRequest) returns (stream TriggerEnvelope);
+}
+
+message SubscribeRequest {
+  uint32 supported_schema_version = 1;
+  uint64 execution_profile_id = 2;
+}
+
+message TriggerEnvelope {
+  uint32 schema_version = 1;
+  uint64 stream_epoch = 2;
+  uint64 sequence = 3;
+  ExecutionTrigger trigger = 4;
+}
+
+message ExecutionTrigger {
+  bytes trigger_id = 1;
+  uint64 execution_profile_id = 2;
+  uint32 trigger_venue = 3;
+  uint64 trigger_slot = 4;
+  uint64 observed_at_unix_ms = 5;
+  uint64 valid_until_slot = 6;
+  CandidateUpdate candidate = 7;
+  string trigger_signature = 8;
+  uint64 trigger_trade_quote_lamports = 9;
+  uint32 trigger_price_move_bps = 10;
+  uint32 observed_gap_bps = 11;
+  uint32 pump_fee_bps = 12;
+  uint32 meteora_fee_bps = 13;
+  uint32 required_gap_bps = 14;
+}
+
+message CandidateUpdate {
+  bytes candidate_id = 1;
+  uint64 candidate_version = 2;
+  uint64 execution_profile_id = 3;
+  bytes target_mint = 4;
+  bytes pump_pool = 5;
+  bytes meteora_pool = 6;
+  uint64 source_slot = 7;
+  uint64 snapshot_version = 8;
+  uint64 observed_at_unix_ms = 9;
+  uint64 valid_until_slot = 10;
+  MarketExecutionContext market = 11;
+}
+
+message MarketExecutionContext {
+  bytes target_token_program = 1;
+  bytes pump_global_config = 2;
+  bytes pump_base_vault = 3;
+  bytes pump_quote_vault = 4;
+  bytes pump_protocol_fee_recipient = 5;
+  bytes pump_buyback_fee_recipient = 6;
+  bytes pump_coin_creator = 7;
+  optional bytes meteora_bitmap_extension = 8;
+  bytes meteora_reserve_x = 9;
+  bytes meteora_reserve_y = 10;
+  bytes meteora_oracle = 11;
+  repeated bytes meteora_bin_arrays = 12;
+  bool pump_is_cashback_coin = 13;
+}

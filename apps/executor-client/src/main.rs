@@ -1,20 +1,21 @@
 //! Latency-sensitive transaction-submission process entry point.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
+use arb_contracts::{ExecutionTrigger, TriggerId};
 use arb_executor_program_client::instruction::ExecutionArgs;
 use serde::Serialize;
 use sol_arb_executor_client::{
     account_preparer::{self, AccountPreparer, RpcAtaBackend, MAX_MANAGED_TARGET_ATAS},
     broadcaster::{LandedTransaction, RpcTransport, SignatureOutcome},
     candidate_selector::{self, CandidateQuoteKey},
-    config::{ExecutorConfig, SmokeLimits, SubmissionMode},
+    config::{ExecutorConfig, SchedulingMode, SmokeLimits, SubmissionMode},
     failure::classify_transaction_failure,
     intake::CandidateIntake,
     outcome_feedback::{self, MonitoredAttempt},
@@ -26,6 +27,8 @@ use sol_arb_executor_client::{
         build_and_sign, BlockhashSnapshot, EnvelopeConfig, PreparedTransaction, SubmissionNonce,
         TransactionBuildError,
     },
+    trigger_intake::TriggerIntake,
+    trigger_queue::TriggerQueue,
 };
 use solana_hash::Hash;
 use solana_message::AddressLookupTableAccount;
@@ -112,6 +115,46 @@ async fn run() -> Result<()> {
     let transport = RpcTransport::new(config.rpc_url.clone(), config.rpc_timeout)?;
     let (lookup_table, blockhash_receiver) = initialize_runtime(&config, &transport).await?;
 
+    if config.scheduling_mode == SchedulingMode::MaterialEvent {
+        let trigger_queue = TriggerQueue::new(config.trigger_queue_capacity);
+        let trigger_intake = TriggerIntake::new(config.trigger_feed_url.clone(), config.profile_id);
+        tokio::spawn(trigger_intake.run(trigger_queue.clone()));
+        if let Some(limits) = config.smoke_limits.clone() {
+            tracing::info!(
+                network = "mainnet",
+                scheduling_mode = "material-event",
+                max_duration_secs = limits.duration.as_secs(),
+                max_broadcasts = limits.max_broadcasts,
+                max_new_target_atas = limits.max_new_target_atas,
+                wsol_amount_in = config.wsol_amount_in,
+                execution_mode = ?config.mode,
+                compute_unit_limit = config.compute_unit_limit,
+                compute_unit_price_micro_lamports = config.compute_unit_price_micro_lamports,
+                signer_public_key = %signer.pubkey(),
+                "authorized material-event smoke-run boundary"
+            );
+            return run_material_smoke(
+                config,
+                limits,
+                transport,
+                signer,
+                lookup_table,
+                blockhash_receiver,
+                trigger_queue,
+            )
+            .await;
+        }
+        return run_material_continuous(
+            config,
+            transport,
+            signer,
+            lookup_table,
+            blockhash_receiver,
+            trigger_queue,
+        )
+        .await;
+    }
+
     let (candidate_sender, candidate_receiver) = watch::channel(Vec::new());
     let intake = CandidateIntake::new(config.candidate_feed_url.clone(), config.profile_id);
     tokio::spawn(intake.run(candidate_sender));
@@ -164,6 +207,375 @@ fn spawn_outcome_feedback(
     let (sender, receiver) = mpsc::channel(OUTCOME_FEEDBACK_CHANNEL_CAPACITY);
     let task = tokio::spawn(outcome_feedback::run(transport, receiver, rejection_sender));
     (sender, task)
+}
+
+enum MaterialAccountReadiness {
+    Prepare(Box<AccountPreparer<RpcAtaBackend>>),
+    CheckOnly { skip: bool },
+}
+
+impl MaterialAccountReadiness {
+    async fn ensure(
+        &mut self,
+        transport: &RpcTransport,
+        trader: solana_pubkey::Pubkey,
+        candidate: &arb_contracts::CandidateUpdate,
+    ) -> Result<bool> {
+        match self {
+            Self::Prepare(preparer) => preparer.prepare(candidate, unix_ms()?).await,
+            Self::CheckOnly { skip: true } => Ok(true),
+            Self::CheckOnly { skip: false } => {
+                readiness::candidate_accounts_exist(transport, trader, candidate).await
+            }
+        }
+    }
+}
+
+async fn material_account_readiness(
+    config: &ExecutorConfig,
+    transport: RpcTransport,
+    signer: Arc<SigningKey>,
+    max_new_target_atas: Option<usize>,
+) -> Result<MaterialAccountReadiness> {
+    if let Some(ata_config) = &config.ata_preparer {
+        let backend = RpcAtaBackend::new(
+            transport,
+            signer.clone(),
+            ata_config.confirmation_timeout,
+            config.startup_rpc_max_attempts,
+            config.startup_rpc_initial_backoff,
+        );
+        let mut preparer = AccountPreparer::load(
+            backend,
+            signer.pubkey(),
+            MAX_MANAGED_TARGET_ATAS,
+            ata_config.min_idle,
+            ata_config.state_file.clone(),
+        )
+        .await?;
+        if let Some(limit) = max_new_target_atas {
+            preparer = preparer.with_new_target_creation_limit(limit);
+        }
+        Ok(MaterialAccountReadiness::Prepare(Box::new(preparer)))
+    } else {
+        Ok(MaterialAccountReadiness::CheckOnly {
+            skip: matches!(
+                config.submission_mode,
+                SubmissionMode::LocalBuild {
+                    skip_account_readiness: true
+                }
+            ),
+        })
+    }
+}
+
+fn material_trigger_is_expired(
+    config: &ExecutorConfig,
+    trigger: &ExecutionTrigger,
+    observed_slot: u64,
+) -> bool {
+    if trigger.validate(observed_slot).is_err() {
+        return true;
+    }
+    unix_ms().map_or(true, |now_ms| {
+        now_ms
+            .checked_sub(trigger.observed_at_unix_ms)
+            .is_none_or(|age_ms| age_ms >= duration_millis(config.material_event_ttl))
+    })
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+fn prune_seen_triggers(seen: &mut HashMap<TriggerId, u64>, observed_slot: u64) {
+    seen.retain(|_, valid_until_slot| *valid_until_slot >= observed_slot);
+}
+
+fn log_material_trigger_ready(trigger: &ExecutionTrigger) {
+    let candidate_age_ms = unix_ms()
+        .ok()
+        .and_then(|now| now.checked_sub(trigger.observed_at_unix_ms))
+        .unwrap_or(u64::MAX);
+    tracing::info!(
+        trigger_id = ?trigger.trigger_id,
+        trigger_signature = %trigger.trigger_signature,
+        trigger_venue = ?trigger.trigger_venue,
+        target_mint = %trigger.candidate.key.target_mint,
+        pump_pool = %trigger.candidate.key.pump_pool,
+        meteora_pool = %trigger.candidate.key.meteora_pool,
+        trigger_trade_quote_lamports = trigger.trigger_trade_quote_lamports,
+        trigger_price_move_bps = trigger.trigger_price_move_bps,
+        observed_gap_bps = trigger.observed_gap_bps,
+        pump_fee_bps = trigger.pump_fee_bps,
+        meteora_fee_bps = trigger.meteora_fee_bps,
+        required_gap_bps = trigger.required_gap_bps,
+        candidate_age_ms,
+        "material execution trigger ready for one transaction build"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_material_transaction(
+    config: &ExecutorConfig,
+    trigger: ExecutionTrigger,
+    blockhash: &BlockhashSnapshot,
+    lookup_table: &AddressLookupTableAccount,
+    signer: &SigningKey,
+    submission_nonces: &mut SubmissionNonceSequence,
+) -> Result<PreparedTransaction> {
+    let submission_nonce = submission_nonces.next()?;
+    build_and_sign(
+        trigger.candidate,
+        config.mode,
+        ExecutionArgs {
+            wsol_amount_in: config.wsol_amount_in,
+            min_profit_lamports: config.min_profit_lamports,
+        },
+        EnvelopeConfig {
+            compute_unit_limit: config.compute_unit_limit,
+            compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
+            submission_nonce,
+        },
+        lookup_table,
+        blockhash,
+        signer,
+    )
+    .map_err(Into::into)
+}
+
+async fn run_material_continuous(
+    config: ExecutorConfig,
+    transport: RpcTransport,
+    signer: Arc<SigningKey>,
+    lookup_table: Arc<AddressLookupTableAccount>,
+    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
+    trigger_queue: TriggerQueue,
+) -> Result<()> {
+    let mut readiness =
+        material_account_readiness(&config, transport.clone(), signer.clone(), None).await?;
+    let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
+    let mut next_send_at = Instant::now();
+    let mut submission_nonces = SubmissionNonceSequence::new()?;
+    let mut signature_guard = RecentSignatureGuard::default();
+    let mut seen = HashMap::new();
+    let (rejection_sender, mut rejection_receiver) =
+        mpsc::channel(OUTCOME_FEEDBACK_CHANNEL_CAPACITY);
+    tokio::spawn(async move { while rejection_receiver.recv().await.is_some() {} });
+    let (outcome_sender, _) = spawn_outcome_feedback(transport.clone(), rejection_sender);
+    loop {
+        let trigger = trigger_queue.pop().await;
+        let blockhash = blockhash_receiver.borrow().clone();
+        prune_seen_triggers(&mut seen, blockhash.context_slot);
+        if seen
+            .insert(trigger.trigger_id, trigger.valid_until_slot)
+            .is_some()
+            || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
+        {
+            continue;
+        }
+        if !readiness
+            .ensure(&transport, signer.pubkey(), &trigger.candidate)
+            .await
+            .unwrap_or(false)
+        {
+            tracing::info!("material trigger dropped because accounts are not ready");
+            continue;
+        }
+        tokio::time::sleep_until(next_send_at).await;
+        let blockhash = blockhash_receiver.borrow().clone();
+        if blockhash.fetched_at.elapsed() > config.blockhash_max_age
+            || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
+        {
+            continue;
+        }
+        let candidate_quote_key = CandidateQuoteKey::from(&trigger.candidate);
+        let trigger_id = format!("{:?}", trigger.trigger_id);
+        log_material_trigger_ready(&trigger);
+        let prepared = match build_material_transaction(
+            &config,
+            trigger,
+            &blockhash,
+            &lookup_table,
+            &signer,
+            &mut submission_nonces,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(error = %error, "material trigger transaction build failed");
+                continue;
+            }
+        };
+        match config.submission_mode {
+            SubmissionMode::Simulate => {
+                next_send_at = Instant::now() + config.interval;
+                if config.one_shot {
+                    log_simulation(&transport, &prepared).await;
+                    return Ok(());
+                }
+                spawn_simulation(transport.clone(), prepared, semaphore.clone());
+            }
+            SubmissionMode::LocalBuild { .. } => log_dry_run(&prepared),
+            SubmissionMode::Send => {
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    tracing::info!("material trigger dropped because sender is at capacity");
+                    continue;
+                };
+                if !signature_guard.accept(blockhash.blockhash, &prepared.signature) {
+                    tracing::error!("duplicate material-event signature rejected before broadcast");
+                    continue;
+                }
+                next_send_at = Instant::now() + config.interval;
+                let transport = transport.clone();
+                let outcome_sender = outcome_sender.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match transport.broadcast(&prepared).await {
+                        Ok(signature) => {
+                            tracing::info!(%signature, %trigger_id, "material-event transaction broadcast acknowledged");
+                        }
+                        Err(error) => {
+                            tracing::warn!(%trigger_id, error = %error, "material-event transaction broadcast failed");
+                        }
+                    }
+                    let _ = outcome_sender
+                        .send(MonitoredAttempt::from_prepared(
+                            candidate_quote_key,
+                            &prepared,
+                        ))
+                        .await;
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn run_material_smoke(
+    config: ExecutorConfig,
+    limits: SmokeLimits,
+    transport: RpcTransport,
+    signer: Arc<SigningKey>,
+    lookup_table: Arc<AddressLookupTableAccount>,
+    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
+    trigger_queue: TriggerQueue,
+) -> Result<()> {
+    let mut readiness = material_account_readiness(
+        &config,
+        transport.clone(),
+        signer.clone(),
+        Some(limits.max_new_target_atas),
+    )
+    .await?;
+    let mut next_send_at = Instant::now();
+    let mut submission_nonces = SubmissionNonceSequence::new()?;
+    let mut signature_guard = RecentSignatureGuard::default();
+    let mut seen = HashMap::new();
+    let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
+    let mut broadcasts = JoinSet::new();
+    let stop_at = Instant::now() + limits.duration;
+    let mut attempted = 0_usize;
+    let (rejection_sender, mut rejection_receiver) =
+        mpsc::channel(OUTCOME_FEEDBACK_CHANNEL_CAPACITY);
+    tokio::spawn(async move { while rejection_receiver.recv().await.is_some() {} });
+    let (outcome_sender, outcome_task) =
+        spawn_outcome_feedback(transport.clone(), rejection_sender);
+    while attempted < limits.max_broadcasts {
+        let Ok(trigger) = tokio::time::timeout_at(stop_at, trigger_queue.pop()).await else {
+            break;
+        };
+        let blockhash = blockhash_receiver.borrow().clone();
+        prune_seen_triggers(&mut seen, blockhash.context_slot);
+        if seen
+            .insert(trigger.trigger_id, trigger.valid_until_slot)
+            .is_some()
+            || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
+        {
+            continue;
+        }
+        if !readiness
+            .ensure(&transport, signer.pubkey(), &trigger.candidate)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if tokio::time::timeout_at(stop_at, tokio::time::sleep_until(next_send_at))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let blockhash = blockhash_receiver.borrow().clone();
+        if blockhash.fetched_at.elapsed() > config.blockhash_max_age
+            || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
+        {
+            continue;
+        }
+        let candidate_quote_key = CandidateQuoteKey::from(&trigger.candidate);
+        let trigger_id = format!("{:?}", trigger.trigger_id);
+        log_material_trigger_ready(&trigger);
+        let prepared = match build_material_transaction(
+            &config,
+            trigger,
+            &blockhash,
+            &lookup_table,
+            &signer,
+            &mut submission_nonces,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(error = %error, "material smoke transaction build failed");
+                continue;
+            }
+        };
+        let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+            tracing::info!("material smoke trigger dropped because sender is at capacity");
+            continue;
+        };
+        if !signature_guard.accept(blockhash.blockhash, &prepared.signature) {
+            continue;
+        }
+        next_send_at = Instant::now() + config.interval;
+        attempted = attempted.saturating_add(1);
+        let transport = transport.clone();
+        let outcome_sender = outcome_sender.clone();
+        broadcasts.spawn(async move {
+            let _permit = permit;
+            let attempt = SmokeAttempt {
+                sequence: attempted,
+                trigger_id: Some(trigger_id),
+                signature: prepared.signature,
+                last_valid_block_height: prepared.last_valid_block_height,
+                rpc_acknowledged: transport.broadcast(&prepared).await.is_ok(),
+            };
+            let _ = outcome_sender
+                .send(MonitoredAttempt::from_prepared(
+                    candidate_quote_key,
+                    &prepared,
+                ))
+                .await;
+            attempt
+        });
+    }
+    finish_smoke(
+        broadcasts,
+        attempted,
+        outcome_sender,
+        outcome_task,
+        &transport,
+        &limits,
+    )
+    .await
+}
+
+fn unix_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?
+        .as_millis()
+        .try_into()
+        .context("Unix timestamp does not fit u64")
 }
 
 async fn run_continuous(
@@ -271,6 +683,7 @@ async fn run_continuous(
 #[derive(Clone)]
 struct SmokeAttempt {
     sequence: usize,
+    trigger_id: Option<String>,
     signature: Signature,
     last_valid_block_height: u64,
     rpc_acknowledged: bool,
@@ -288,6 +701,7 @@ enum SmokeTerminalState {
 #[derive(Serialize)]
 struct SmokeAttemptReport {
     sequence: usize,
+    trigger_id: Option<String>,
     signature: String,
     rpc_acknowledged: bool,
     terminal_state: SmokeTerminalState,
@@ -414,6 +828,7 @@ async fn run_smoke(
             let _permit = permit;
             let attempt = SmokeAttempt {
                 sequence: attempted,
+                trigger_id: None,
                 signature: prepared.signature,
                 last_valid_block_height: prepared.last_valid_block_height,
                 rpc_acknowledged: transport.broadcast(&prepared).await.is_ok(),
@@ -535,6 +950,7 @@ async fn collect_smoke_terminal_outcomes(
                         report.expired = report.expired.saturating_add(1);
                         report.attempts.push(SmokeAttemptReport {
                             sequence: attempt.sequence,
+                            trigger_id: attempt.trigger_id.clone(),
                             signature: attempt.signature.to_string(),
                             rpc_acknowledged: attempt.rpc_acknowledged,
                             terminal_state: SmokeTerminalState::Expired,
@@ -557,6 +973,7 @@ async fn collect_smoke_terminal_outcomes(
         .attempts
         .extend(pending.into_iter().map(|attempt| SmokeAttemptReport {
             sequence: attempt.sequence,
+            trigger_id: attempt.trigger_id,
             signature: attempt.signature.to_string(),
             rpc_acknowledged: attempt.rpc_acknowledged,
             terminal_state: SmokeTerminalState::Unresolved,
@@ -593,6 +1010,7 @@ async fn record_landed(
     record_landed_metrics(report, details);
     report.attempts.push(SmokeAttemptReport {
         sequence: attempt.sequence,
+        trigger_id: attempt.trigger_id.clone(),
         signature: attempt.signature.to_string(),
         rpc_acknowledged: attempt.rpc_acknowledged,
         terminal_state: if succeeded {
@@ -986,6 +1404,7 @@ mod tests {
             total_fee_lamports: 5_090,
             attempts: vec![SmokeAttemptReport {
                 sequence: 1,
+                trigger_id: None,
                 signature: Signature::default().to_string(),
                 rpc_acknowledged: true,
                 terminal_state: SmokeTerminalState::Reverted,

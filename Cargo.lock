@@ -68,6 +68,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "arb-trigger-feed"
+version = "0.1.0"
+dependencies = [
+ "arb-contracts",
+ "futures-util",
+ "prost",
+ "protoc-bin-vendored",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+]
+
+[[package]]
 name = "async-stream"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2008,6 +2023,7 @@ dependencies = [
  "arb-candidate-feed",
  "arb-contracts",
  "arb-executor-program-client",
+ "arb-trigger-feed",
  "async-trait",
  "base64",
  "bincode",
@@ -2047,6 +2063,7 @@ dependencies = [
  "arb-candidate-feed",
  "arb-contracts",
  "arb-protocol-adapters",
+ "arb-trigger-feed",
  "async-trait",
  "base64",
  "bincode",

@@ -3,6 +3,7 @@
 pub mod execution;
 pub mod market;
 pub mod outcome;
+pub mod trigger;
 
 pub use execution::{
     CandidateEnvelope, CandidateUpdate, ContractError, ExecutionMode, ExecutionProfileId,
@@ -10,3 +11,7 @@ pub use execution::{
 };
 pub use market::{Address, CandidateId, CandidateKey, SnapshotRef};
 pub use outcome::{AttemptId, AttemptOutcome, TerminalState};
+pub use trigger::{
+    ExecutionTrigger, TriggerContractError, TriggerEnvelope, TriggerId, TriggerVenue,
+    CURRENT_TRIGGER_SCHEMA_VERSION,
+};

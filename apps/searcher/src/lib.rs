@@ -5,6 +5,7 @@ pub mod checkpoint;
 pub mod config;
 pub mod coverage;
 pub mod ingestion;
+pub mod material_event;
 pub mod materializer;
 pub mod opportunity;
 pub mod pool_registry;

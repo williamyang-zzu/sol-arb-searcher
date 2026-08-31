@@ -799,7 +799,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-044: Publish historically qualified routes for probabilistic on-chain execution
 
-- Status: accepted
+- Status: superseded as the default scheduling path by ADR-045; retained as an
+  explicitly selected compatibility mode
 - Decision: Searcher admission is driven by rolling Opportunity evidence,
   recent Pump activity, average Opportunity duration, structural venue-fee
   policy and execution-account readiness. A route that remains qualified under
@@ -825,6 +826,51 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 - Consequence: Searcher no longer consumes execution amount or minimum-profit
   settings for candidate admission. Structural fee caps and account-safety gates
   remain fail closed. Candidate contracts and the Program ABI are unchanged.
+
+## ADR-045: Make one-shot Material Events the default execution scheduler
+
+- Status: accepted
+- Decision: the default Searcher path starts from a deduplicated successful
+  PumpSwap or Meteora Swap that already maps through the compact
+  `Pump WSOL mint ∩ Meteora WSOL mint` universe. A bounded detector compares
+  like-for-like observations for the affected pool and admits only a materially
+  sized event that moved that pool enough to warrant a cross-venue check. It
+  does not infer the on-chain execution direction or perform a swap quote.
+- Decision: a material event may create at most one short-lived execution
+  trigger. The selected route must have fresh, comparable Pump and Meteora
+  observed prices whose direction-neutral gap covers both known venue fees,
+  a configured safety allowance and any configured minimum net allowance.
+  When execution-account materialization is required, the same freshness and
+  fee-aware gap gate is checked again after materialization; stale or incomplete
+  events are dropped before signing.
+- Decision: execution preparation is keyed by the exact route and happens only
+  after an event passes the cheap gates. The default mode neither waits for the
+  legacy rolling warm-up nor hydrates the legacy Top-10/Warm Set. Existing route
+  cache, bounded concurrency, generation fencing, zero-TVL pool filtering,
+  bitmap handling and BinArray coverage limits remain in force.
+- Decision: one-shot events use a separate versioned Trigger Feed with
+  non-durable event-stream semantics. It does not reuse the Candidate Feed's
+  latest-state/watch semantics. Executor Client consumes the feed through a
+  tiny bounded FIFO; overflow discards the oldest pending event, disconnect
+  clears pending events, expiry is checked before and after account readiness,
+  and a trigger identity can build at most one transaction. A different event
+  for the same token remains independently eligible.
+- Decision: `material-event` is the default Searcher and Executor scheduling
+  mode. `historical-spam` remains explicit compatibility behavior so existing
+  experiments can be reproduced without mixing the two scheduling contracts.
+  Candidate Feed schema and the on-chain Program ABI are unchanged.
+- Rationale: a continuously ranked target can outlive the market event that
+  made it interesting and causes repeated fee-bearing attempts. The new model
+  preserves market-state observation but spends transaction capacity only once
+  per sufficiently informative event. Separating the event feed also prevents
+  an event burst from being silently coalesced into a latest-value update.
+- Consequence: cold start still discovers the complete eligible universe, but
+  the default transaction path is `mapped Swap -> material filter -> fresh
+  cross-venue fee gate -> exact route preparation -> recheck -> send once`.
+  Burst handling is bounded and favors freshness. Production strategy values
+  remain private runtime configuration and are intentionally omitted here. The
+  Program remains the sole authority for execution-time bidirectional quote,
+  direction selection, complete fill/coverage and final profit enforcement.
 
 ## Decision update rule
 

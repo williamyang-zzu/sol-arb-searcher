@@ -300,6 +300,14 @@ impl DirectionNeutralGapEvaluation {
     }
 
     #[must_use]
+    pub const fn valid_gap_bps(self) -> Option<u32> {
+        match (self.stage, self.gap) {
+            (DirectionNeutralGapStage::Valid, Some(gap)) => Some(gap.bps),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub const fn comparable_notional(self) -> bool {
         matches!(self.stage, DirectionNeutralGapStage::Valid)
     }

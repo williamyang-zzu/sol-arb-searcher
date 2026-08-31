@@ -80,7 +80,13 @@ pub async fn run(
     }
 }
 
-async fn candidate_accounts_exist(
+/// Checks the required trader token accounts without mutating chain state.
+///
+/// # Errors
+///
+/// Returns an error when the configured RPC cannot complete or decode the
+/// account-existence request.
+pub async fn candidate_accounts_exist(
     transport: &RpcTransport,
     trader: Pubkey,
     candidate: &CandidateUpdate,

@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 use arb_contracts::{Address, ExecutionProfileId};
 
 use crate::coverage::CoveragePolicy;
+use crate::material_event::{MaterialEventPolicy, SelectionMode};
 use crate::opportunity::{OpportunityPolicy, OpportunitySelectionPolicy};
 
 const DEFAULT_EXCLUDED_TARGET_MINTS: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
@@ -55,6 +56,9 @@ pub struct SearcherConfig {
     pub wss_url: Option<String>,
     pub feed_bind: SocketAddr,
     pub profile_id: ExecutionProfileId,
+    pub selection_mode: SelectionMode,
+    pub material_event: MaterialEventPolicy,
+    pub trigger_feed_capacity: usize,
     pub event_channel_capacity: usize,
     pub swap_event_channel_capacity: usize,
     pub candidate_ttl_slots: u64,
@@ -121,6 +125,38 @@ impl SearcherConfig {
         let swap_event_channel_capacity = parse("SEARCHER_SWAP_EVENT_CHANNEL_CAPACITY", "8192")?;
         if swap_event_channel_capacity < 64 {
             bail!("SEARCHER_SWAP_EVENT_CHANNEL_CAPACITY must be at least 64");
+        }
+        let selection_mode = SelectionMode::from_str(
+            &env::var("SEARCHER_SELECTION_MODE").unwrap_or_else(|_| "material-event".to_owned()),
+        )?;
+        let material_reference_arb_lamports: u64 =
+            parse("SEARCHER_MATERIAL_REFERENCE_ARB_LAMPORTS", "5000000")?;
+        let material_amount_multiplier: u64 = parse("SEARCHER_MATERIAL_AMOUNT_MULTIPLIER", "10")?;
+        let material_minimum_quote_lamports = material_reference_arb_lamports
+            .checked_mul(material_amount_multiplier)
+            .context("Material Event reference amount multiplied beyond u64")?;
+        let material_event = MaterialEventPolicy {
+            minimum_quote_lamports: material_minimum_quote_lamports,
+            minimum_price_move_bps: parse("SEARCHER_MATERIAL_MIN_PRICE_MOVE_BPS", "700")?,
+            maximum_baseline_age: Duration::from_millis(parse(
+                "SEARCHER_MATERIAL_MAX_BASELINE_AGE_MS",
+                "30000",
+            )?),
+            maximum_notional_ratio_bps: parse("SEARCHER_MATERIAL_MAX_NOTIONAL_RATIO_BPS", "20000")?,
+            safety_buffer_bps: parse("SEARCHER_MATERIAL_SAFETY_BUFFER_BPS", "20")?,
+            minimum_net_gap_bps: parse("SEARCHER_MATERIAL_MIN_NET_GAP_BPS", "0")?,
+            ttl: Duration::from_millis(parse("MATERIAL_EVENT_TTL_MS", "2000")?),
+            ttl_slots: parse("MATERIAL_EVENT_TTL_SLOTS", "5")?,
+        };
+        if !material_event.is_valid()
+            || material_event.maximum_baseline_age > Duration::from_secs(300)
+            || material_event.ttl > Duration::from_secs(10)
+        {
+            bail!("Searcher Material Event policy is invalid or unbounded");
+        }
+        let trigger_feed_capacity = parse("TRIGGER_FEED_CAPACITY", "64")?;
+        if !(2..=4096).contains(&trigger_feed_capacity) {
+            bail!("TRIGGER_FEED_CAPACITY must be between 2 and 4096");
         }
         let candidate_ttl_slots = parse("SEARCHER_CANDIDATE_TTL_SLOTS", "32")?;
         let active_id_drift_bins = parse("SEARCHER_ACTIVE_ID_DRIFT_BINS", "32")?;
@@ -237,6 +273,9 @@ impl SearcherConfig {
             wss_url,
             feed_bind,
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),
+            selection_mode,
+            material_event,
+            trigger_feed_capacity,
             event_channel_capacity,
             swap_event_channel_capacity,
             candidate_ttl_slots,

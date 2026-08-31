@@ -6,9 +6,10 @@ broadcasting signed transactions, and monitoring their outcomes.
 
 The first runnable Rust implementation covers public-chain ingestion,
 cold-start/gap reconciliation, supported-pool state, a versioned bounded
-latest-state candidate feed, pinned executor instruction construction, reusable-ALT v0
-transactions, signing, fixed-cadence scheduling, and RPC broadcasting. Real
-sends remain disabled by default and fail closed.
+one-shot trigger feed, a retained latest-state compatibility feed, pinned
+executor instruction construction, reusable-ALT v0 transactions, signing,
+bounded event scheduling, and RPC broadcasting. Real sends remain disabled by
+default and fail closed.
 
 ## Workspace layout
 
@@ -20,6 +21,7 @@ apps/
 crates/
   contracts/         versioned transport-neutral process contracts
   candidate-feed/    internal gRPC latest-state transport
+  trigger-feed/      internal gRPC non-durable event transport
   protocol-adapters/ pinned PumpSwap, Meteora, and token decoding boundary
   executor-program-client/
                      pinned on-chain Program instruction/account construction
@@ -53,29 +55,34 @@ deferred choices, and minimum verification requirements.
    bursts cannot block authoritative account-state recovery. Standard WSS is
    not accepted by the production ranker because Anchor self-CPI event payloads
    are not guaranteed to appear in logs.
-2. It maintains an immediately preceding 60-second Pump
-   activity/price-movement window from successful swaps. Only a bounded warm
-   candidate set resolves supported token Programs, complete pool/reserve state,
-   and drift-aware DLMM Bin Array coverage. A zero-liquidity Meteora pool is
-   excluded individually while other pools for the same token remain eligible. After
-   warm-up, affected mints are reranked incrementally; each mint contributes
-   one executable Pump/Meteora route, and an ordered set of at most ten current
-   candidates is exposed over internal gRPC. This stage prepares account
-   coverage only and does not perform an off-chain arbitrage quote.
-3. `sol-arb-executor-client` subscribes to that latest state, selects the first
-   ready candidate, and independently ticks at the configured absolute cadence.
-   A missed tick is skipped instead of replayed as a burst. A confirmed
-   quote-incomplete account shape is cooled in memory for five seconds so the
-   next candidate can be selected without changing Searcher ranking.
-4. Each attempt uses a fresh cached blockhash, the pre-created reusable ALT,
+2. In the default `material-event` mode, only a deduplicated successful Swap
+   already mapped through the Pump/WSOL and Meteora/WSOL intersection can
+   trigger work. Searcher updates lightweight observed market state, applies a
+   configured material-size and pool-movement filter, then requires a fresh
+   direction-neutral cross-venue gap that covers both venue fees and a safety
+   allowance. This is an admission proxy, not an off-chain swap quote or a
+   direction decision.
+3. A passing event pins one exact route for bounded on-demand preparation.
+   Searcher resolves the token Program, reserves, zero-TVL pool validity,
+   bitmap and drift-aware BinArray coverage only then. After hydration it
+   repeats the freshness and fee-aware gap gate. A still-valid route becomes
+   one short-lived Trigger Feed event; the same market event cannot authorize
+   a second transaction, while a later independent event for the same token can.
+4. `sol-arb-executor-client` consumes Trigger Feed through a tiny FIFO. Overflow
+   drops the oldest pending event, disconnect clears pending events, and expiry
+   is checked before and after account readiness. Rate limiting controls send
+   capacity without turning an event into a persistent target. The prior
+   rolling Top-10/fixed-cadence scheduler remains available only when both
+   processes explicitly select `historical-spam`.
+5. Each attempt uses a fresh cached blockhash, the pre-created reusable ALT,
    compute-budget instructions, and the pinned executor ABI. Broadcast runs in
    a bounded background task and never waits for the preceding confirmation.
 
-When no candidate is publishable, Searcher emits a throttled, address-free
+Searcher emits a throttled, address-free
 diagnostic snapshot every minute. The same low-frequency pass reconciles the
-incrementally maintained ranking index. It reports only aggregate ingestion,
-pool-join, missing-account, fee-filter, and freshness counts; endpoints,
-wallets, account addresses, and ranking parameters are excluded.
+registry. It reports only aggregate ingestion, pool-join, event-funnel,
+materialization, fee-filter, and freshness counts; endpoints, credentials and
+wallet material are excluded.
 
 The execution mode may be `best-direction`, `pump-to-meteora`, or
 `meteora-to-pump`. Searcher selection and executor direction remain separate;

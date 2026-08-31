@@ -5,6 +5,7 @@ members = [
     "apps/monitor",
     "crates/contracts",
     "crates/candidate-feed",
+    "crates/trigger-feed",
     "crates/protocol-adapters",
     "crates/executor-program-client",
     "tests/surfpool-e2e",

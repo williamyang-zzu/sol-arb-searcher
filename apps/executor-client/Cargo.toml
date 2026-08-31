@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 arb-candidate-feed = { path = "../../crates/candidate-feed" }
+arb-trigger-feed = { path = "../../crates/trigger-feed" }
 arb-contracts = { path = "../../crates/contracts" }
 arb-executor-program-client = { path = "../../crates/executor-program-client" }
 async-trait.workspace = true

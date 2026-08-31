@@ -31,14 +31,16 @@ one atomic executor call at a time:
 ```text
 public chain updates
     -> pool registry with multiple token/pool candidates
-    -> candidate pair selection in the searcher
+    -> successful-Swap Material Event and fee-aware pair selection in the searcher
     -> one PumpSwap pool + one Meteora pool + one fixed input amount
     -> fixed-direction or on-chain best-direction executor instruction
     -> final on-chain profit and balance invariants
 ```
 
-The searcher selects the target token and a single PumpSwap/Meteora pool pair
-for each transaction. `execute_best_direction` chooses only between the two
+The default scheduler selects the target token and a single PumpSwap/Meteora
+pool pair for one transaction per qualifying market event. The historical
+Top-10 cadence remains an explicit compatibility mode rather than the default.
+`execute_best_direction` chooses only between the two
 directions for that supplied pair; it does not search across tokens or pools.
 Candidate ranking remains private and is deliberately absent from this
 document.
@@ -164,7 +166,9 @@ and sender outcomes for success/revert/expiry.
 
 The workspace now contains the first Searcher and Executor Client runtime:
 Yellowstone account/transaction/slot ingestion, fail-closed RPC reconciliation,
-protocol decoders, a ranked bounded latest-candidate set, loopback-first gRPC
+protocol decoders, a compact cross-DEX universe, a one-shot Material Event
+detector, a separate non-durable Trigger Feed, a bounded freshness-first event
+queue, the retained historical latest-candidate compatibility path, loopback-first gRPC
 transport, pinned instruction and account construction, reusable-ALT v0
 compilation, signing, absolute-cadence scheduling, bounded non-confirming
 broadcast, and account-readiness checks.
