@@ -913,6 +913,33 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   SQLite permission/WAL behavior and CLI duration parsing are covered by Rust
   tests. Mainnet broadcasting remains separately authorized.
 
+## ADR-047: Operate the same-host processes through ordered systemd services
+
+- Status: accepted
+- Decision: the first production topology uses three independent systemd
+  services under one unprivileged account. Startup order is Monitor, Searcher,
+  then Executor Client; shutdown uses the reverse order. The unit dependency
+  graph is retained even though the management script also enforces the order.
+- Decision: process activation alone is insufficient readiness. Searcher starts
+  only after the Monitor Unix socket exists. Executor Client starts only after
+  Searcher is active and its loopback gRPC Feed accepts a connection. Executor
+  must remain active for a short bounded stability interval before deployment
+  is reported successful.
+- Decision: release binaries are installed under `/opt`, runtime configuration
+  and wallet material stay outside Git, and writable state remains in systemd
+  state/runtime directories. Deployment scripts check file presence and modes
+  but never print or parse secret configuration.
+- Decision: the orchestration script fails closed at the first unavailable
+  dependency. It does not weaken the Executor's existing simulation/live-send
+  gates, and it does not inspect or modify transaction policy.
+- Rationale: `Type=simple` establishes process order but cannot prove that the
+  local Socket or Feed is ready. Explicit endpoint checks prevent normal cold
+  starts and upgrades from racing downstream connection attempts while keeping
+  the deployment model understandable without a container orchestrator.
+- Verification: Bash syntax checks cover every script. A command-substitution
+  fixture runs the complete start and stop flows offline and asserts exact
+  forward and reverse dependency order without invoking systemd or networking.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

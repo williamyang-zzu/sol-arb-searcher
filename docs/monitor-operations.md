@@ -10,7 +10,7 @@ Recommended production locations:
 
 ```text
 /etc/sol-arb-searcher/runtime.env              mode 0600
-/etc/sol-arb-searcher/wallet.json              mode 0600
+/etc/sol-arb-searcher/wallet.json              mode 0640 root:solarb
 /run/sol-arb-monitor/monitor.sock              mode 0600
 /var/lib/sol-arb-monitor/monitor.sqlite3       mode 0600
 /var/lib/sol-arb-searcher/searcher-checkpoint.bin
@@ -28,7 +28,9 @@ cargo build --release \
   -p sol-arb-executor-client
 ```
 
-Install the three binaries under `/opt/sol-arb-searcher/bin/`, install the unit
+The recommended path is the one-command deployment in
+[`server-operations.md`](server-operations.md). For a manual installation,
+install the three binaries under `/opt/sol-arb-searcher/bin/`, install the unit
 files from `ops/systemd/`, and create the dedicated account and configuration
 directory:
 
@@ -36,7 +38,7 @@ directory:
 sudo useradd --system --home /var/lib/sol-arb-searcher --shell /usr/sbin/nologin solarb
 sudo install -d -o root -g solarb -m 0750 /etc/sol-arb-searcher
 sudo install -o root -g solarb -m 0600 /path/to/runtime.env /etc/sol-arb-searcher/runtime.env
-sudo install -o root -g solarb -m 0600 /path/to/wallet.json /etc/sol-arb-searcher/wallet.json
+sudo install -o root -g solarb -m 0640 /path/to/wallet.json /etc/sol-arb-searcher/wallet.json
 sudo systemctl daemon-reload
 sudo systemctl enable --now sol-arb-monitor sol-arb-searcher sol-arb-executor-client
 ```

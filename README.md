@@ -86,6 +86,11 @@ deferred choices, and minimum verification requirements.
    The Monitor journal supports deterministic replay and post-run queries while
    never selecting, signing, broadcasting, or retrying a transaction.
 
+For a systemd Linux server, the documented deployment scripts build and install
+all three binaries, then start them in the strict order Monitor -> Searcher ->
+Executor Client with endpoint readiness checks. See
+[`docs/server-operations.md`](docs/server-operations.md).
+
 Searcher emits a throttled, address-free
 diagnostic snapshot every minute. The same low-frequency pass reconciles the
 registry. It reports only aggregate ingestion, pool-join, event-funnel,
