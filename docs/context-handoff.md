@@ -180,7 +180,11 @@ Client control plane with a persistent, bounded target-account cache; it
 remains disabled by default. The repository-owned, fail-closed Surfpool E2E
 harness is implemented and its four real-protocol scenarios have executed
 successfully against a currently viable public-state fixture and a hash-matched
-Executor artifact. Any mainnet smoke test remains separately authorized.
+Executor artifact. The same harness now also validates the default Material
+Event boundary from deterministic normalized Swap observations through route
+validation, Trigger Feed, exactly-once queue intake and local simulation. Live
+Yellowstone transport remains a separate read-only acceptance boundary. Any
+mainnet smoke test remains separately authorized.
 
 ADR-025 accepts Yellowstone gRPC as the external real-time data plane while
 retaining HTTP RPC for complete snapshots and bounded enrichment. The

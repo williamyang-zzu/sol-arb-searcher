@@ -2094,6 +2094,7 @@ dependencies = [
  "arb-contracts",
  "arb-executor-program-client",
  "arb-protocol-adapters",
+ "arb-trigger-feed",
  "base64",
  "reqwest",
  "serde",

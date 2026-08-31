@@ -1,15 +1,26 @@
-use std::{collections::BTreeSet, env, path::Path, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    env,
+    path::Path,
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use arb_candidate_feed::{
     pb::candidate_feed_server::CandidateFeedServer, server::CandidateFeedService,
 };
 use arb_contracts::{Address, CandidateUpdate, ExecutionMode, ExecutionProfileId};
+use arb_contracts::{
+    ExecutionTrigger, TriggerEnvelope, TriggerVenue, CURRENT_TRIGGER_SCHEMA_VERSION,
+};
 use arb_executor_program_client::{
     accounts::{ExecutorAccounts, ProgramIds},
     instruction::ExecutionArgs,
 };
 use arb_protocol_adapters::{meteora, pump, token, AccountSnapshot};
+use arb_trigger_feed::{pb::trigger_feed_server::TriggerFeedServer, server::TriggerFeedService};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,15 +30,22 @@ use sol_arb_executor_client::{
     intake::CandidateIntake,
     signer::SigningKey,
     transaction_builder::{build_and_sign, EnvelopeConfig, SubmissionNonce},
+    trigger_intake::TriggerIntake,
+    trigger_queue::TriggerQueue,
 };
 use sol_arb_searcher::{
     candidate::RankedCandidateSet,
+    material_event::{MaterialEventDetector, MaterialEventPolicy},
     opportunity::{OpportunityPolicy, OpportunitySelectionPolicy},
-    pool_registry::{PoolRegistry, RegistryHealth},
+    pool_registry::{PoolRegistry, RegistryHealth, SwapObservationResult},
     publisher::CandidatePublisher,
+    swap_observation::{SwapEventId, SwapObservation},
 };
 use solana_pubkey::Pubkey;
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    net::TcpListener,
+    sync::{broadcast, watch},
+};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 
@@ -180,6 +198,197 @@ async fn missing_ata_preparation_to_simulation() -> Result<()> {
     let consumed = simulate_ready_candidate(&fixture, ready, &signer, &transport).await?;
     println!("surfpool_ata_preparation_result ready=true simulation=true cu_consumed={consumed}");
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "started only by tests/surfpool/run.ts"]
+async fn material_event_to_trigger_feed_simulation() -> Result<()> {
+    let fixture = load_runtime_fixture()?;
+    ensure_loopback_rpc(&fixture.rpc_url)?;
+    let (mut registry, target_mint, target_is_x) = registry_from_fixture(&fixture)?;
+    let candidate = candidate_from_registry(&registry)?;
+    let pump_pool: Address = fixture.pump_pool.address.parse()?;
+    let meteora_pool: Address = fixture.meteora_pair.address.parse()?;
+    let observed_slot = registry.latest_slot();
+    let now = Instant::now();
+    let policy = MaterialEventPolicy {
+        minimum_quote_lamports: 50_000_000,
+        minimum_price_move_bps: 700,
+        maximum_baseline_age: Duration::from_secs(30),
+        maximum_notional_ratio_bps: 20_000,
+        safety_buffer_bps: 20,
+        minimum_net_gap_bps: 0,
+        ttl: Duration::from_secs(5),
+        ttl_slots: 16,
+    };
+    let pump_baseline = deterministic_pump_observation(
+        pump_pool,
+        observed_slot,
+        now,
+        "surfpool-material-baseline",
+        1_000_000,
+    );
+    let meteora_reference =
+        deterministic_meteora_observation(meteora_pool, observed_slot, now, target_is_x);
+    let pump_trigger = deterministic_pump_observation(
+        pump_pool,
+        observed_slot,
+        now + Duration::from_millis(1),
+        "surfpool-material-trigger",
+        2_000_000,
+    );
+
+    let mut detector = MaterialEventDetector::default();
+    if detector
+        .observe(target_mint, &pump_baseline, None, 1, policy)
+        .is_some()
+    {
+        bail!("Material Event baseline unexpectedly produced a trigger");
+    }
+    if registry.observe_swap(pump_baseline) != SwapObservationResult::Mapped(target_mint)
+        || registry.observe_swap(meteora_reference) != SwapObservationResult::Mapped(target_mint)
+    {
+        bail!("deterministic cross-venue observations did not map to the public fixture");
+    }
+    let signal = detector
+        .observe(target_mint, &pump_trigger, None, 2, policy)
+        .context("deterministic material Swap did not produce a signal")?;
+    if registry.observe_swap(pump_trigger) != SwapObservationResult::Mapped(target_mint) {
+        bail!("deterministic trigger observation did not map to the public fixture");
+    }
+    let selection = registry
+        .material_route(
+            target_mint,
+            Some(pump_pool),
+            policy.safety_buffer_bps,
+            policy.minimum_net_gap_bps,
+            now + Duration::from_millis(1),
+        )
+        .context("deterministic material event failed cross-venue route validation")?;
+    if selection.key != candidate.key || selection.observed_gap_bps < selection.required_gap_bps {
+        bail!("Material Event selected an invalid Surfpool route");
+    }
+    let valid_until_slot = candidate
+        .valid_until_slot
+        .min(signal.trigger_slot.saturating_add(policy.ttl_slots));
+    let trigger = ExecutionTrigger {
+        trigger_id: signal.trigger_id,
+        execution_profile_id: ExecutionProfileId(1),
+        trigger_venue: TriggerVenue::Pump,
+        trigger_slot: signal.trigger_slot,
+        observed_at_unix_ms: signal.observed_at_unix_ms,
+        trigger_signature: signal.trigger_signature,
+        trigger_trade_quote_lamports: signal.trigger_trade_quote_lamports,
+        trigger_price_move_bps: signal.price_move_bps,
+        observed_gap_bps: selection.observed_gap_bps,
+        pump_fee_bps: selection.pump_fee_bps,
+        meteora_fee_bps: selection.meteora_fee_bps,
+        required_gap_bps: selection.required_gap_bps,
+        valid_until_slot,
+        candidate,
+    };
+    trigger.validate(observed_slot)?;
+    let accepted = trigger_feed_round_trip(TriggerEnvelope {
+        schema_version: CURRENT_TRIGGER_SCHEMA_VERSION,
+        stream_epoch: 1,
+        sequence: 1,
+        trigger,
+    })
+    .await?;
+    let signer = SigningKey::from_file(Path::new(&fixture.wallet_path))?;
+    let transport = RpcTransport::new(fixture.rpc_url.clone(), Duration::from_secs(30))?;
+    let consumed =
+        simulate_ready_candidate(&fixture, accepted.candidate, &signer, &transport).await?;
+    println!(
+        "surfpool_material_event_result signal=true route=true trigger_feed=true exactly_once=true simulation=true cu_consumed={consumed}"
+    );
+    Ok(())
+}
+
+fn deterministic_pump_observation(
+    pool: Address,
+    slot: u64,
+    observed_at: Instant,
+    signature: &str,
+    quote_reserves: u64,
+) -> SwapObservation {
+    SwapObservation::Pump {
+        slot,
+        ingress_observed_at: observed_at,
+        id: SwapEventId {
+            signature: signature.to_owned(),
+            transaction_index: 0,
+            event_ordinal: 0,
+        },
+        pool,
+        kind: pump::PumpSwapKind::Buy,
+        base_amount: 1_000_000,
+        quote_amount: 100_000_000,
+        pool_base_token_reserves: 1_000_000,
+        pool_quote_token_reserves: quote_reserves,
+    }
+}
+
+fn deterministic_meteora_observation(
+    pool: Address,
+    slot: u64,
+    observed_at: Instant,
+    target_is_x: bool,
+) -> SwapObservation {
+    SwapObservation::Meteora {
+        slot,
+        ingress_observed_at: observed_at,
+        id: SwapEventId {
+            signature: "surfpool-meteora-reference".to_owned(),
+            transaction_index: 0,
+            event_ordinal: 0,
+        },
+        pool,
+        swap_for_y: target_is_x,
+        consumed_amount_in: 250_000,
+        amount_out: 100_000_000,
+    }
+}
+
+async fn trigger_feed_round_trip(envelope: TriggerEnvelope) -> Result<ExecutionTrigger> {
+    let (sender, _) = broadcast::channel(8);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let service = TriggerFeedService::new(sender.clone(), ExecutionProfileId(1));
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(TriggerFeedServer::new(service))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+    });
+    let queue = TriggerQueue::new(2);
+    let intake = TriggerIntake::new(format!("http://{address}"), ExecutionProfileId(1));
+    let consumer = tokio::spawn(intake.run(queue.clone()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while sender.receiver_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("trigger feed subscriber did not connect")?;
+    sender
+        .send(envelope.clone())
+        .map_err(|_| anyhow!("trigger feed rejected the deterministic envelope"))?;
+    sender
+        .send(envelope)
+        .map_err(|_| anyhow!("trigger feed rejected the duplicate envelope"))?;
+    let accepted = tokio::time::timeout(Duration::from_secs(2), queue.pop())
+        .await
+        .context("trigger feed round-trip timed out")?;
+    if tokio::time::timeout(Duration::from_millis(100), queue.pop())
+        .await
+        .is_ok()
+    {
+        bail!("duplicate TriggerEnvelope produced a second execution attempt");
+    }
+    consumer.abort();
+    server.abort();
+    Ok(accepted)
 }
 
 async fn assert_supported_ata_programs(
@@ -378,6 +587,17 @@ async fn candidate_feed_round_trip(candidate: CandidateUpdate) -> Result<Candida
 }
 
 fn candidate_from_fixture(fixture: &RuntimeFixture) -> Result<CandidateUpdate> {
+    let (registry, _, _) = registry_from_fixture(fixture)?;
+    let candidate = candidate_from_registry(&registry)?;
+    if candidate.key.pump_pool != fixture.pump_pool.address.parse()?
+        || candidate.key.meteora_pool != fixture.meteora_pair.address.parse()?
+    {
+        bail!("Searcher selected a market other than the isolated fixture");
+    }
+    Ok(candidate)
+}
+
+fn registry_from_fixture(fixture: &RuntimeFixture) -> Result<(PoolRegistry, Address, bool)> {
     let target_mint: Address = fixture.target_mint.parse()?;
     let target_token_program: Address = fixture.target_token_program.parse()?;
     token::classify_owner(target_token_program)?;
@@ -393,6 +613,7 @@ fn candidate_from_fixture(fixture: &RuntimeFixture) -> Result<CandidateUpdate> {
     {
         bail!("Meteora fixture mint relationship is invalid");
     }
+    let target_is_x = meteora_pair.token_x_mint == target_mint;
 
     let mut registry = PoolRegistry::default();
     registry.set_health(RegistryHealth::Synced);
@@ -409,6 +630,10 @@ fn candidate_from_fixture(fixture: &RuntimeFixture) -> Result<CandidateUpdate> {
             &account.snapshot(u64::MAX)?,
         )?);
     }
+    Ok((registry, target_mint, target_is_x))
+}
+
+fn candidate_from_registry(registry: &PoolRegistry) -> Result<CandidateUpdate> {
     let observed_slot = registry.latest_slot();
     let mut ranked = RankedCandidateSet::new(
         ExecutionProfileId(1),
@@ -426,15 +651,9 @@ fn candidate_from_fixture(fixture: &RuntimeFixture) -> Result<CandidateUpdate> {
         },
     );
     ranked.replace(registry.candidates());
-    let candidate = ranked
+    ranked
         .best(1, observed_slot)
-        .context("Searcher did not produce a candidate from the Surfpool fixture")?;
-    if candidate.key.pump_pool != fixture.pump_pool.address.parse()?
-        || candidate.key.meteora_pool != fixture.meteora_pair.address.parse()?
-    {
-        bail!("Searcher selected a market other than the isolated fixture");
-    }
-    Ok(candidate)
+        .context("Searcher did not produce a candidate from the Surfpool fixture")
 }
 
 fn execution_mode(value: &str) -> Result<ExecutionMode> {

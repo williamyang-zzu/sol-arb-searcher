@@ -871,6 +871,13 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   remain private runtime configuration and are intentionally omitted here. The
   Program remains the sole authority for execution-time bidirectional quote,
   direction selection, complete fill/coverage and final profit enforcement.
+- Verification: the gated Surfpool harness now exercises the deterministic
+  boundary from universe-mapped `SwapObservation` values through the production
+  Material Event detector, cross-venue fee/freshness validation, Trigger Feed,
+  Executor freshness queue and `simulateTransaction`. It verifies duplicate
+  envelope suppression and the 300,000-CU ceiling. Live Yellowstone transport
+  remains independently covered by read-only observation rather than a local
+  transport mock.
 
 ## Decision update rule
 

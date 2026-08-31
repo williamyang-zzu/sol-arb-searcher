@@ -12,6 +12,7 @@ arb-candidate-feed = { path = "../../crates/candidate-feed" }
 arb-contracts = { path = "../../crates/contracts" }
 arb-executor-program-client = { path = "../../crates/executor-program-client" }
 arb-protocol-adapters = { path = "../../crates/protocol-adapters" }
+arb-trigger-feed = { path = "../../crates/trigger-feed" }
 base64.workspace = true
 reqwest.workspace = true
 serde.workspace = true

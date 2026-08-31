@@ -141,6 +141,12 @@ See [the Surfpool harness guide](tests/surfpool/README.md). The ignored Rust E2E
 is never executed by ordinary `cargo test --workspace`; the outer gated harness
 must start the isolated Surfnet first.
 
+The gated harness also covers the default Material Event boundary from
+deterministic, universe-mapped `SwapObservation` values through the production
+detector, cross-venue route validation, Trigger Feed, Executor freshness queue,
+and `simulateTransaction`. Live Yellowstone transport remains a separate
+read-only acceptance test rather than being replaced by a local mock.
+
 ## Repository boundary
 
 - `sol-arb-searcher` owns public-chain ingestion, protocol state adapters,

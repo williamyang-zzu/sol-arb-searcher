@@ -607,6 +607,7 @@ async function run(): Promise<void> {
     currentStage = "rust-e2e-child";
     for (const testName of [
       "missing_ata_preparation_to_simulation",
+      "material_event_to_trigger_feed_simulation",
       "real_protocol_candidate_to_atomic_execution",
     ]) {
       const child = spawnSync(

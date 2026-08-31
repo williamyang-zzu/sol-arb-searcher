@@ -21,7 +21,13 @@ modified or executed by the harness; it may supply only a previously built
 9. Simulate the full atomic route, then decode those accounts through
    `arb-protocol-adapters`, build the candidate through the Searcher
    registry/ranker, and build/sign/broadcast through the Rust Executor Client.
-10. Assert both CPIs and their order, minimum gross WSOL profit, no residual
+10. Feed deterministic, universe-mapped successful-Swap observations through
+    the production `MaterialEventDetector`, cross-venue fee/freshness gate,
+    Trigger Feed, and Executor freshness queue, then simulate the accepted
+    trigger exactly once. Yellowstone transport is tested separately against
+    its read-only source; this scenario begins at the normalized
+    `SwapObservation` boundary.
+11. Assert both CPIs and their order, minimum gross WSOL profit, no residual
     target-token balance change, and consumption at or below 300,000 CU.
 
 The TypeScript harness is environment orchestration only. It is not the source
