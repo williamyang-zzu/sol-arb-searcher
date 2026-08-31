@@ -9,6 +9,7 @@ rust-version.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 arb-contracts = { path = "../../crates/contracts" }
+arb-monitor-client = { path = "../../crates/monitor-client" }
 arb-candidate-feed = { path = "../../crates/candidate-feed" }
 arb-trigger-feed = { path = "../../crates/trigger-feed" }
 arb-protocol-adapters = { path = "../../crates/protocol-adapters" }

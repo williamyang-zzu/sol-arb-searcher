@@ -8,8 +8,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use arb_contracts::{ExecutionTrigger, TriggerId};
+use arb_contracts::{
+    AttemptId, ExecutionTrigger, MonitorErrorClass, MonitorEventPayload, MonitorProducer,
+    MonitorStage, TriggerId,
+};
 use arb_executor_program_client::instruction::ExecutionArgs;
+use arb_monitor_client::MonitorClient;
 use serde::Serialize;
 use sol_arb_executor_client::{
     account_preparer::{self, AccountPreparer, RpcAtaBackend, MAX_MANAGED_TARGET_ATAS},
@@ -111,6 +115,10 @@ async fn main() -> Result<()> {
 
 async fn run() -> Result<()> {
     let config = ExecutorConfig::from_env()?;
+    let monitor = MonitorClient::from_env(MonitorProducer::ExecutorClient)
+        .map_err(anyhow::Error::msg)
+        .context("failed to initialize Executor Monitor client")?;
+    spawn_monitor_diagnostics(monitor.clone());
     let signer = Arc::new(SigningKey::from_file(&config.wallet_path)?);
     let transport = RpcTransport::new(config.rpc_url.clone(), config.rpc_timeout)?;
     let (lookup_table, blockhash_receiver) = initialize_runtime(&config, &transport).await?;
@@ -141,6 +149,7 @@ async fn run() -> Result<()> {
                 lookup_table,
                 blockhash_receiver,
                 trigger_queue,
+                monitor,
             )
             .await;
         }
@@ -151,6 +160,7 @@ async fn run() -> Result<()> {
             lookup_table,
             blockhash_receiver,
             trigger_queue,
+            monitor,
         )
         .await;
     }
@@ -200,6 +210,25 @@ fn initialize_tracing() {
         .init();
 }
 
+fn spawn_monitor_diagnostics(monitor: MonitorClient) {
+    tokio::spawn(async move {
+        let mut previous = 0;
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let dropped = monitor.dropped_events();
+            if dropped > previous {
+                tracing::warn!(
+                    monitor_dropped_events = dropped,
+                    "Executor Monitor event queue dropped operational records"
+                );
+                previous = dropped;
+            }
+        }
+    });
+}
+
 fn spawn_outcome_feedback(
     transport: RpcTransport,
     rejection_sender: mpsc::Sender<CandidateQuoteKey>,
@@ -212,6 +241,86 @@ fn spawn_outcome_feedback(
 enum MaterialAccountReadiness {
     Prepare(Box<AccountPreparer<RpcAtaBackend>>),
     CheckOnly { skip: bool },
+}
+
+#[derive(Clone)]
+struct MonitorAttemptContext {
+    trigger_id: TriggerId,
+    attempt_id: Option<AttemptId>,
+    candidate_id: arb_contracts::CandidateId,
+    target_mint: arb_contracts::Address,
+    pump_pool: arb_contracts::Address,
+    meteora_pool: arb_contracts::Address,
+    source_slot: u64,
+    valid_until_slot: u64,
+}
+
+impl MonitorAttemptContext {
+    fn begin(monitor: &MonitorClient, trigger: &ExecutionTrigger) -> Self {
+        let mut context = Self {
+            trigger_id: trigger.trigger_id,
+            attempt_id: None,
+            candidate_id: trigger.candidate.candidate_id,
+            target_mint: trigger.candidate.key.target_mint,
+            pump_pool: trigger.candidate.key.pump_pool,
+            meteora_pool: trigger.candidate.key.meteora_pool,
+            source_slot: trigger.candidate.snapshot.source_slot,
+            valid_until_slot: trigger.valid_until_slot,
+        };
+        let emission = monitor.try_emit(context.payload(MonitorStage::TriggerReceived));
+        if emission.sequence != 0 {
+            context.attempt_id = Some(AttemptId(emission.sequence));
+        }
+        context
+    }
+
+    fn payload(&self, stage: MonitorStage) -> MonitorEventPayload {
+        let mut payload = MonitorEventPayload::new(stage);
+        payload.trigger_id = Some(self.trigger_id);
+        payload.attempt_id = self.attempt_id;
+        payload.candidate_id = Some(self.candidate_id);
+        payload.target_mint = Some(self.target_mint);
+        payload.pump_pool = Some(self.pump_pool);
+        payload.meteora_pool = Some(self.meteora_pool);
+        payload.source_slot = Some(self.source_slot);
+        payload.valid_until_slot = Some(self.valid_until_slot);
+        payload
+    }
+
+    fn prepared_payload(
+        &self,
+        stage: MonitorStage,
+        prepared: &PreparedTransaction,
+    ) -> MonitorEventPayload {
+        let mut payload = self.payload(stage);
+        payload.signature = Some(prepared.signature.to_string());
+        payload.blockhash_context_slot = Some(prepared.blockhash_context_slot);
+        payload.last_valid_block_height = Some(prepared.last_valid_block_height);
+        payload
+    }
+
+    fn emit(&self, monitor: &MonitorClient, stage: MonitorStage) {
+        let _ = monitor.try_emit(self.payload(stage));
+    }
+
+    fn emit_prepared(
+        &self,
+        monitor: &MonitorClient,
+        stage: MonitorStage,
+        prepared: &PreparedTransaction,
+    ) {
+        let _ = monitor.try_emit(self.prepared_payload(stage, prepared));
+    }
+}
+
+fn classify_rpc_error(error: &str) -> (MonitorErrorClass, &'static str) {
+    if error.contains("429") {
+        (MonitorErrorClass::RpcRateLimited, "rpc-rate-limited")
+    } else if error.contains("transport failed") || error.contains("timed out") {
+        (MonitorErrorClass::RpcTransport, "rpc-transport")
+    } else {
+        (MonitorErrorClass::RpcResponse, "rpc-response")
+    }
 }
 
 impl MaterialAccountReadiness {
@@ -344,6 +453,7 @@ fn build_material_transaction(
     .map_err(Into::into)
 }
 
+#[allow(clippy::too_many_lines)] // Keep the latency-sensitive stage transitions in one loop.
 async fn run_material_continuous(
     config: ExecutorConfig,
     transport: RpcTransport,
@@ -351,6 +461,7 @@ async fn run_material_continuous(
     lookup_table: Arc<AddressLookupTableAccount>,
     blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
     trigger_queue: TriggerQueue,
+    monitor: MonitorClient,
 ) -> Result<()> {
     let mut readiness =
         material_account_readiness(&config, transport.clone(), signer.clone(), None).await?;
@@ -365,6 +476,7 @@ async fn run_material_continuous(
     let (outcome_sender, _) = spawn_outcome_feedback(transport.clone(), rejection_sender);
     loop {
         let trigger = trigger_queue.pop().await;
+        let monitor_context = MonitorAttemptContext::begin(&monitor, &trigger);
         let blockhash = blockhash_receiver.borrow().clone();
         prune_seen_triggers(&mut seen, blockhash.context_slot);
         if seen
@@ -372,6 +484,7 @@ async fn run_material_continuous(
             .is_some()
             || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
         {
+            monitor_context.emit(&monitor, MonitorStage::TriggerExpired);
             continue;
         }
         if !readiness
@@ -380,6 +493,10 @@ async fn run_material_continuous(
             .unwrap_or(false)
         {
             tracing::info!("material trigger dropped because accounts are not ready");
+            let mut payload = monitor_context.payload(MonitorStage::AccountReadinessFailed);
+            payload.error_class = Some(MonitorErrorClass::AccountReadiness);
+            payload.normalized_error = Some("account-readiness".to_owned());
+            let _ = monitor.try_emit(payload);
             continue;
         }
         tokio::time::sleep_until(next_send_at).await;
@@ -387,6 +504,7 @@ async fn run_material_continuous(
         if blockhash.fetched_at.elapsed() > config.blockhash_max_age
             || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
         {
+            monitor_context.emit(&monitor, MonitorStage::TriggerExpired);
             continue;
         }
         let candidate_quote_key = CandidateQuoteKey::from(&trigger.candidate);
@@ -403,17 +521,28 @@ async fn run_material_continuous(
             Ok(prepared) => prepared,
             Err(error) => {
                 tracing::warn!(error = %error, "material trigger transaction build failed");
+                let mut payload = monitor_context.payload(MonitorStage::BuildFailed);
+                payload.error_class = Some(MonitorErrorClass::Build);
+                payload.normalized_error = Some("build".to_owned());
+                let _ = monitor.try_emit(payload);
                 continue;
             }
         };
+        monitor_context.emit_prepared(&monitor, MonitorStage::BuildSucceeded, &prepared);
         match config.submission_mode {
             SubmissionMode::Simulate => {
                 next_send_at = Instant::now() + config.interval;
                 if config.one_shot {
-                    log_simulation(&transport, &prepared).await;
+                    monitored_simulation(&transport, &prepared, &monitor, &monitor_context).await;
                     return Ok(());
                 }
-                spawn_simulation(transport.clone(), prepared, semaphore.clone());
+                spawn_monitored_simulation(
+                    transport.clone(),
+                    prepared,
+                    semaphore.clone(),
+                    monitor.clone(),
+                    monitor_context,
+                );
             }
             SubmissionMode::LocalBuild { .. } => log_dry_run(&prepared),
             SubmissionMode::Send => {
@@ -428,14 +557,31 @@ async fn run_material_continuous(
                 next_send_at = Instant::now() + config.interval;
                 let transport = transport.clone();
                 let outcome_sender = outcome_sender.clone();
+                let monitor = monitor.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    monitor_context.emit_prepared(
+                        &monitor,
+                        MonitorStage::BroadcastSubmitted,
+                        &prepared,
+                    );
                     match transport.broadcast(&prepared).await {
                         Ok(signature) => {
                             tracing::info!(%signature, %trigger_id, "material-event transaction broadcast acknowledged");
+                            monitor_context.emit_prepared(
+                                &monitor,
+                                MonitorStage::BroadcastAcknowledged,
+                                &prepared,
+                            );
                         }
                         Err(error) => {
                             tracing::warn!(%trigger_id, error = %error, "material-event transaction broadcast failed");
+                            let mut payload = monitor_context
+                                .prepared_payload(MonitorStage::BroadcastUncertain, &prepared);
+                            let (class, label) = classify_rpc_error(&error.to_string());
+                            payload.error_class = Some(class);
+                            payload.normalized_error = Some(label.to_owned());
+                            let _ = monitor.try_emit(payload);
                         }
                     }
                     let _ = outcome_sender
@@ -459,6 +605,7 @@ async fn run_material_smoke(
     lookup_table: Arc<AddressLookupTableAccount>,
     blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
     trigger_queue: TriggerQueue,
+    monitor: MonitorClient,
 ) -> Result<()> {
     let mut readiness = material_account_readiness(
         &config,
@@ -484,6 +631,7 @@ async fn run_material_smoke(
         let Ok(trigger) = tokio::time::timeout_at(stop_at, trigger_queue.pop()).await else {
             break;
         };
+        let monitor_context = MonitorAttemptContext::begin(&monitor, &trigger);
         let blockhash = blockhash_receiver.borrow().clone();
         prune_seen_triggers(&mut seen, blockhash.context_slot);
         if seen
@@ -491,6 +639,7 @@ async fn run_material_smoke(
             .is_some()
             || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
         {
+            monitor_context.emit(&monitor, MonitorStage::TriggerExpired);
             continue;
         }
         if !readiness
@@ -498,6 +647,10 @@ async fn run_material_smoke(
             .await
             .unwrap_or(false)
         {
+            let mut payload = monitor_context.payload(MonitorStage::AccountReadinessFailed);
+            payload.error_class = Some(MonitorErrorClass::AccountReadiness);
+            payload.normalized_error = Some("account-readiness".to_owned());
+            let _ = monitor.try_emit(payload);
             continue;
         }
         if tokio::time::timeout_at(stop_at, tokio::time::sleep_until(next_send_at))
@@ -510,6 +663,7 @@ async fn run_material_smoke(
         if blockhash.fetched_at.elapsed() > config.blockhash_max_age
             || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
         {
+            monitor_context.emit(&monitor, MonitorStage::TriggerExpired);
             continue;
         }
         let candidate_quote_key = CandidateQuoteKey::from(&trigger.candidate);
@@ -526,9 +680,14 @@ async fn run_material_smoke(
             Ok(prepared) => prepared,
             Err(error) => {
                 tracing::warn!(error = %error, "material smoke transaction build failed");
+                let mut payload = monitor_context.payload(MonitorStage::BuildFailed);
+                payload.error_class = Some(MonitorErrorClass::Build);
+                payload.normalized_error = Some("build".to_owned());
+                let _ = monitor.try_emit(payload);
                 continue;
             }
         };
+        monitor_context.emit_prepared(&monitor, MonitorStage::BuildSucceeded, &prepared);
         let Ok(permit) = semaphore.clone().try_acquire_owned() else {
             tracing::info!("material smoke trigger dropped because sender is at capacity");
             continue;
@@ -540,14 +699,35 @@ async fn run_material_smoke(
         attempted = attempted.saturating_add(1);
         let transport = transport.clone();
         let outcome_sender = outcome_sender.clone();
+        let monitor = monitor.clone();
         broadcasts.spawn(async move {
             let _permit = permit;
+            monitor_context.emit_prepared(&monitor, MonitorStage::BroadcastSubmitted, &prepared);
+            let rpc_acknowledged = match transport.broadcast(&prepared).await {
+                Ok(_) => {
+                    monitor_context.emit_prepared(
+                        &monitor,
+                        MonitorStage::BroadcastAcknowledged,
+                        &prepared,
+                    );
+                    true
+                }
+                Err(error) => {
+                    let mut payload = monitor_context
+                        .prepared_payload(MonitorStage::BroadcastUncertain, &prepared);
+                    let (class, label) = classify_rpc_error(&error.to_string());
+                    payload.error_class = Some(class);
+                    payload.normalized_error = Some(label.to_owned());
+                    let _ = monitor.try_emit(payload);
+                    false
+                }
+            };
             let attempt = SmokeAttempt {
                 sequence: attempted,
                 trigger_id: Some(trigger_id),
                 signature: prepared.signature,
                 last_valid_block_height: prepared.last_valid_block_height,
-                rpc_acknowledged: transport.broadcast(&prepared).await.is_ok(),
+                rpc_acknowledged,
             };
             let _ = outcome_sender
                 .send(MonitoredAttempt::from_prepared(
@@ -1280,6 +1460,69 @@ fn spawn_simulation(
         let _permit = permit;
         log_simulation(&transport, &prepared).await;
     });
+}
+
+fn spawn_monitored_simulation(
+    transport: RpcTransport,
+    prepared: PreparedTransaction,
+    semaphore: Arc<Semaphore>,
+    monitor: MonitorClient,
+    context: MonitorAttemptContext,
+) {
+    let Ok(permit) = semaphore.try_acquire_owned() else {
+        let mut payload = context.payload(MonitorStage::SimulationRpcFailed);
+        payload.error_class = Some(MonitorErrorClass::SenderCapacity);
+        payload.normalized_error = Some("sender-capacity".to_owned());
+        let _ = monitor.try_emit(payload);
+        tracing::warn!("simulation skipped because the in-flight limit is full");
+        return;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        monitored_simulation(&transport, &prepared, &monitor, &context).await;
+    });
+}
+
+async fn monitored_simulation(
+    transport: &RpcTransport,
+    prepared: &PreparedTransaction,
+    monitor: &MonitorClient,
+    context: &MonitorAttemptContext,
+) {
+    match transport.simulate(prepared).await {
+        Ok(outcome) if outcome.program_error.is_none() => {
+            tracing::info!(
+                units_consumed = ?outcome.units_consumed,
+                "transaction simulation succeeded"
+            );
+            let mut payload = context.prepared_payload(MonitorStage::SimulationSucceeded, prepared);
+            payload.compute_units_consumed = outcome.units_consumed;
+            let _ = monitor.try_emit(payload);
+        }
+        Ok(outcome) => {
+            tracing::info!(
+                units_consumed = ?outcome.units_consumed,
+                program_error = ?outcome.program_error.as_deref(),
+                "transaction simulation completed with program rollback"
+            );
+            let mut payload = context.prepared_payload(MonitorStage::SimulationReverted, prepared);
+            payload.compute_units_consumed = outcome.units_consumed;
+            payload.error_class = Some(MonitorErrorClass::ProgramRollback);
+            payload.normalized_error = outcome
+                .program_error
+                .as_deref()
+                .map(classify_transaction_failure);
+            let _ = monitor.try_emit(payload);
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "transaction simulation RPC failed");
+            let mut payload = context.prepared_payload(MonitorStage::SimulationRpcFailed, prepared);
+            let (class, label) = classify_rpc_error(&error.to_string());
+            payload.error_class = Some(class);
+            payload.normalized_error = Some(label.to_owned());
+            let _ = monitor.try_emit(payload);
+        }
+    }
 }
 
 async fn log_simulation(transport: &RpcTransport, prepared: &PreparedTransaction) {

@@ -40,11 +40,13 @@ pub enum SignatureOutcome {
     Failed(String),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LandedTransaction {
+    pub landed_slot: u64,
     pub succeeded: bool,
     pub units_consumed: Option<u64>,
     pub fee_lamports: Option<u64>,
+    pub program_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -258,6 +260,38 @@ impl RpcTransport {
         parse_landed_transaction(&result)
     }
 
+    /// Finds the canonical transaction position inside a landed slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for RPC failures or malformed block signature data.
+    pub async fn transaction_index(
+        &self,
+        landed_slot: u64,
+        signature: &Signature,
+    ) -> Result<Option<u32>> {
+        let result = self
+            .call(
+                "getBlock",
+                json!([landed_slot, {
+                    "commitment":"confirmed",
+                    "transactionDetails":"signatures",
+                    "rewards":false,
+                    "maxSupportedTransactionVersion":0
+                }]),
+            )
+            .await?;
+        let signatures = result
+            .get("signatures")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("getBlock signatures are malformed"))?;
+        signatures
+            .iter()
+            .position(|value| value.as_str() == Some(&signature.to_string()))
+            .map(|index| u32::try_from(index).context("transaction index exceeds u32"))
+            .transpose()
+    }
+
     /// Simulates an already signed transaction against current RPC state without
     /// broadcasting or committing any account changes.
     ///
@@ -416,9 +450,14 @@ fn parse_landed_transaction(result: &Value) -> Result<Option<LandedTransaction>>
         .get("err")
         .ok_or_else(|| anyhow!("getTransaction metadata is missing execution status"))?;
     Ok(Some(LandedTransaction {
+        landed_slot: result
+            .get("slot")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("getTransaction slot is missing"))?,
         succeeded: error.is_null(),
         units_consumed: meta.get("computeUnitsConsumed").and_then(Value::as_u64),
         fee_lamports: meta.get("fee").and_then(Value::as_u64),
+        program_error: (!error.is_null()).then(|| error.to_string()),
     }))
 }
 
@@ -533,9 +572,11 @@ mod tests {
         assert_eq!(
             parse_landed_transaction(&result).unwrap(),
             Some(LandedTransaction {
+                landed_slot: 10,
                 succeeded: true,
                 units_consumed: Some(217_595),
                 fee_lamports: Some(5_900),
+                program_error: None,
             })
         );
     }

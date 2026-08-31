@@ -1,0 +1,414 @@
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    thread,
+};
+
+use anyhow::{Context, Result};
+use arb_contracts::{MonitorEvent, MonitorProducer};
+use rusqlite::{params, Connection, Transaction};
+use tokio::sync::{mpsc, oneshot};
+
+const MAX_BATCH: usize = 100;
+
+pub struct WriteRequest {
+    pub event: MonitorEvent,
+    pub acknowledgement: oneshot::Sender<Result<(), String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingAttempt {
+    pub trigger_id: Option<arb_contracts::TriggerId>,
+    pub attempt_id: Option<arb_contracts::AttemptId>,
+    pub candidate_id: Option<arb_contracts::CandidateId>,
+    pub target_mint: Option<arb_contracts::Address>,
+    pub pump_pool: Option<arb_contracts::Address>,
+    pub meteora_pool: Option<arb_contracts::Address>,
+    pub signature: String,
+    pub last_valid_block_height: u64,
+}
+
+pub fn initialize(path: &Path, retention_days: u64) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        let created = !parent.exists();
+        fs::create_dir_all(parent).context("failed to create Monitor state directory")?;
+        if created {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .context("failed to secure Monitor state directory")?;
+        }
+    }
+    let connection = open(path)?;
+    connection.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
+        CREATE TABLE IF NOT EXISTS runs (
+            producer TEXT NOT NULL,
+            boot_id BLOB NOT NULL,
+            first_observed_at_ms INTEGER NOT NULL,
+            last_observed_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (producer, boot_id)
+        );
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            schema_version INTEGER NOT NULL,
+            producer TEXT NOT NULL,
+            boot_id BLOB NOT NULL,
+            sequence INTEGER NOT NULL,
+            observed_at_ms INTEGER NOT NULL,
+            stage TEXT NOT NULL,
+            trigger_id TEXT,
+            attempt_id INTEGER,
+            attempt_key TEXT,
+            candidate_id TEXT,
+            target_mint TEXT,
+            pump_pool TEXT,
+            meteora_pool TEXT,
+            signature TEXT,
+            source_slot INTEGER,
+            valid_until_slot INTEGER,
+            blockhash_context_slot INTEGER,
+            last_valid_block_height INTEGER,
+            landed_slot INTEGER,
+            transaction_index INTEGER,
+            compute_units INTEGER,
+            fee_lamports INTEGER,
+            error_class TEXT,
+            normalized_error TEXT,
+            UNIQUE (producer, boot_id, sequence)
+        );
+        CREATE INDEX IF NOT EXISTS events_observed_idx ON events(observed_at_ms);
+        CREATE INDEX IF NOT EXISTS events_signature_idx ON events(signature);
+        CREATE INDEX IF NOT EXISTS events_trigger_idx ON events(trigger_id);
+        CREATE TABLE IF NOT EXISTS attempts (
+            attempt_key TEXT PRIMARY KEY,
+            trigger_id TEXT,
+            attempt_id INTEGER,
+            candidate_id TEXT,
+            target_mint TEXT,
+            pump_pool TEXT,
+            meteora_pool TEXT,
+            signature TEXT,
+            first_observed_at_ms INTEGER NOT NULL,
+            latest_observed_at_ms INTEGER NOT NULL,
+            latest_stage TEXT NOT NULL,
+            source_slot INTEGER,
+            valid_until_slot INTEGER,
+            blockhash_context_slot INTEGER,
+            last_valid_block_height INTEGER,
+            landed_slot INTEGER,
+            transaction_index INTEGER,
+            compute_units INTEGER,
+            fee_lamports INTEGER,
+            error_class TEXT,
+            normalized_error TEXT,
+            terminal INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS attempts_observed_idx ON attempts(first_observed_at_ms);
+        CREATE INDEX IF NOT EXISTS attempts_signature_idx ON attempts(signature);
+        ",
+    )?;
+    let cutoff = unix_ms()?.saturating_sub(retention_days.saturating_mul(86_400_000));
+    connection.execute(
+        "DELETE FROM events WHERE observed_at_ms < ?1",
+        params![to_i64(cutoff)?],
+    )?;
+    connection.execute(
+        "DELETE FROM attempts WHERE latest_observed_at_ms < ?1 AND terminal = 1",
+        params![to_i64(cutoff)?],
+    )?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .context("failed to secure Monitor database")?;
+    Ok(())
+}
+
+pub fn spawn_writer(path: PathBuf, capacity: usize) -> Result<mpsc::Sender<WriteRequest>> {
+    let (sender, mut receiver) = mpsc::channel::<WriteRequest>(capacity);
+    thread::Builder::new()
+        .name("monitor-sqlite-writer".to_owned())
+        .spawn(move || {
+            let Ok(mut connection) = open(&path) else {
+                while let Some(request) = receiver.blocking_recv() {
+                    let _ = request
+                        .acknowledgement
+                        .send(Err("Monitor database unavailable".to_owned()));
+                }
+                return;
+            };
+            while let Some(first) = receiver.blocking_recv() {
+                let mut batch = Vec::with_capacity(MAX_BATCH);
+                batch.push(first);
+                while batch.len() < MAX_BATCH {
+                    match receiver.try_recv() {
+                        Ok(request) => batch.push(request),
+                        Err(_) => break,
+                    }
+                }
+                let result = write_batch(&mut connection, &batch)
+                    .map_err(|_| "Monitor database write failed".to_owned());
+                for request in batch {
+                    let _ = request.acknowledgement.send(result.clone());
+                }
+            }
+        })
+        .context("failed to start Monitor SQLite writer")?;
+    Ok(sender)
+}
+
+pub async fn persist(
+    sender: &mpsc::Sender<WriteRequest>,
+    event: MonitorEvent,
+) -> Result<(), String> {
+    let (acknowledgement, receiver) = oneshot::channel();
+    sender
+        .send(WriteRequest {
+            event,
+            acknowledgement,
+        })
+        .await
+        .map_err(|_| "Monitor writer stopped".to_owned())?;
+    receiver
+        .await
+        .map_err(|_| "Monitor writer acknowledgement dropped".to_owned())?
+}
+
+pub fn pending_attempts(path: &Path) -> Result<Vec<PendingAttempt>> {
+    let connection = open(path)?;
+    let mut statement = connection.prepare(
+        "SELECT trigger_id, attempt_id, candidate_id, target_mint, pump_pool, meteora_pool, signature, last_valid_block_height FROM attempts WHERE terminal = 0 AND signature IS NOT NULL AND last_valid_block_height IS NOT NULL AND latest_stage IN ('broadcast-submitted','broadcast-acknowledged','broadcast-uncertain') ORDER BY first_observed_at_ms LIMIT 256",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(PendingAttempt {
+            trigger_id: decode_trigger(row.get::<_, Option<String>>(0)?),
+            attempt_id: row.get::<_, Option<u64>>(1)?.map(arb_contracts::AttemptId),
+            candidate_id: decode_candidate(row.get::<_, Option<String>>(2)?),
+            target_mint: decode_address(row.get::<_, Option<String>>(3)?),
+            pump_pool: decode_address(row.get::<_, Option<String>>(4)?),
+            meteora_pool: decode_address(row.get::<_, Option<String>>(5)?),
+            signature: row.get(6)?,
+            last_valid_block_height: row.get(7)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
+fn open(path: &Path) -> Result<Connection> {
+    let connection = Connection::open(path).context("failed to open Monitor database")?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(connection)
+}
+
+fn write_batch(connection: &mut Connection, batch: &[WriteRequest]) -> Result<()> {
+    let transaction = connection.transaction()?;
+    for request in batch {
+        insert_event(&transaction, &request.event)?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<()> {
+    event.validate().context("invalid Monitor event")?;
+    let producer = producer_name(event.producer);
+    transaction.execute(
+        "INSERT INTO runs(producer, boot_id, first_observed_at_ms, last_observed_at_ms) VALUES(?1,?2,?3,?3) ON CONFLICT(producer,boot_id) DO UPDATE SET last_observed_at_ms=MAX(last_observed_at_ms,excluded.last_observed_at_ms)",
+        params![producer, event.boot_id.as_slice(), to_i64(event.observed_at_unix_ms)?],
+    )?;
+    let payload = &event.payload;
+    let trigger_id = payload
+        .trigger_id
+        .map(|id| bs58::encode(id.0).into_string());
+    let candidate_id = payload
+        .candidate_id
+        .map(|id| bs58::encode(id.0).into_string());
+    let computed_attempt_key = attempt_key(event, trigger_id.as_deref());
+    let inserted = transaction.execute(
+        "INSERT OR IGNORE INTO events(schema_version,producer,boot_id,sequence,observed_at_ms,stage,trigger_id,attempt_id,attempt_key,candidate_id,target_mint,pump_pool,meteora_pool,signature,source_slot,valid_until_slot,blockhash_context_slot,last_valid_block_height,landed_slot,transaction_index,compute_units,fee_lamports,error_class,normalized_error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+        params![
+            event.schema_version,
+            producer,
+            event.boot_id.as_slice(),
+            to_i64(event.sequence)?,
+            to_i64(event.observed_at_unix_ms)?,
+            payload.stage.as_str(),
+            trigger_id,
+            payload.attempt_id.map(|id| id.0),
+            computed_attempt_key,
+            candidate_id,
+            payload.target_mint.map(|value| value.to_string()),
+            payload.pump_pool.map(|value| value.to_string()),
+            payload.meteora_pool.map(|value| value.to_string()),
+            payload.signature,
+            payload.source_slot,
+            payload.valid_until_slot,
+            payload.blockhash_context_slot,
+            payload.last_valid_block_height,
+            payload.landed_slot,
+            payload.transaction_index,
+            payload.compute_units_consumed,
+            payload.total_fee_lamports,
+            payload.error_class.map(arb_contracts::MonitorErrorClass::as_str),
+            payload.normalized_error,
+        ],
+    )?;
+    if inserted == 0 {
+        return Ok(());
+    }
+    let Some(attempt_key) = computed_attempt_key else {
+        return Ok(());
+    };
+    transaction.execute(
+        "INSERT INTO attempts(attempt_key,trigger_id,attempt_id,candidate_id,target_mint,pump_pool,meteora_pool,signature,first_observed_at_ms,latest_observed_at_ms,latest_stage,source_slot,valid_until_slot,blockhash_context_slot,last_valid_block_height,landed_slot,transaction_index,compute_units,fee_lamports,error_class,normalized_error,terminal) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21) ON CONFLICT(attempt_key) DO UPDATE SET trigger_id=COALESCE(excluded.trigger_id,trigger_id),attempt_id=COALESCE(excluded.attempt_id,attempt_id),candidate_id=COALESCE(excluded.candidate_id,candidate_id),target_mint=COALESCE(excluded.target_mint,target_mint),pump_pool=COALESCE(excluded.pump_pool,pump_pool),meteora_pool=COALESCE(excluded.meteora_pool,meteora_pool),signature=COALESCE(excluded.signature,signature),latest_observed_at_ms=MAX(latest_observed_at_ms,excluded.latest_observed_at_ms),latest_stage=CASE WHEN excluded.latest_observed_at_ms>=latest_observed_at_ms THEN excluded.latest_stage ELSE latest_stage END,source_slot=COALESCE(excluded.source_slot,source_slot),valid_until_slot=COALESCE(excluded.valid_until_slot,valid_until_slot),blockhash_context_slot=COALESCE(excluded.blockhash_context_slot,blockhash_context_slot),last_valid_block_height=COALESCE(excluded.last_valid_block_height,last_valid_block_height),landed_slot=COALESCE(excluded.landed_slot,landed_slot),transaction_index=COALESCE(excluded.transaction_index,transaction_index),compute_units=COALESCE(excluded.compute_units,compute_units),fee_lamports=COALESCE(excluded.fee_lamports,fee_lamports),error_class=COALESCE(excluded.error_class,error_class),normalized_error=COALESCE(excluded.normalized_error,normalized_error),terminal=MAX(terminal,excluded.terminal)",
+        params![
+            attempt_key,
+            trigger_id,
+            payload.attempt_id.map(|id| id.0),
+            candidate_id,
+            payload.target_mint.map(|value| value.to_string()),
+            payload.pump_pool.map(|value| value.to_string()),
+            payload.meteora_pool.map(|value| value.to_string()),
+            payload.signature,
+            to_i64(event.observed_at_unix_ms)?,
+            payload.stage.as_str(),
+            payload.source_slot,
+            payload.valid_until_slot,
+            payload.blockhash_context_slot,
+            payload.last_valid_block_height,
+            payload.landed_slot,
+            payload.transaction_index,
+            payload.compute_units_consumed,
+            payload.total_fee_lamports,
+            payload.error_class.map(arb_contracts::MonitorErrorClass::as_str),
+            payload.normalized_error,
+            i64::from(payload.stage.is_terminal()),
+        ],
+    )?;
+    Ok(())
+}
+
+fn producer_name(producer: MonitorProducer) -> &'static str {
+    match producer {
+        MonitorProducer::Searcher => "searcher",
+        MonitorProducer::ExecutorClient => "executor-client",
+        MonitorProducer::Monitor => "monitor",
+    }
+}
+
+fn attempt_key(event: &MonitorEvent, trigger_id: Option<&str>) -> Option<String> {
+    if let Some(trigger_id) = trigger_id {
+        return Some(format!("trigger:{trigger_id}"));
+    }
+    if let Some(signature) = event.payload.signature.as_deref() {
+        return Some(format!("signature:{signature}"));
+    }
+    event.payload.attempt_id.map(|attempt_id| {
+        format!(
+            "{}:{}:{}",
+            producer_name(event.producer),
+            hex(&event.boot_id),
+            attempt_id.0
+        )
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        output.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    output
+}
+
+fn decode_trigger(value: Option<String>) -> Option<arb_contracts::TriggerId> {
+    value
+        .and_then(|value| bs58::decode(value).into_vec().ok())
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(arb_contracts::TriggerId)
+}
+
+fn decode_candidate(value: Option<String>) -> Option<arb_contracts::CandidateId> {
+    value
+        .and_then(|value| bs58::decode(value).into_vec().ok())
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(arb_contracts::CandidateId)
+}
+
+fn decode_address(value: Option<String>) -> Option<arb_contracts::Address> {
+    value.and_then(|value| value.parse().ok())
+}
+
+fn unix_ms() -> Result<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock is before Unix epoch")?
+        .as_millis()
+        .try_into()
+        .context("Unix timestamp exceeds u64")
+}
+
+fn to_i64(value: u64) -> Result<i64> {
+    value
+        .try_into()
+        .context("value exceeds SQLite integer range")
+}
+
+#[cfg(test)]
+mod tests {
+    use arb_contracts::{MonitorEventPayload, MonitorStage, CURRENT_MONITOR_SCHEMA_VERSION};
+
+    use super::*;
+
+    fn event(sequence: u64, stage: MonitorStage) -> MonitorEvent {
+        let mut payload = MonitorEventPayload::new(stage);
+        payload.trigger_id = Some(arb_contracts::TriggerId([3; 32]));
+        payload.signature = stage.is_terminal().then(|| "public-signature".to_owned());
+        MonitorEvent {
+            schema_version: CURRENT_MONITOR_SCHEMA_VERSION,
+            producer: MonitorProducer::ExecutorClient,
+            boot_id: [4; 16],
+            sequence,
+            observed_at_unix_ms: 1_000 + sequence,
+            payload,
+        }
+    }
+
+    #[test]
+    fn duplicate_events_are_idempotent_and_terminal_state_is_replayable() {
+        let path = std::env::temp_dir().join(format!(
+            "sol-arb-monitor-store-{}-{}.sqlite3",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        initialize(&path, 14).unwrap();
+        let mut connection = open(&path).unwrap();
+        let first = WriteRequest {
+            event: event(1, MonitorStage::TriggerReceived),
+            acknowledgement: oneshot::channel().0,
+        };
+        write_batch(&mut connection, std::slice::from_ref(&first)).unwrap();
+        write_batch(&mut connection, std::slice::from_ref(&first)).unwrap();
+        let terminal = WriteRequest {
+            event: event(2, MonitorStage::SimulationSucceeded),
+            acknowledgement: oneshot::channel().0,
+        };
+        write_batch(&mut connection, &[terminal]).unwrap();
+        let event_count: u64 = connection
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        let stage: String = connection
+            .query_row("SELECT latest_stage FROM attempts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(event_count, 2);
+        assert_eq!(stage, "simulation-succeeded");
+        drop(connection);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+}

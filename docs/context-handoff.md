@@ -174,7 +174,12 @@ compilation, signing, absolute-cadence scheduling, bounded non-confirming
 broadcast, and account-readiness checks.
 Live sending remains disabled by default.
 
-The independent outcome monitor remains a subsequent implementation gate.
+The independent outcome monitor is implemented for the default Material Event
+path. Searcher and Executor enqueue versioned public lifecycle events without
+waiting; a background worker delivers them over a private Unix socket to a
+single SQLite WAL writer. The Monitor separately resolves submitted signatures
+to landed, reverted, or expired states and exposes replay-oriented CLI queries.
+It does not select opportunities, sign, broadcast, or retry transactions.
 Automatic ATA preparation is available as a separately authorized Executor
 Client control plane with a persistent, bounded target-account cache; it
 remains disabled by default. The repository-owned, fail-closed Surfpool E2E

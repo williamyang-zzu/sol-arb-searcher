@@ -12,9 +12,10 @@ use arb_candidate_feed::{
 };
 use arb_contracts::{Address, CandidateKey};
 use arb_contracts::{
-    CandidateUpdate, ExecutionTrigger, SnapshotRef, TriggerEnvelope, TriggerId, TriggerVenue,
-    CURRENT_TRIGGER_SCHEMA_VERSION,
+    CandidateUpdate, ExecutionTrigger, MonitorEventPayload, MonitorProducer, MonitorStage,
+    SnapshotRef, TriggerEnvelope, TriggerId, TriggerVenue, CURRENT_TRIGGER_SCHEMA_VERSION,
 };
+use arb_monitor_client::MonitorClient;
 use arb_protocol_adapters::{meteora, pump};
 use arb_trigger_feed::{pb::trigger_feed_server::TriggerFeedServer, server::TriggerFeedService};
 use sol_arb_searcher::{
@@ -103,6 +104,7 @@ struct MaterialRuntime {
     capacity: usize,
     event_ttl: Duration,
     diagnostics: MaterialDiagnostics,
+    monitor: MonitorClient,
 }
 
 impl MaterialRuntime {
@@ -123,7 +125,13 @@ impl MaterialRuntime {
             capacity,
             event_ttl,
             diagnostics: MaterialDiagnostics::default(),
+            monitor: MonitorClient::disabled(),
         }
+    }
+
+    fn with_monitor(mut self, monitor: MonitorClient) -> Self {
+        self.monitor = monitor;
+        self
     }
 
     fn enqueue(&mut self, selection: MaterialRouteSelection, signal: MaterialSignal) {
@@ -327,6 +335,9 @@ async fn main() -> Result<()> {
         .compact()
         .init();
     let config = SearcherConfig::from_env()?;
+    let monitor = MonitorClient::from_env(MonitorProducer::Searcher)
+        .map_err(anyhow::Error::msg)
+        .context("failed to initialize Searcher Monitor client")?;
     let checkpoint_store = CheckpointStore::new(config.checkpoint_path.clone());
     let loaded_checkpoint = match checkpoint_store.load().await {
         CheckpointLoad::Absent => None,
@@ -451,7 +462,8 @@ async fn main() -> Result<()> {
         epoch,
         config.trigger_feed_capacity,
         config.material_event.ttl,
-    );
+    )
+    .with_monitor(monitor);
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
     let (support_refresh_sender, mut support_refresh_receiver) = mpsc::channel(1);
     let (materialization_sender, mut materialization_receiver) =
@@ -1292,6 +1304,7 @@ async fn main() -> Result<()> {
                     material_route_changed = material_runtime.diagnostics.route_changed,
                     material_triggers_published = material_runtime.diagnostics.published,
                     material_trigger_no_subscriber = material_runtime.diagnostics.no_subscriber,
+                    monitor_dropped_events = material_runtime.monitor.dropped_events(),
                     "searcher candidate pipeline has no publishable candidate"
                 );
             } else {
@@ -1322,6 +1335,7 @@ async fn main() -> Result<()> {
                     zero_tvl_filter_events = materialization_diagnostics.zero_tvl_filter_events,
                     zero_tvl_pools_filtered = materialization_diagnostics.zero_tvl_pools_filtered,
                     materialization_failures_by_class = ?materialization_diagnostics.failures_by_class,
+                    monitor_dropped_events = material_runtime.monitor.dropped_events(),
                     "searcher candidate pipeline ready"
                 );
             }
@@ -1546,8 +1560,17 @@ fn publish_ready_material_triggers(
                 candidate,
             },
         };
+        let mut monitor_payload = MonitorEventPayload::new(MonitorStage::TriggerPublished);
+        monitor_payload.trigger_id = Some(envelope.trigger.trigger_id);
+        monitor_payload.candidate_id = Some(envelope.trigger.candidate.candidate_id);
+        monitor_payload.target_mint = Some(envelope.trigger.candidate.key.target_mint);
+        monitor_payload.pump_pool = Some(envelope.trigger.candidate.key.pump_pool);
+        monitor_payload.meteora_pool = Some(envelope.trigger.candidate.key.meteora_pool);
+        monitor_payload.source_slot = Some(envelope.trigger.candidate.snapshot.source_slot);
+        monitor_payload.valid_until_slot = Some(envelope.trigger.valid_until_slot);
         if runtime.sender.send(envelope).is_ok() {
             runtime.diagnostics.published = runtime.diagnostics.published.saturating_add(1);
+            let _ = runtime.monitor.try_emit(monitor_payload);
         } else {
             runtime.diagnostics.no_subscriber = runtime.diagnostics.no_subscriber.saturating_add(1);
         }

@@ -25,15 +25,18 @@ crates/
   protocol-adapters/ pinned PumpSwap, Meteora, and token decoding boundary
   executor-program-client/
                      pinned on-chain Program instruction/account construction
+  monitor-client/    non-blocking typed operational-event delivery
 ```
 
 `searcher` supplies selected token/pool-pair execution requests to
 `executor-client`. The two are separate processes even when deployed on one
 host. Their shared contract is transport-neutral so a later deployment may
 place them on separate hosts without merging their responsibilities. `monitor`
-currently defines the independent process boundary only; its RPC collector and
-persistence backend are intentionally deferred and are never placed on the
-transaction-submission critical path.
+is an independently runnable, same-host operational journal: typed events cross
+a private Unix socket, one writer batches them into SQLite WAL, and a separate
+collector resolves public signatures to landed, reverted, or expired terminal
+states. Searcher and Executor perform no socket, RPC, serialization, or disk I/O
+on their hot-path task.
 
 Each crate has a local `AGENTS.md` describing its scope, forbidden coupling,
 deferred choices, and minimum verification requirements.
@@ -77,6 +80,11 @@ deferred choices, and minimum verification requirements.
 5. Each attempt uses a fresh cached blockhash, the pre-created reusable ALT,
    compute-budget instructions, and the pinned executor ABI. Broadcast runs in
    a bounded background task and never waits for the preceding confirmation.
+6. When explicitly enabled, Searcher and Executor copy only bounded public
+   lifecycle events into an in-process `try_send` queue. A background delivery
+   worker retries the local Unix socket until SQLite commit acknowledgement.
+   The Monitor journal supports deterministic replay and post-run queries while
+   never selecting, signing, broadcasting, or retrying a transaction.
 
 Searcher emits a throttled, address-free
 diagnostic snapshot every minute. The same low-frequency pass reconciles the
@@ -122,6 +130,10 @@ acknowledgement, redacted error classes, CU, fees, and terminal states. The
 default continuous mode does not apply these per-run limits; the global
 50-target-ATA safety cap still applies. Smoke mode and one-shot simulation are
 mutually exclusive.
+
+For same-host service installation, data retention, health checks and replay
+commands, see [Monitor operations](docs/monitor-operations.md). The Monitor is
+disabled by default; enabling it does not enable transaction sending.
 
 The sibling executor repository's TypeScript mainnet smoke sender was used only
 as an auxiliary parity reference for compute-budget ordering, v0/ALT handling,

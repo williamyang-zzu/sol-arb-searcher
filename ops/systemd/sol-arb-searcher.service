@@ -1,0 +1,26 @@
+[Unit]
+Description=Solana arbitrage searcher
+After=network-online.target sol-arb-monitor.service
+Wants=network-online.target
+Requires=sol-arb-monitor.service
+
+[Service]
+Type=simple
+User=solarb
+Group=solarb
+WorkingDirectory=/opt/sol-arb-searcher
+EnvironmentFile=/etc/sol-arb-searcher/runtime.env
+ExecStart=/opt/sol-arb-searcher/bin/sol-arb-searcher
+Restart=on-failure
+RestartSec=2
+StateDirectory=sol-arb-searcher
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sol-arb-searcher /run/sol-arb-monitor
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

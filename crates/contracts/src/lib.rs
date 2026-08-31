@@ -2,6 +2,7 @@
 
 pub mod execution;
 pub mod market;
+pub mod monitor;
 pub mod outcome;
 pub mod trigger;
 
@@ -10,6 +11,10 @@ pub use execution::{
     FeedPayload, MarketExecutionContext, CURRENT_SCHEMA_VERSION, MAX_CANDIDATES_PER_UPDATE,
 };
 pub use market::{Address, CandidateId, CandidateKey, SnapshotRef};
+pub use monitor::{
+    MonitorContractError, MonitorErrorClass, MonitorEvent, MonitorEventPayload, MonitorProducer,
+    MonitorStage, CURRENT_MONITOR_SCHEMA_VERSION,
+};
 pub use outcome::{AttemptId, AttemptOutcome, TerminalState};
 pub use trigger::{
     ExecutionTrigger, TriggerContractError, TriggerEnvelope, TriggerId, TriggerVenue,

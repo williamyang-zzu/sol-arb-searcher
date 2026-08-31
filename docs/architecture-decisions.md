@@ -879,6 +879,40 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   remains independently covered by read-only observation rather than a local
   transport mock.
 
+## ADR-046: Persist replayable operations through a non-blocking local Monitor
+
+- Status: accepted
+- Decision: Searcher and Executor Client emit only versioned, bounded public
+  lifecycle events through an in-process `try_send` queue. Serialization,
+  reconnects and Unix-socket I/O run on a background worker; SQLite and RPC
+  work never execute on a transaction hot-path task.
+- Decision: the same-host Monitor owns a private Unix socket, an independently
+  bounded receive queue and one SQLite WAL writer. Events are append-only and
+  deduplicated by `(producer, boot_id, sequence)`. A query-oriented attempt row
+  is updated in the same transaction, so exact replay and fast summaries remain
+  consistent after restarts or duplicate delivery.
+- Decision: Monitor acknowledges an event only after SQLite commit. The
+  producer worker retains and retries the current unacknowledged event after a
+  disconnect. Queue saturation is visible through a dropped-event counter but
+  never blocks Searcher or Executor.
+- Decision: broadcast-submitted signatures are independently polled until a
+  confirmed success, revert, or blockhash expiry is established. Landed slot,
+  transaction index, CU and fee are retained when RPC metadata is available.
+  Errors are stored only as bounded normalized classes; raw logs, RPC URLs,
+  wallet paths, transactions and private selection inputs are forbidden.
+- Decision: SQLite uses one writer, WAL mode, `synchronous=NORMAL`, bounded
+  batches and private filesystem permissions. This is the accepted single-host
+  backend; a multi-host deployment may replace the storage/transport without
+  changing `arb-contracts` monitor events.
+- Rationale: infrequent but valuable execution attempts must be reviewable
+  hours later without requiring an operator to watch logs. A local append-only
+  journal provides this with materially less operational complexity than a
+  network database or message broker and with negligible hot-path overhead.
+- Verification: contract round trips, unknown-schema rejection, burst enqueue,
+  bounded frame rejection, duplicate event idempotency, terminal replay,
+  SQLite permission/WAL behavior and CLI duration parsing are covered by Rust
+  tests. Mainnet broadcasting remains separately authorized.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

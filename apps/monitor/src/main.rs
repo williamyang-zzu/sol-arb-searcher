@@ -2,8 +2,117 @@
 
 mod classifier;
 mod collector;
+mod config;
 mod reporter;
+mod server;
+mod store;
 
-fn main() {
-    // Bootstrap only. Runtime wiring is intentionally deferred until review.
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use sol_arb_executor_client::broadcaster::RpcTransport;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    dotenvy::dotenv().ok();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_target(false)
+        .compact()
+        .init();
+    let mut arguments = std::env::args().skip(1);
+    match arguments.next().as_deref().unwrap_or("serve") {
+        "serve" => serve().await,
+        "summary" => reporter::summary(&config::database_path(), since(&mut arguments)?),
+        "attempts" => reporter::attempts(&config::database_path(), since(&mut arguments)?, false),
+        "successful" => reporter::attempts(&config::database_path(), since(&mut arguments)?, true),
+        "failures" => reporter::failures(&config::database_path(), since(&mut arguments)?),
+        "show" => {
+            let identity = arguments
+                .next()
+                .context("show requires a public signature, Trigger ID, or attempt key")?;
+            reporter::show(&config::database_path(), &identity)
+        }
+        _ => bail!("unknown command; use serve, summary, attempts, successful, failures, or show"),
+    }
+}
+
+async fn serve() -> Result<()> {
+    let config = config::MonitorConfig::from_env()?;
+    store::initialize(&config.database_path, config.retention_days)?;
+    let writer = store::spawn_writer(config.database_path.clone(), config.queue_capacity)?;
+    let transport = RpcTransport::new(config.rpc_url, config.rpc_timeout)?;
+    let collector_task = tokio::spawn(collector::run(
+        config.database_path.clone(),
+        writer.clone(),
+        transport,
+        config.poll_interval,
+    ));
+    tracing::info!("Monitor is ready on a private local Unix socket");
+    let result = tokio::select! {
+        result = server::serve(config.socket_path.clone(), writer) => result,
+        signal = tokio::signal::ctrl_c() => signal.context("failed to install Monitor shutdown signal"),
+    };
+    collector_task.abort();
+    server::cleanup(&config.socket_path);
+    result
+}
+
+fn since(arguments: &mut impl Iterator<Item = String>) -> Result<u64> {
+    let mut duration = Duration::from_secs(12 * 60 * 60);
+    while let Some(argument) = arguments.next() {
+        if argument != "--since" {
+            bail!("only --since <duration> is supported");
+        }
+        let value = arguments.next().context("--since requires a duration")?;
+        duration = parse_duration(&value)?;
+    }
+    Ok(now_ms()?.saturating_sub(
+        duration
+            .as_millis()
+            .try_into()
+            .context("query duration exceeds u64")?,
+    ))
+}
+
+fn parse_duration(value: &str) -> Result<Duration> {
+    let (number, multiplier) = match value.as_bytes().last().copied() {
+        Some(b'm') => (&value[..value.len() - 1], 60),
+        Some(b'h') => (&value[..value.len() - 1], 60 * 60),
+        Some(b'd') => (&value[..value.len() - 1], 24 * 60 * 60),
+        _ => bail!("duration must end in m, h, or d"),
+    };
+    let number = number
+        .parse::<u64>()
+        .context("duration number is invalid")?;
+    if number == 0 {
+        bail!("duration must be greater than zero");
+    }
+    number
+        .checked_mul(multiplier)
+        .map(Duration::from_secs)
+        .context("duration overflowed")
+}
+
+fn now_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before Unix epoch")?
+        .as_millis()
+        .try_into()
+        .context("Unix timestamp exceeds u64")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bounded_human_query_durations() {
+        assert_eq!(parse_duration("30m").unwrap(), Duration::from_secs(1_800));
+        assert_eq!(parse_duration("12h").unwrap(), Duration::from_secs(43_200));
+        assert_eq!(parse_duration("7d").unwrap(), Duration::from_secs(604_800));
+        assert!(parse_duration("0h").is_err());
+        assert!(parse_duration("12").is_err());
+    }
 }
