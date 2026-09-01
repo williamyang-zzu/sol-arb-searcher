@@ -108,12 +108,17 @@ Searcher and Executor Client use separate RPC variables so they can later run
 on different hosts. Candidate thresholds remain local configuration, not
 shared contracts or logs.
 
-Start Searcher before Executor Client:
+For manual local development with Monitor disabled, start Searcher before
+Executor Client. When `MONITOR_ENABLED=true`, start Monitor first:
 
 ```bash
+cargo run -p sol-arb-monitor -- serve
 cargo run -p sol-arb-searcher
 cargo run -p sol-arb-executor-client
 ```
+
+The systemd deployment path performs this ordering and readiness validation
+automatically; do not use the manual commands as the physical-server runbook.
 
 `EXECUTOR_SEND_ENABLED=false` is the safe default. Mainnet sending additionally
 requires the explicit acknowledgement value. The client never creates an ALT
@@ -184,6 +189,10 @@ read-only acceptance test rather than being replaced by a local mock.
 
 - [Context handoff](docs/context-handoff.md): stable system context and staged
   implementation scope.
+- [Development and testing handoff](docs/development-testing-handoff.md):
+  current runtime modes, module ownership, change-impact rules and test ladder.
+- [Remote deployment handoff](docs/remote-deployment-handoff.md): first
+  physical-server acceptance procedure and authorization boundaries.
 - [Architecture decisions](docs/architecture-decisions.md): accepted and
   deferred decisions.
 - [Executor contract](docs/executor-contract.md): client-facing Program ABI and

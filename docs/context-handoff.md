@@ -8,6 +8,9 @@ intentionally excludes private opportunity-discovery logic, pool-ranking rules,
 credentials, wallet paths, mainnet run configuration, and historical secret
 material.
 
+For the current runtime-mode matrix, module ownership, change-impact checklist,
+and exact test ladder, continue with `docs/development-testing-handoff.md`.
+
 ## System boundary
 
 The system is split into two repositories:
@@ -226,6 +229,22 @@ checkpoint schema 5 persists only the compact directory (including Meteora
 target-token X/Y orientation) and Pump global state.
 A Meteora pool whose two reserve balances are zero is excluded at pool scope,
 without excluding another viable pool for the same Token. Deterministic local
-tests and strict linting cover the new boundary; a full read-only mainnet scale
-observation remains the next operational acceptance gate. This is not permission
-to weaken account coverage or publish partially materialized state.
+tests, strict linting, subsequent read-only Yellowstone observations, bounded
+on-demand materialization, and the Material Event to Trigger Feed simulation
+boundary cover this architecture. This is not permission to weaken account
+coverage or publish partially materialized state.
+
+## Active handoff milestone: physical-server acceptance
+
+The three same-host systemd units and commented deployment/management scripts
+are checked in. Their offline fixture verifies start/status/stop ordering and
+prevents Executor startup when Searcher Feed readiness fails. They have not yet
+completed a real systemd Linux deployment acceptance.
+
+The next milestone is therefore a send-disabled physical-server deployment:
+build locked release binaries, install the three services, verify Monitor
+socket readiness, verify Searcher loopback gRPC readiness, confirm Executor
+stability, and observe the services for at least two minutes. Simulation,
+server reboot, ATA creation, and live mainnet sending are later, separately
+authorized gates. The exact remote-Codex procedure is in
+`docs/remote-deployment-handoff.md`.

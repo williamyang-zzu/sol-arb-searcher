@@ -1,5 +1,10 @@
 # Server deployment and service operations
 
+For the first physical-server acceptance with a fresh Codex session, start with
+[`remote-deployment-handoff.md`](remote-deployment-handoff.md). It records what
+has and has not been verified and keeps service deployment separate from live
+transaction authorization.
+
 This runbook deploys the three same-host processes in their required order:
 
 ```text

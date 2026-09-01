@@ -27,7 +27,8 @@ ranking rules and execution strategy.
 2. Every queue is bounded. Overflow is a continuity failure, not permission to
    drop an arbitrary update and continue publishing.
 3. Account state is ordered by `(slot, write_version)` and is authoritative for
-   the current pool snapshot. Transaction discovery is a separate deferred lane.
+   the current pool snapshot. Successful-transaction discovery uses a separate,
+   independently bounded Swap-observation lane.
 4. Slot updates drive freshness and continuity. Dead slots and unexplained
    gaps invalidate publishable state until recovery completes.
 5. Startup opens and buffers the stream before taking an RPC snapshot. The
@@ -80,10 +81,11 @@ WSS remains available only through `SEARCHER_INGESTION_TRANSPORT=wss`.
 Yellowstone normalizes account `write_version` into the existing source-order
 field, coalesces slot progress separately from the event queue, uses keepalives,
 redacts provider failures, and treats bounded-queue overflow as a gap requiring
-recovery. Program-wide transaction delivery is not placed on the state queue:
-the current ranker derives activity from authoritative pool-account writes, and
-a future transaction discovery lane must have its own route-aware bounded
-consumer before it can be enabled.
+recovery. Program-wide transaction delivery is not placed on the state queue.
+At this G1 point the ranker still derived activity from pool-account writes;
+ADR-034, ADR-037, and ADR-045 later introduced the separate bounded
+successful-Swap lane and made it the default Material Event source. This
+paragraph remains historical G1 evidence, not current runtime behavior.
 
 The Searcher package passed strict clippy plus 23 library tests and 3 probe
 tests. A bounded read-only run observed advancing slots and live account writes
@@ -93,8 +95,8 @@ wiring only; it is not G4 end-to-end or production acceptance.
 
 ### G2 — authoritative state and incremental work
 
-Use targeted account filters for pool/support state. Any future transaction
-discovery lane must be route-aware, independently bounded, and observable.
+Use targeted account filters for pool/support state. The later transaction
+discovery lane is route-aware, independently bounded, and observable.
 Move expensive work out of the stream task and avoid rescanning the full pool
 directory for each event; only affected routes become dirty.
 
@@ -346,9 +348,16 @@ pools, reads both Meteora reserve token-account balances, filters an individual
 pool only when both balances are zero, and continues evaluating the Token's
 other pools. It then reuses ADR-032's full bidirectional drift-aware coverage
 planner for the selected pool. No off-chain quote, direction, fill, or profit
-decision was introduced. Workspace tests and strict Clippy pass; full-scale
-read-only mainnet observation is still required before closing the reopened
-operational acceptance gate.
+decision was introduced.
+
+Follow-up acceptance through 2026-08-31 completed bounded read-only Yellowstone
+observations after compact cold start, exercised successful-Swap ingestion and
+on-demand route materialization, and produced bounded Feed candidates without
+restoring global execution-state hydration. Workspace tests, strict Clippy, the
+controlled Surfpool matrix, and the Material Event simulation boundary passed.
+The reopened local/read-only scale gate is therefore closed; first physical
+systemd Linux deployment remains the active operational gate. No live-send
+authority follows from this acceptance.
 
 ## Probe command
 

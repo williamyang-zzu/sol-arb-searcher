@@ -1,0 +1,279 @@
+# Development and testing handoff
+
+## Purpose
+
+This is the compact technical entry point for a fresh development or testing
+session. It summarizes the currently accepted architecture without exposing
+runtime credentials, wallet material, private thresholds, ranking weights, or
+target-selection parameters.
+
+Read it after the repository root `AGENTS.md`. Use the narrower `AGENTS.md` in
+an app, crate, test, or operations directory before changing that subtree.
+Durable rationale remains in `architecture-decisions.md`; this document does
+not replace the ADR history.
+
+## Current production-oriented path
+
+```text
+Yellowstone accounts + successful transactions + slots
+                    |
+                    v
+subscription-first snapshot/replay reconciliation
+                    |
+                    v
+compact Pump/WSOL intersection Meteora/WSOL universe
+                    |
+                    v
+deduplicated successful Swap -> Material Event detector
+                    |
+                    v
+fresh cross-venue admission signal (not a swap quote)
+                    |
+                    v
+bounded on-demand route/account-coverage materialization
+                    |
+                    v
+versioned non-durable Trigger Feed
+                    |
+                    v
+Executor freshness queue -> readiness -> v0 + reusable ALT
+                    |
+                    v
+simulate or explicitly authorized broadcast
+                    |
+                    v
+on-chain quote/direction/full-fill/profit authority
+                    |
+                    v
+independent Monitor terminal-state journal
+```
+
+Searcher never becomes the final profitability authority. It may decide that a
+public market event is worth one execution attempt and may prepare a conservative
+account superset. The Program still uses execution-time state to quote both
+supported directions, choose an eligible direction, require complete fill and
+coverage, execute both legs atomically, and enforce final WSOL profit.
+
+## Runtime mode matrix
+
+### `material-event` — accepted default
+
+- Searcher and Executor must both select the Material Event scheduling mode.
+- One deduplicated qualifying Swap may authorize at most one short-lived
+  Trigger.
+- Trigger Feed is FIFO, bounded, freshness-first, and non-durable.
+- Route preparation is on demand; the complete market universe is never fully
+  hydrated into execution state.
+- This is the path new production-oriented work should preserve and test first.
+
+### `historical-spam` — compatibility mode
+
+- Uses the retained rolling candidate/Warm Set and latest-state Candidate Feed.
+- Sends at a configured cadence while the target remains eligible.
+- Exists to reproduce earlier experiments and regression behavior.
+- It is not the default and must not silently influence Material Event semantics.
+
+### `simulate-only` — external read/simulation gate
+
+- Builds the normal transaction and calls simulation without broadcasting.
+- It still needs the selected RPC, current accounts, signer boundary, ALT, and
+  account readiness.
+- It is not equivalent to Surfpool: simulation uses the selected live RPC state,
+  while Surfpool is an isolated controlled state clone.
+
+### bounded smoke mode — explicit live-send gate
+
+- Applies explicit runtime, broadcast-count, and new-target-ATA limits.
+- Requires the existing live-send acknowledgement and separate user authority.
+- A deployment, read-only observation, or simulation request never authorizes
+  smoke mode.
+
+## State and materialization decisions
+
+- Yellowstone gRPC is the primary real-time account/transaction/slot plane.
+  HTTP RPC remains necessary for complete filtered snapshots, bounded account
+  enrichment, simulation/submission, and status queries.
+- Startup subscribes before snapshotting, buffers bounded updates, fences the
+  snapshot context, replays ordered writes, and publishes only synchronized
+  state. A checkpoint is used only when its schema, protocol pins, replay range,
+  and continuity checks all pass.
+- The checkpoint stores compact public relationship/continuity state, not
+  private ranking inputs or every route's execution accounts.
+- The complete cross-DEX universe is cheap directory state. Expensive token
+  owner, reserve, pair, bitmap, and BinArray state is loaded only for bounded
+  currently relevant routes.
+- Zero TVL is a Meteora pool-level exclusion. It must not remove another viable
+  Meteora pool for the same target mint.
+- Searcher plans BinArray **account coverage**, not an off-chain DLMM quote. It
+  supplies a conservative bidirectional/drift-aware superset so the Program can
+  use current execution-time state.
+- Four BinArrays are the current V1 strategy/account-budget cap, not a Meteora
+  protocol limit. A route that needs more fails before send; arrays must never
+  be silently truncated.
+
+## Process and crate ownership
+
+- `apps/searcher`: ingestion, recovery, compact universe, normalized Swap
+  observations, Material Event admission, bounded route preparation, feeds.
+- `apps/executor-client`: trigger intake, account readiness, ATA control plane,
+  instruction/transaction construction, signing, scheduling, simulation and
+  broadcast.
+- `apps/monitor`: independent signature status collection, SQLite journal,
+  replay and redacted reporting.
+- `crates/contracts`: versioned transport-neutral process contracts.
+- `crates/protocol-adapters`: pinned PumpSwap, Meteora and Token decoding.
+- `crates/executor-program-client`: pinned executor instruction and account
+  construction.
+- `crates/candidate-feed`: latest-state compatibility transport.
+- `crates/trigger-feed`: one-shot Material Event transport.
+- `crates/monitor-client`: non-blocking best-effort producer boundary.
+- `tests/surfpool-e2e` and `tests/surfpool`: isolated real-protocol acceptance.
+- `ops`: Linux installation, systemd lifecycle and readiness checks only.
+
+Do not move target selection into Executor Client, signing into Searcher,
+transaction retry policy into Monitor, or Program quote/profit authority into an
+off-chain adapter.
+
+## Change-impact checklist
+
+### Shared contract or feed change
+
+- Version the contract deliberately.
+- Update both producer and consumer.
+- Cover malformed, old-version, duplicate, overflow, reconnect, and freshness
+  behavior.
+- Update the corresponding ADR when semantics—not merely implementation—change.
+
+### Executor ABI change
+
+- Update `executor-version.lock` and `idl/sol_arb_executor.json` together.
+- Regenerate or re-verify `arb-executor-program-client` account and instruction
+  shapes.
+- Re-run fixed-forward, fixed-reverse, best-forward, and best-reverse controlled
+  paths plus token/cashback/error branches.
+- Never infer ABI changes from an unpinned sibling checkout.
+
+### PumpSwap or Meteora schema change
+
+- Update `protocol-versions.lock` and the matching vendored IDL together.
+- Keep byte offsets/discriminators inside `arb-protocol-adapters`.
+- Add prefix/extension, owner, direction, amount, fee, bitmap, negative-index,
+  and coverage fixtures as applicable.
+
+### Ingestion/recovery change
+
+- Preserve bounded queues and fail-closed continuity.
+- Test out-of-order writes, snapshot fence, replay eligibility, dead slots,
+  disconnects, queue overflow, filter generations, and checkpoint rejection.
+- Run a separately authorized read-only provider observation after deterministic
+  tests.
+
+### Material Event or candidate change
+
+- Keep the default path direction-neutral and one-shot.
+- Test deduplication, baseline age, material size/move gates, route mapping,
+  freshness, fee-aware admission, expiry, burst overflow and independent later
+  events for the same mint.
+- Do not turn admission into the final quote or expose private parameter values
+  in fixtures, logs, documentation, or shared contracts.
+
+### Transaction/sender change
+
+- Preserve v0 + reusable ALT, compute-budget ordering, unique new-attempt
+  identity, idempotent rebroadcast, absolute scheduling, and independent outcome
+  monitoring.
+- Test legacy SPL, supported Token-2022, cashback accounts, account readiness,
+  one/both quote-incomplete directions, no profit, rollback, expiry and uncertain
+  RPC acknowledgement.
+
+### Monitor or operations change
+
+- Monitor remains outside the transaction hot path and cannot retry a trade.
+- Preserve bounded `try_send`, redacted events, idempotent SQLite writes, commit
+  acknowledgement, and terminal-state replay.
+- Operations preserve Monitor -> Searcher -> Executor startup order and reverse
+  shutdown order. Follow `ops/AGENTS.md` and the offline orchestration test.
+
+## Test ladder
+
+### Gate 1 — deterministic local quality
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Ordinary workspace tests intentionally do not start ignored Surfpool scenarios.
+
+When TypeScript parity/orchestration code changes:
+
+```bash
+npm ci
+npm run typecheck
+```
+
+When operations code changes:
+
+```bash
+bash -n ops/scripts/deploy.sh \
+  ops/scripts/manage.sh \
+  ops/scripts/test-command-fixture.sh \
+  ops/scripts/test-manage.sh
+./ops/scripts/test-manage.sh
+```
+
+### Gate 2 — controlled real-protocol state
+
+Use the explicitly gated Surfpool harness documented in
+`tests/surfpool/README.md`. It requires an operator-prepared untracked
+configuration and hash-matched executor artifact. Codex must not read those
+values. Run all four route scenarios when ABI, account order, coverage, token
+compatibility, cashback, or transaction construction changes.
+
+### Gate 3 — read-only external data plane
+
+Use the explicitly selected Yellowstone and snapshot providers. Verify cold
+start/replay, continuity, mapped Swap flow, bounded queues, on-demand
+materialization, Feed output and redacted diagnostics without signing or
+broadcasting. Provider changes are not silent fallbacks.
+
+### Gate 4 — simulate-only
+
+Requires separate user approval and operator-prepared runtime configuration.
+Verify the Material Event -> Trigger Feed -> Executor build -> RPC simulation
+path and Monitor lifecycle without broadcast.
+
+### Gate 5 — bounded live smoke
+
+Requires explicit authorization stating network, count, input amount, direction
+mode, CU settings, signer public key and stop condition. Persist signatures and
+terminal Monitor evidence. A smoke pass is not a security audit or profitability
+guarantee.
+
+## Accepted evidence and current milestone
+
+- Deterministic Rust tests and strict Clippy cover the primary state machines,
+  protocol boundaries, account coverage, sender, Monitor and feed semantics.
+- Four controlled real-protocol Surfpool directions and the Material Event to
+  simulation boundary have passed with the pinned executor artifact.
+- Bounded read-only Yellowstone observations validated compact cold start,
+  successful-Swap ingestion and on-demand route materialization without global
+  execution-state hydration.
+- Deployment scripts pass offline orchestration tests but not yet a physical
+  systemd Linux acceptance.
+
+The active milestone is the send-disabled physical-server acceptance described
+in `remote-deployment-handoff.md`. Do not begin an unrelated architecture
+rewrite merely because a new Codex session lacks conversation history.
+
+## Explicitly deferred
+
+- Dynamic optimal-size search.
+- Jito, direct TPU, durable nonce and multi-machine rebroadcast transports.
+- Arbitrary DEX support and arbitrary Token-2022 extensions/hooks.
+- A distributed Monitor backend or cross-host production transport.
+- Any private ranking/threshold publication.
+
+Introduce a deferred item only through a reviewed proposal, impact analysis,
+tests and an ADR; do not silently fold it into deployment troubleshooting.

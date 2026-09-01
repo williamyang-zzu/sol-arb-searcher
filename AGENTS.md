@@ -24,6 +24,10 @@ to unrelated concerns:
 - Client-facing executor semantics: `docs/executor-contract.md`.
 - Accepted system scope and architecture: `docs/context-handoff.md` and
   `docs/architecture-decisions.md`.
+- Current development modes, module ownership, change-impact rules, and test
+  ladder: `docs/development-testing-handoff.md`.
+- First physical-server deployment acceptance:
+  `docs/remote-deployment-handoff.md` together with `ops/AGENTS.md`.
 
 Treat the sibling `sol-arb-executor` repository as read-only unless the user
 explicitly requests an executor change. Never silently infer a new ABI from an
@@ -124,3 +128,29 @@ creating it.
 - Label assumptions and deferred work explicitly. Do not present a smoke test,
   simulation, or historical profitable transaction as a security audit or a
   guarantee of future profitability.
+
+## Physical-server deployment handoff
+
+- The checked-in deployment scripts have offline orchestration coverage but
+  have not yet completed their first physical systemd Linux acceptance.
+- A fresh remote Codex session must begin with
+  `docs/remote-deployment-handoff.md`; it must not infer production readiness
+  from local tests alone.
+- Before starting Executor Client, obtain the user's explicit confirmation that
+  real sending is disabled. Do not inspect `runtime.env` to confirm it.
+- Server package installation, runtime-file replacement, wallet permission
+  changes, reboot, and live sending are separate authorization boundaries.
+- Preserve Monitor -> Searcher -> Executor Client startup order and the reverse
+  shutdown order. Dependency readiness failures remain fail closed.
+
+## Fresh development-session handoff
+
+- A new development or test session must read
+  `docs/development-testing-handoff.md` before proposing structural work.
+- `material-event` is the accepted default path. `historical-spam` is explicit
+  compatibility behavior and must not silently shape new default semantics.
+- Later ADRs may supersede the default role of earlier accepted mechanisms while
+  retaining them for compatibility. Check status and chronology before treating
+  an older design as the current production path.
+- Apply the documented change-impact checklist and test ladder. Do not jump from
+  unit tests directly to a live smoke test.
