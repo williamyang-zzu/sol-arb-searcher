@@ -32,6 +32,51 @@ pub fn summary(path: &Path, since_ms: u64) -> Result<()> {
     Ok(())
 }
 
+pub fn material_events(path: &Path, since_ms: u64, limit: usize) -> Result<()> {
+    let connection = Connection::open(path).context("failed to open Monitor database")?;
+    let mut events = connection.prepare(
+        "SELECT observed_at_ms, trigger_id, target_mint, trigger_venue, trigger_pool, trigger_slot, trigger_trade_side, trigger_trade_quote_lamports, trigger_price_move_bps FROM events WHERE observed_at_ms >= ?1 AND stage = 'material-event-detected' ORDER BY observed_at_ms DESC, id DESC LIMIT ?2",
+    )?;
+    let mut routes = connection.prepare(
+        "SELECT stage, COALESCE(pump_pool,''), COALESCE(meteora_pool,''), COALESCE(route_rejection_reason,'') FROM events WHERE trigger_id = ?1 AND stage IN ('cross-venue-route-rejected','cross-venue-route-selected') ORDER BY observed_at_ms, id",
+    )?;
+    let rows = events.query_map(params![to_i64(since_ms)?, limit], |row| {
+        Ok((
+            row.get::<_, u64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, u64>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, u64>(7)?,
+            row.get::<_, u32>(8)?,
+        ))
+    })?;
+    for row in rows {
+        let (observed, trigger_id, target, venue, trigger_pool, slot, side, quote, price_move) =
+            row?;
+        println!(
+            "material_event observed_at_ms={observed} trigger_id={trigger_id} target_mint={target} trigger_venue={venue} trigger_pool={trigger_pool} trigger_slot={slot} side={side} quote_lamports={quote} price_move_bps={price_move}"
+        );
+        let route_rows = routes.query_map(params![&trigger_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        for route in route_rows {
+            let (stage, pump_pool, meteora_pool, reason) = route?;
+            println!(
+                "material_route trigger_id={trigger_id} stage={stage} pump_pool={pump_pool} meteora_pool={meteora_pool} reason={reason}"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn attempts(path: &Path, since_ms: u64, successful_only: bool) -> Result<()> {
     let connection = Connection::open(path).context("failed to open Monitor database")?;
     let condition = if successful_only {
@@ -117,4 +162,31 @@ pub fn show(path: &Path, identity: &str) -> Result<()> {
 
 fn to_i64(value: u64) -> Result<i64> {
     value.try_into().context("timestamp exceeds SQLite range")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn material_event_report_reads_public_route_fields() {
+        let path = std::env::temp_dir().join(format!(
+            "sol-arb-monitor-report-{}-{}.sqlite3",
+            std::process::id(),
+            crate::now_ms().unwrap()
+        ));
+        crate::store::initialize(&path, 14).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO events(schema_version,producer,boot_id,sequence,observed_at_ms,stage,trigger_id,target_mint,trigger_venue,trigger_pool,trigger_slot,trigger_trade_side,trigger_trade_quote_lamports,trigger_price_move_bps) VALUES(2,'searcher',?1,1,1000,'material-event-detected','trigger','target','pump','trigger-pool',42,'buy',50000000,700)",
+                params![[1_u8; 16].as_slice()],
+            )
+            .unwrap();
+        drop(connection);
+        material_events(&path, 0, 5).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
 }

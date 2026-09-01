@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -29,6 +30,7 @@ pub struct PendingAttempt {
     pub last_valid_block_height: u64,
 }
 
+#[allow(clippy::too_many_lines)] // Keep the declarative SQLite schema visible in one place.
 pub fn initialize(path: &Path, retention_days: u64) -> Result<()> {
     if let Some(parent) = path.parent() {
         let created = !parent.exists();
@@ -59,6 +61,14 @@ pub fn initialize(path: &Path, retention_days: u64) -> Result<()> {
             sequence INTEGER NOT NULL,
             observed_at_ms INTEGER NOT NULL,
             stage TEXT NOT NULL,
+            trigger_venue TEXT,
+            trigger_pool TEXT,
+            trigger_slot INTEGER,
+            trigger_signature TEXT,
+            trigger_trade_side TEXT,
+            trigger_trade_quote_lamports INTEGER,
+            trigger_price_move_bps INTEGER,
+            route_rejection_reason TEXT,
             trigger_id TEXT,
             attempt_id INTEGER,
             attempt_key TEXT,
@@ -110,6 +120,7 @@ pub fn initialize(path: &Path, retention_days: u64) -> Result<()> {
         CREATE INDEX IF NOT EXISTS attempts_signature_idx ON attempts(signature);
         ",
     )?;
+    ensure_event_columns(&connection)?;
     let cutoff = unix_ms()?.saturating_sub(retention_days.saturating_mul(86_400_000));
     connection.execute(
         "DELETE FROM events WHERE observed_at_ms < ?1",
@@ -195,6 +206,32 @@ pub fn pending_attempts(path: &Path) -> Result<Vec<PendingAttempt>> {
         .map_err(Into::into)
 }
 
+fn ensure_event_columns(connection: &Connection) -> Result<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(events)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    drop(statement);
+    for definition in [
+        "trigger_venue TEXT",
+        "trigger_pool TEXT",
+        "trigger_slot INTEGER",
+        "trigger_signature TEXT",
+        "trigger_trade_side TEXT",
+        "trigger_trade_quote_lamports INTEGER",
+        "trigger_price_move_bps INTEGER",
+        "route_rejection_reason TEXT",
+    ] {
+        let name = definition
+            .split_once(' ')
+            .map_or(definition, |(name, _)| name);
+        if !columns.contains(name) {
+            connection.execute(&format!("ALTER TABLE events ADD COLUMN {definition}"), [])?;
+        }
+    }
+    Ok(())
+}
+
 fn open(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path).context("failed to open Monitor database")?;
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -227,7 +264,7 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
         .map(|id| bs58::encode(id.0).into_string());
     let computed_attempt_key = attempt_key(event, trigger_id.as_deref());
     let inserted = transaction.execute(
-        "INSERT OR IGNORE INTO events(schema_version,producer,boot_id,sequence,observed_at_ms,stage,trigger_id,attempt_id,attempt_key,candidate_id,target_mint,pump_pool,meteora_pool,signature,source_slot,valid_until_slot,blockhash_context_slot,last_valid_block_height,landed_slot,transaction_index,compute_units,fee_lamports,error_class,normalized_error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+        "INSERT OR IGNORE INTO events(schema_version,producer,boot_id,sequence,observed_at_ms,stage,trigger_venue,trigger_pool,trigger_slot,trigger_signature,trigger_trade_side,trigger_trade_quote_lamports,trigger_price_move_bps,route_rejection_reason,trigger_id,attempt_id,attempt_key,candidate_id,target_mint,pump_pool,meteora_pool,signature,source_slot,valid_until_slot,blockhash_context_slot,last_valid_block_height,landed_slot,transaction_index,compute_units,fee_lamports,error_class,normalized_error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
         params![
             event.schema_version,
             producer,
@@ -235,6 +272,16 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
             to_i64(event.sequence)?,
             to_i64(event.observed_at_unix_ms)?,
             payload.stage.as_str(),
+            payload.trigger_venue.map(trigger_venue_name),
+            payload.trigger_pool.map(|value| value.to_string()),
+            payload.trigger_slot,
+            payload.trigger_signature,
+            payload.trigger_trade_side.map(arb_contracts::MonitorTradeSide::as_str),
+            payload.trigger_trade_quote_lamports,
+            payload.trigger_price_move_bps,
+            payload
+                .route_rejection_reason
+                .map(arb_contracts::MonitorRouteRejectionReason::as_str),
             trigger_id,
             payload.attempt_id.map(|id| id.0),
             computed_attempt_key,
@@ -290,6 +337,13 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
     Ok(())
 }
 
+fn trigger_venue_name(venue: arb_contracts::TriggerVenue) -> &'static str {
+    match venue {
+        arb_contracts::TriggerVenue::Pump => "pump",
+        arb_contracts::TriggerVenue::Meteora => "meteora",
+    }
+}
+
 fn producer_name(producer: MonitorProducer) -> &'static str {
     match producer {
         MonitorProducer::Searcher => "searcher",
@@ -299,6 +353,9 @@ fn producer_name(producer: MonitorProducer) -> &'static str {
 }
 
 fn attempt_key(event: &MonitorEvent, trigger_id: Option<&str>) -> Option<String> {
+    if event.payload.stage.is_pre_execution_telemetry() {
+        return None;
+    }
     if let Some(trigger_id) = trigger_id {
         return Some(format!("trigger:{trigger_id}"));
     }
@@ -360,7 +417,10 @@ fn to_i64(value: u64) -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
-    use arb_contracts::{MonitorEventPayload, MonitorStage, CURRENT_MONITOR_SCHEMA_VERSION};
+    use arb_contracts::{
+        MonitorEventPayload, MonitorRouteRejectionReason, MonitorStage, MonitorTradeSide,
+        TriggerVenue, CURRENT_MONITOR_SCHEMA_VERSION,
+    };
 
     use super::*;
 
@@ -374,6 +434,33 @@ mod tests {
             boot_id: [4; 16],
             sequence,
             observed_at_unix_ms: 1_000 + sequence,
+            payload,
+        }
+    }
+
+    fn material_event(sequence: u64, stage: MonitorStage) -> MonitorEvent {
+        let mut payload = MonitorEventPayload::new(stage);
+        payload.trigger_id = Some(arb_contracts::TriggerId([13; 32]));
+        payload.target_mint = Some(arb_contracts::Address::new([14; 32]));
+        payload.trigger_venue = Some(TriggerVenue::Pump);
+        payload.trigger_pool = Some(arb_contracts::Address::new([15; 32]));
+        payload.trigger_slot = Some(99);
+        payload.trigger_signature = Some("public-trigger-signature".to_owned());
+        payload.trigger_trade_side = Some(MonitorTradeSide::Buy);
+        payload.trigger_trade_quote_lamports = Some(50_000_000);
+        payload.trigger_price_move_bps = Some(700);
+        payload.pump_pool = Some(arb_contracts::Address::new([15; 32]));
+        payload.meteora_pool = Some(arb_contracts::Address::new([16; 32]));
+        if stage == MonitorStage::CrossVenueRouteRejected {
+            payload.route_rejection_reason =
+                Some(MonitorRouteRejectionReason::InsufficientObservedGap);
+        }
+        MonitorEvent {
+            schema_version: CURRENT_MONITOR_SCHEMA_VERSION,
+            producer: MonitorProducer::Searcher,
+            boot_id: [17; 16],
+            sequence,
+            observed_at_unix_ms: 2_000 + sequence,
             payload,
         }
     }
@@ -410,5 +497,74 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite3-wal"));
         let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn material_events_persist_without_creating_execution_attempts() {
+        let path = std::env::temp_dir().join(format!(
+            "sol-arb-monitor-material-{}-{}.sqlite3",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        initialize(&path, 14).unwrap();
+        let mut connection = open(&path).unwrap();
+        let detected = WriteRequest {
+            event: material_event(1, MonitorStage::MaterialEventDetected),
+            acknowledgement: oneshot::channel().0,
+        };
+        let rejected = WriteRequest {
+            event: material_event(2, MonitorStage::CrossVenueRouteRejected),
+            acknowledgement: oneshot::channel().0,
+        };
+        write_batch(&mut connection, &[detected, rejected]).unwrap();
+        let event_count: u64 = connection
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        let attempt_count: u64 = connection
+            .query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0))
+            .unwrap();
+        let (target, pump, meteora, reason): (String, String, String, String) = connection
+            .query_row(
+                "SELECT target_mint, pump_pool, meteora_pool, route_rejection_reason FROM events WHERE stage = 'cross-venue-route-rejected'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(event_count, 2);
+        assert_eq!(attempt_count, 0);
+        assert_eq!(target, arb_contracts::Address::new([14; 32]).to_string());
+        assert_eq!(pump, arb_contracts::Address::new([15; 32]).to_string());
+        assert_eq!(meteora, arb_contracts::Address::new([16; 32]).to_string());
+        assert_eq!(reason, "insufficient-observed-gap");
+        drop(connection);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn event_column_migration_is_idempotent() {
+        let path = std::env::temp_dir().join(format!(
+            "sol-arb-monitor-migration-{}-{}.sqlite3",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute("CREATE TABLE events (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+        ensure_event_columns(&connection).unwrap();
+        ensure_event_columns(&connection).unwrap();
+        let mut statement = connection.prepare("PRAGMA table_info(events)").unwrap();
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<BTreeSet<_>>>()
+            .unwrap();
+        assert!(columns.contains("trigger_pool"));
+        assert!(columns.contains("route_rejection_reason"));
+        drop(statement);
+        drop(connection);
+        let _ = fs::remove_file(path);
     }
 }

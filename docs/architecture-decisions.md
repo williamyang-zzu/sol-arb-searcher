@@ -895,6 +895,13 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   producer worker retains and retries the current unacknowledged event after a
   disconnect. Queue saturation is visible through a dropped-event counter but
   never blocks Searcher or Executor.
+- Decision: Monitor schema v2 also journals pre-execution Material Event detection,
+  concrete cross-venue route selection and structured route rejection. Records
+  include the public target, trigger identity/venue/pool, trigger slot, public
+  observation values and the concrete PumpSwap/Meteora pool pair when one was
+  evaluated. Policy thresholds and private ranking inputs remain excluded. These
+  rows stay in the append-only event journal and never create an execution
+  `attempts` row.
 - Decision: broadcast-submitted signatures are independently polled until a
   confirmed success, revert, or blockhash expiry is established. Landed slot,
   transaction index, CU and fee are retained when RPC metadata is available.
@@ -909,7 +916,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   journal provides this with materially less operational complexity than a
   network database or message broker and with negligible hot-path overhead.
 - Verification: contract round trips, unknown-schema rejection, burst enqueue,
-  bounded frame rejection, duplicate event idempotency, terminal replay,
+  bounded frame rejection, duplicate event idempotency, pre-execution/attempt
+  isolation, schema migration, terminal replay,
   SQLite permission/WAL behavior and CLI duration parsing are covered by Rust
   tests. Mainnet broadcasting remains separately authorized.
 

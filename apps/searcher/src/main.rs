@@ -12,8 +12,9 @@ use arb_candidate_feed::{
 };
 use arb_contracts::{Address, CandidateKey};
 use arb_contracts::{
-    CandidateUpdate, ExecutionTrigger, MonitorEventPayload, MonitorProducer, MonitorStage,
-    SnapshotRef, TriggerEnvelope, TriggerId, TriggerVenue, CURRENT_TRIGGER_SCHEMA_VERSION,
+    CandidateUpdate, ExecutionTrigger, MonitorEventPayload, MonitorProducer,
+    MonitorRouteRejectionReason, MonitorStage, MonitorTradeSide, SnapshotRef, TriggerEnvelope,
+    TriggerId, TriggerVenue, CURRENT_TRIGGER_SCHEMA_VERSION,
 };
 use arb_monitor_client::MonitorClient;
 use arb_protocol_adapters::{meteora, pump};
@@ -25,9 +26,10 @@ use sol_arb_searcher::{
     ingestion::{
         ChainEvent, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan, WssRealtimeSource,
     },
-    material_event::{MaterialEventDetector, MaterialSignal, SelectionMode},
+    material_event::{MaterialEventDetector, MaterialSignal, MaterialTradeSide, SelectionMode},
     materializer::{self, MaterializationFailureClass, MaterializationOutcome, MaterializedRoute},
     pool_registry::{
+        MaterialRouteEvaluation, MaterialRouteRejectionReason as SearcherRouteRejectionReason,
         MaterialRouteSelection, PoolRegistry, RegistryHealth, SwapObservationResult,
         WarmRouteDiagnostics,
     },
@@ -160,6 +162,97 @@ impl MaterialRuntime {
         self.pending.clear();
         self.seen.clear();
     }
+}
+
+fn material_event_monitor_payload(
+    signal: &MaterialSignal,
+    stage: MonitorStage,
+) -> MonitorEventPayload {
+    let mut payload = MonitorEventPayload::new(stage);
+    payload.trigger_id = Some(signal.trigger_id);
+    payload.target_mint = Some(signal.target_mint);
+    payload.trigger_venue = Some(signal.trigger_venue);
+    payload.trigger_pool = Some(signal.trigger_pool);
+    payload.trigger_slot = Some(signal.trigger_slot);
+    payload.trigger_signature = Some(signal.trigger_signature.clone());
+    payload.trigger_trade_side = Some(match signal.trigger_trade_side {
+        MaterialTradeSide::Buy => MonitorTradeSide::Buy,
+        MaterialTradeSide::Sell => MonitorTradeSide::Sell,
+    });
+    payload.trigger_trade_quote_lamports = Some(signal.trigger_trade_quote_lamports);
+    payload.trigger_price_move_bps = Some(signal.price_move_bps);
+    match signal.trigger_venue {
+        TriggerVenue::Pump => payload.pump_pool = Some(signal.trigger_pool),
+        TriggerVenue::Meteora => payload.meteora_pool = Some(signal.trigger_pool),
+    }
+    payload
+}
+
+fn monitor_rejection_reason(reason: SearcherRouteRejectionReason) -> MonitorRouteRejectionReason {
+    match reason {
+        SearcherRouteRejectionReason::TargetNotInUniverse => {
+            MonitorRouteRejectionReason::TargetNotInUniverse
+        }
+        SearcherRouteRejectionReason::MissingPumpPool => {
+            MonitorRouteRejectionReason::MissingPumpPool
+        }
+        SearcherRouteRejectionReason::MissingPumpFeeState => {
+            MonitorRouteRejectionReason::MissingPumpFeeState
+        }
+        SearcherRouteRejectionReason::MissingMeteoraPair => {
+            MonitorRouteRejectionReason::MissingMeteoraPair
+        }
+        SearcherRouteRejectionReason::MissingBothTrades => {
+            MonitorRouteRejectionReason::MissingBothTrades
+        }
+        SearcherRouteRejectionReason::MissingPumpTrade => {
+            MonitorRouteRejectionReason::MissingPumpTrade
+        }
+        SearcherRouteRejectionReason::MissingMeteoraTrade => {
+            MonitorRouteRejectionReason::MissingMeteoraTrade
+        }
+        SearcherRouteRejectionReason::StaleTradePrice => {
+            MonitorRouteRejectionReason::StaleTradePrice
+        }
+        SearcherRouteRejectionReason::NotionalMismatch => {
+            MonitorRouteRejectionReason::NotionalMismatch
+        }
+        SearcherRouteRejectionReason::MissingMeteoraState => {
+            MonitorRouteRejectionReason::MissingMeteoraState
+        }
+        SearcherRouteRejectionReason::InvalidMeteoraFee => {
+            MonitorRouteRejectionReason::InvalidMeteoraFee
+        }
+        SearcherRouteRejectionReason::InsufficientObservedGap => {
+            MonitorRouteRejectionReason::InsufficientObservedGap
+        }
+    }
+}
+
+fn emit_material_route_rejections(
+    monitor: &MonitorClient,
+    signal: &MaterialSignal,
+    evaluation: &MaterialRouteEvaluation,
+) {
+    for rejection in &evaluation.rejections {
+        let mut payload =
+            material_event_monitor_payload(signal, MonitorStage::CrossVenueRouteRejected);
+        payload.pump_pool = rejection.pump_pool;
+        payload.meteora_pool = rejection.meteora_pool;
+        payload.route_rejection_reason = Some(monitor_rejection_reason(rejection.reason));
+        let _ = monitor.try_emit(payload);
+    }
+}
+
+fn emit_material_route_selected(
+    monitor: &MonitorClient,
+    signal: &MaterialSignal,
+    selection: MaterialRouteSelection,
+) {
+    let mut payload = material_event_monitor_payload(signal, MonitorStage::CrossVenueRouteSelected);
+    payload.pump_pool = Some(selection.key.pump_pool);
+    payload.meteora_pool = Some(selection.key.meteora_pool);
+    let _ = monitor.try_emit(payload);
 }
 
 impl IngestionDiagnostics {
@@ -563,16 +656,32 @@ async fn main() -> Result<()> {
                                         .diagnostics
                                         .detected
                                         .saturating_add(1);
+                                    let detected = material_event_monitor_payload(
+                                        &signal,
+                                        MonitorStage::MaterialEventDetected,
+                                    );
+                                    let _ = material_runtime.monitor.try_emit(detected);
                                     let preferred_pump_pool =
                                         (signal.trigger_venue == TriggerVenue::Pump)
                                             .then_some(signal.trigger_pool);
-                                    if let Some(selection) = registry.material_route(
+                                    let route_evaluation = registry.evaluate_material_route(
                                         target,
                                         preferred_pump_pool,
                                         config.material_event.safety_buffer_bps,
                                         config.material_event.minimum_net_gap_bps,
                                         Instant::now(),
-                                    ) {
+                                    );
+                                    emit_material_route_rejections(
+                                        &material_runtime.monitor,
+                                        &signal,
+                                        &route_evaluation,
+                                    );
+                                    if let Some(selection) = route_evaluation.selection {
+                                        emit_material_route_selected(
+                                            &material_runtime.monitor,
+                                            &signal,
+                                            selection,
+                                        );
                                         material_runtime.enqueue(selection, signal);
                                     } else {
                                         material_runtime.diagnostics.cross_venue_rejected =
@@ -1492,19 +1601,22 @@ fn publish_ready_material_triggers(
         }
         let preferred_pump_pool = (pending.signal.trigger_venue == TriggerVenue::Pump)
             .then_some(pending.signal.trigger_pool);
-        let Some(current_selection) = registry.material_route(
+        let route_evaluation = registry.evaluate_material_route(
             pending.signal.target_mint,
             preferred_pump_pool,
             config.material_event.safety_buffer_bps,
             config.material_event.minimum_net_gap_bps,
             now,
-        ) else {
+        );
+        let Some(current_selection) = route_evaluation.selection else {
+            emit_material_route_rejections(&runtime.monitor, &pending.signal, &route_evaluation);
             runtime.diagnostics.cross_venue_rejected =
                 runtime.diagnostics.cross_venue_rejected.saturating_add(1);
             continue;
         };
         if current_selection.key != pending.selection.key {
             runtime.diagnostics.route_changed = runtime.diagnostics.route_changed.saturating_add(1);
+            emit_material_route_selected(&runtime.monitor, &pending.signal, current_selection);
         }
         pending.selection = current_selection;
         let Some(context) = registry.candidate_for_key(pending.selection.key) else {
@@ -1997,6 +2109,7 @@ mod tests {
             observed_at_unix_ms: 1,
             trigger_signature: format!("signature-{byte}"),
             trigger_trade_quote_lamports: 50_000_000,
+            trigger_trade_side: MaterialTradeSide::Buy,
             price_move_bps: 700,
         };
 

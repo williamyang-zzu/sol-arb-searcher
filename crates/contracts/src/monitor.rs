@@ -3,9 +3,10 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{Address, AttemptId, CandidateId, TriggerId};
+use crate::{Address, AttemptId, CandidateId, TriggerId, TriggerVenue};
 
-pub const CURRENT_MONITOR_SCHEMA_VERSION: u16 = 1;
+pub const MIN_SUPPORTED_MONITOR_SCHEMA_VERSION: u16 = 1;
+pub const CURRENT_MONITOR_SCHEMA_VERSION: u16 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -18,6 +19,9 @@ pub enum MonitorProducer {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MonitorStage {
+    MaterialEventDetected,
+    CrossVenueRouteRejected,
+    CrossVenueRouteSelected,
     TriggerPublished,
     TriggerReceived,
     TriggerExpired,
@@ -39,6 +43,9 @@ impl MonitorStage {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::MaterialEventDetected => "material-event-detected",
+            Self::CrossVenueRouteRejected => "cross-venue-route-rejected",
+            Self::CrossVenueRouteSelected => "cross-venue-route-selected",
             Self::TriggerPublished => "trigger-published",
             Self::TriggerReceived => "trigger-received",
             Self::TriggerExpired => "trigger-expired",
@@ -68,6 +75,70 @@ impl MonitorStage {
                 | Self::TransactionReverted
                 | Self::TransactionExpired
         )
+    }
+
+    #[must_use]
+    pub const fn is_pre_execution_telemetry(self) -> bool {
+        matches!(
+            self,
+            Self::MaterialEventDetected
+                | Self::CrossVenueRouteRejected
+                | Self::CrossVenueRouteSelected
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MonitorTradeSide {
+    Buy,
+    Sell,
+}
+
+impl MonitorTradeSide {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Buy => "buy",
+            Self::Sell => "sell",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MonitorRouteRejectionReason {
+    TargetNotInUniverse,
+    MissingPumpPool,
+    MissingPumpFeeState,
+    MissingMeteoraPair,
+    MissingBothTrades,
+    MissingPumpTrade,
+    MissingMeteoraTrade,
+    StaleTradePrice,
+    NotionalMismatch,
+    MissingMeteoraState,
+    InvalidMeteoraFee,
+    InsufficientObservedGap,
+}
+
+impl MonitorRouteRejectionReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TargetNotInUniverse => "target-not-in-universe",
+            Self::MissingPumpPool => "missing-pump-pool",
+            Self::MissingPumpFeeState => "missing-pump-fee-state",
+            Self::MissingMeteoraPair => "missing-meteora-pair",
+            Self::MissingBothTrades => "missing-both-trades",
+            Self::MissingPumpTrade => "missing-pump-trade",
+            Self::MissingMeteoraTrade => "missing-meteora-trade",
+            Self::StaleTradePrice => "stale-trade-price",
+            Self::NotionalMismatch => "notional-mismatch",
+            Self::MissingMeteoraState => "missing-meteora-state",
+            Self::InvalidMeteoraFee => "invalid-meteora-fee",
+            Self::InsufficientObservedGap => "insufficient-observed-gap",
+        }
     }
 }
 
@@ -103,6 +174,22 @@ impl MonitorErrorClass {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MonitorEventPayload {
     pub stage: MonitorStage,
+    #[serde(default)]
+    pub trigger_venue: Option<TriggerVenue>,
+    #[serde(default)]
+    pub trigger_pool: Option<Address>,
+    #[serde(default)]
+    pub trigger_slot: Option<u64>,
+    #[serde(default)]
+    pub trigger_signature: Option<String>,
+    #[serde(default)]
+    pub trigger_trade_side: Option<MonitorTradeSide>,
+    #[serde(default)]
+    pub trigger_trade_quote_lamports: Option<u64>,
+    #[serde(default)]
+    pub trigger_price_move_bps: Option<u32>,
+    #[serde(default)]
+    pub route_rejection_reason: Option<MonitorRouteRejectionReason>,
     pub trigger_id: Option<TriggerId>,
     pub attempt_id: Option<AttemptId>,
     pub candidate_id: Option<CandidateId>,
@@ -128,6 +215,14 @@ impl MonitorEventPayload {
     pub const fn new(stage: MonitorStage) -> Self {
         Self {
             stage,
+            trigger_venue: None,
+            trigger_pool: None,
+            trigger_slot: None,
+            trigger_signature: None,
+            trigger_trade_side: None,
+            trigger_trade_quote_lamports: None,
+            trigger_price_move_bps: None,
+            route_rejection_reason: None,
             trigger_id: None,
             attempt_id: None,
             candidate_id: None,
@@ -167,16 +262,24 @@ impl MonitorEvent {
     /// Returns a typed error for unsupported schemas, zero identities, invalid
     /// terminal metrics, or malformed public signatures.
     pub fn validate(&self) -> Result<(), MonitorContractError> {
-        if self.schema_version != CURRENT_MONITOR_SCHEMA_VERSION {
+        if !(MIN_SUPPORTED_MONITOR_SCHEMA_VERSION..=CURRENT_MONITOR_SCHEMA_VERSION)
+            .contains(&self.schema_version)
+        {
             return Err(MonitorContractError::UnsupportedSchemaVersion(
                 self.schema_version,
             ));
+        }
+        if self.schema_version < 2 && self.payload.stage.is_pre_execution_telemetry() {
+            return Err(MonitorContractError::StageRequiresSchemaVersionTwo);
         }
         if self.boot_id == [0; 16] || self.sequence == 0 || self.observed_at_unix_ms == 0 {
             return Err(MonitorContractError::ZeroEnvelopeIdentity);
         }
         if self.payload.signature.as_deref() == Some("") {
             return Err(MonitorContractError::EmptySignature);
+        }
+        if self.payload.trigger_signature.as_deref() == Some("") {
+            return Err(MonitorContractError::EmptyTriggerSignature);
         }
         if self.payload.normalized_error.as_ref().is_some_and(|label| {
             label.is_empty()
@@ -194,6 +297,37 @@ impl MonitorEvent {
         {
             return Err(MonitorContractError::MissingTerminalSignature);
         }
+        if self.payload.stage.is_pre_execution_telemetry()
+            && (self.payload.trigger_id.is_none()
+                || self.payload.target_mint.is_none()
+                || self.payload.trigger_venue.is_none()
+                || self.payload.trigger_pool.is_none()
+                || self.payload.trigger_slot.is_none_or(|slot| slot == 0)
+                || self.payload.trigger_signature.is_none()
+                || self.payload.trigger_trade_side.is_none()
+                || self
+                    .payload
+                    .trigger_trade_quote_lamports
+                    .is_none_or(|amount| amount == 0)
+                || self.payload.trigger_price_move_bps.is_none())
+        {
+            return Err(MonitorContractError::IncompleteMaterialEventIdentity);
+        }
+        if self.payload.stage == MonitorStage::CrossVenueRouteRejected
+            && self.payload.route_rejection_reason.is_none()
+        {
+            return Err(MonitorContractError::MissingRouteRejectionReason);
+        }
+        if self.payload.stage != MonitorStage::CrossVenueRouteRejected
+            && self.payload.route_rejection_reason.is_some()
+        {
+            return Err(MonitorContractError::UnexpectedRouteRejectionReason);
+        }
+        if self.payload.stage == MonitorStage::CrossVenueRouteSelected
+            && (self.payload.pump_pool.is_none() || self.payload.meteora_pool.is_none())
+        {
+            return Err(MonitorContractError::IncompleteSelectedRoute);
+        }
         Ok(())
     }
 }
@@ -202,14 +336,26 @@ impl MonitorEvent {
 pub enum MonitorContractError {
     #[error("unsupported monitor schema version {0}")]
     UnsupportedSchemaVersion(u16),
+    #[error("pre-execution monitor telemetry requires schema version 2")]
+    StageRequiresSchemaVersionTwo,
     #[error("monitor boot id, sequence and timestamp must be non-zero")]
     ZeroEnvelopeIdentity,
     #[error("monitor signature must not be empty")]
     EmptySignature,
+    #[error("material trigger signature must not be empty")]
+    EmptyTriggerSignature,
     #[error("terminal monitor event is missing its public signature")]
     MissingTerminalSignature,
     #[error("normalized monitor error must be a bounded lowercase label")]
     InvalidNormalizedError,
+    #[error("material event telemetry is missing its public event identity")]
+    IncompleteMaterialEventIdentity,
+    #[error("rejected cross-venue route is missing its structured reason")]
+    MissingRouteRejectionReason,
+    #[error("route rejection reason is only valid for rejected cross-venue routes")]
+    UnexpectedRouteRejectionReason,
+    #[error("selected cross-venue route is missing a Pump or Meteora pool")]
+    IncompleteSelectedRoute,
 }
 
 #[cfg(test)]
@@ -252,5 +398,49 @@ mod tests {
             event.validate(),
             Err(MonitorContractError::MissingTerminalSignature)
         );
+    }
+
+    #[test]
+    fn material_event_telemetry_round_trips_and_requires_schema_two() {
+        let mut payload = MonitorEventPayload::new(MonitorStage::CrossVenueRouteRejected);
+        payload.trigger_id = Some(TriggerId([8; 32]));
+        payload.target_mint = Some(Address::new([9; 32]));
+        payload.trigger_venue = Some(TriggerVenue::Pump);
+        payload.trigger_pool = Some(Address::new([10; 32]));
+        payload.trigger_slot = Some(42);
+        payload.trigger_signature = Some("public-trigger-signature".to_owned());
+        payload.trigger_trade_side = Some(MonitorTradeSide::Buy);
+        payload.trigger_trade_quote_lamports = Some(50_000_000);
+        payload.trigger_price_move_bps = Some(700);
+        payload.pump_pool = Some(Address::new([10; 32]));
+        payload.meteora_pool = Some(Address::new([11; 32]));
+        payload.route_rejection_reason = Some(MonitorRouteRejectionReason::InsufficientObservedGap);
+        let mut event = MonitorEvent {
+            schema_version: CURRENT_MONITOR_SCHEMA_VERSION,
+            producer: MonitorProducer::Searcher,
+            boot_id: [12; 16],
+            sequence: 2,
+            observed_at_unix_ms: 20,
+            payload,
+        };
+        assert_eq!(event.validate(), Ok(()));
+        let encoded = serde_json::to_vec(&event).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<MonitorEvent>(&encoded).unwrap(),
+            event
+        );
+
+        event.schema_version = 1;
+        assert_eq!(
+            event.validate(),
+            Err(MonitorContractError::StageRequiresSchemaVersionTwo)
+        );
+    }
+
+    #[test]
+    fn schema_one_execution_events_remain_valid() {
+        let mut event = event();
+        event.schema_version = MIN_SUPPORTED_MONITOR_SCHEMA_VERSION;
+        assert_eq!(event.validate(), Ok(()));
     }
 }

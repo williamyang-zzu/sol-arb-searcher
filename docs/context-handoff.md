@@ -177,10 +177,13 @@ compilation, signing, absolute-cadence scheduling, bounded non-confirming
 broadcast, and account-readiness checks.
 Live sending remains disabled by default.
 
-The independent outcome monitor is implemented for the default Material Event
-path. Searcher and Executor enqueue versioned public lifecycle events without
-waiting; a background worker delivers them over a private Unix socket to a
-single SQLite WAL writer. The Monitor separately resolves submitted signatures
+The independent Monitor is implemented for the default Material Event path.
+Searcher emits versioned public detection, concrete pool-route selection and
+structured rejection telemetry; Searcher and Executor enqueue later lifecycle
+events without waiting; a background worker delivers them over a private Unix
+socket to a
+single SQLite WAL writer. Pre-execution rows remain separate from execution
+attempt summaries. The Monitor separately resolves submitted signatures
 to landed, reverted, or expired states and exposes replay-oriented CLI queries.
 It does not select opportunities, sign, broadcast, or retry transactions.
 Automatic ATA preparation is available as a separately authorized Executor

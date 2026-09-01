@@ -86,13 +86,17 @@ The query commands read only the local SQLite journal. Their default window is
 
 ```bash
 sol-arb-monitor summary --since 12h
+sol-arb-monitor material-events --since 12h --limit 20
 sol-arb-monitor attempts --since 12h
 sol-arb-monitor successful --since 7d
 sol-arb-monitor failures --since 12h
 sol-arb-monitor show PUBLIC_SIGNATURE_OR_TRIGGER_ID
 ```
 
-`show` reconstructs the ordered Searcher/Executor/Monitor event timeline. The
+`material-events` lists recent detected events and their selected or rejected
+PumpSwap/Meteora route records. It reports public chain identifiers and observed
+values but never runtime policy thresholds. `show` reconstructs the ordered
+Searcher/Executor/Monitor event timeline. The
 database intentionally stores public route addresses and signatures so an
 operator can investigate a specific attempt. It never stores raw RPC responses,
 transaction bytes, credentials, wallet paths, key material or private ranking

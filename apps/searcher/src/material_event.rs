@@ -60,7 +60,7 @@ impl MaterialEventPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum TradeSide {
+pub enum MaterialTradeSide {
     Buy,
     Sell,
 }
@@ -68,7 +68,7 @@ enum TradeSide {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct BaselineKey {
     pool: Address,
-    side: TradeSide,
+    side: MaterialTradeSide,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,6 +108,7 @@ pub struct MaterialSignal {
     pub observed_at_unix_ms: u64,
     pub trigger_signature: String,
     pub trigger_trade_quote_lamports: u64,
+    pub trigger_trade_side: MaterialTradeSide,
     pub price_move_bps: u32,
 }
 
@@ -211,6 +212,7 @@ impl MaterialEventDetector {
             observed_at_unix_ms,
             trigger_signature: event.id.signature.clone(),
             trigger_trade_quote_lamports: event.quote_lamports,
+            trigger_trade_side: event.side,
             price_move_bps,
         });
         MaterialEventEvaluation {
@@ -228,7 +230,7 @@ impl MaterialEventDetector {
 struct NormalizedEvent<'a> {
     id: &'a SwapEventId,
     venue: TriggerVenue,
-    side: TradeSide,
+    side: MaterialTradeSide,
     quote_lamports: u64,
     price: RationalPrice,
 }
@@ -249,8 +251,8 @@ fn normalized_event(
             id,
             venue: TriggerVenue::Pump,
             side: match kind {
-                PumpSwapKind::Buy => TradeSide::Buy,
-                PumpSwapKind::Sell => TradeSide::Sell,
+                PumpSwapKind::Buy => MaterialTradeSide::Buy,
+                PumpSwapKind::Sell => MaterialTradeSide::Sell,
             },
             quote_lamports: *quote_amount,
             price: RationalPrice::new(*pool_quote_token_reserves, *pool_base_token_reserves)?,
@@ -265,9 +267,11 @@ fn normalized_event(
             let target_is_x = meteora_target_is_x?;
             let (side, quote_atoms, base_atoms) = match (*swap_for_y, target_is_x) {
                 (true, true) | (false, false) => {
-                    (TradeSide::Sell, *amount_out, *consumed_amount_in)
+                    (MaterialTradeSide::Sell, *amount_out, *consumed_amount_in)
                 }
-                (true, false) | (false, true) => (TradeSide::Buy, *consumed_amount_in, *amount_out),
+                (true, false) | (false, true) => {
+                    (MaterialTradeSide::Buy, *consumed_amount_in, *amount_out)
+                }
             };
             Some(NormalizedEvent {
                 id,
@@ -520,6 +524,7 @@ mod tests {
             observed_at_unix_ms: 1,
             trigger_signature: "signature".to_owned(),
             trigger_trade_quote_lamports: 50_000_000,
+            trigger_trade_side: MaterialTradeSide::Buy,
             price_move_bps: 700,
         };
         assert!(!signal.expired(now + Duration::from_millis(1_999), 15, policy()));

@@ -45,7 +45,7 @@ simulate or explicitly authorized broadcast
 on-chain quote/direction/full-fill/profit authority
                     |
                     v
-independent Monitor terminal-state journal
+independent Monitor pre-execution and terminal-state journal
 ```
 
 Searcher never becomes the final profitability authority. It may decide that a
@@ -118,8 +118,8 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - `apps/executor-client`: trigger intake, account readiness, ATA control plane,
   instruction/transaction construction, signing, scheduling, simulation and
   broadcast.
-- `apps/monitor`: independent signature status collection, SQLite journal,
-  replay and redacted reporting.
+- `apps/monitor`: independent pre-execution telemetry and signature status
+  collection, SQLite journal, replay and redacted reporting.
 - `crates/contracts`: versioned transport-neutral process contracts.
 - `crates/protocol-adapters`: pinned PumpSwap, Meteora and Token decoding.
 - `crates/executor-program-client`: pinned executor instruction and account
@@ -188,7 +188,10 @@ off-chain adapter.
 
 ### Monitor or operations change
 
-- Monitor remains outside the transaction hot path and cannot retry a trade.
+- Monitor remains outside the transaction hot path and cannot select or retry a
+  trade.
+- Material Event telemetry may retain public trigger and concrete pool identities,
+  but must not persist runtime policy thresholds or private ranking inputs.
 - Preserve bounded `try_send`, redacted events, idempotent SQLite writes, commit
   acknowledgement, and terminal-state replay.
 - Operations preserve Monitor -> Searcher -> Executor startup order and reverse

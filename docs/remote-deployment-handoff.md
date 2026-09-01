@@ -157,6 +157,7 @@ sudo journalctl -u sol-arb-executor-client --since '10 minutes ago' --no-pager -
 sudo systemctl show sol-arb-monitor sol-arb-searcher \
   sol-arb-executor-client -p Id -p ActiveState -p SubState -p NRestarts
 sudo -u solarb /opt/sol-arb-searcher/bin/sol-arb-monitor summary --since 1h
+sudo -u solarb /opt/sol-arb-searcher/bin/sol-arb-monitor material-events --since 1h --limit 20
 ```
 
 Do not paste raw logs into a public issue. Review them for endpoint, wallet-path,

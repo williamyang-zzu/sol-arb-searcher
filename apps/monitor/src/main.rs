@@ -24,6 +24,10 @@ async fn main() -> Result<()> {
     match arguments.next().as_deref().unwrap_or("serve") {
         "serve" => serve().await,
         "summary" => reporter::summary(&config::database_path(), since(&mut arguments)?),
+        "material-events" => {
+            let (since_ms, limit) = material_event_query(&mut arguments)?;
+            reporter::material_events(&config::database_path(), since_ms, limit)
+        }
         "attempts" => reporter::attempts(&config::database_path(), since(&mut arguments)?, false),
         "successful" => reporter::attempts(&config::database_path(), since(&mut arguments)?, true),
         "failures" => reporter::failures(&config::database_path(), since(&mut arguments)?),
@@ -33,7 +37,7 @@ async fn main() -> Result<()> {
                 .context("show requires a public signature, Trigger ID, or attempt key")?;
             reporter::show(&config::database_path(), &identity)
         }
-        _ => bail!("unknown command; use serve, summary, attempts, successful, failures, or show"),
+        _ => bail!("unknown command; use serve, summary, material-events, attempts, successful, failures, or show"),
     }
 }
 
@@ -56,6 +60,34 @@ async fn serve() -> Result<()> {
     collector_task.abort();
     server::cleanup(&config.socket_path);
     result
+}
+
+fn material_event_query(arguments: &mut impl Iterator<Item = String>) -> Result<(u64, usize)> {
+    let mut duration = Duration::from_secs(12 * 60 * 60);
+    let mut limit = 20_usize;
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--since" => {
+                let value = arguments.next().context("--since requires a duration")?;
+                duration = parse_duration(&value)?;
+            }
+            "--limit" => {
+                let value = arguments.next().context("--limit requires a number")?;
+                limit = value.parse::<usize>().context("--limit is invalid")?;
+                if !(1..=500).contains(&limit) {
+                    bail!("--limit must be between 1 and 500");
+                }
+            }
+            _ => bail!("only --since <duration> and --limit <count> are supported"),
+        }
+    }
+    let since_ms = now_ms()?.saturating_sub(
+        duration
+            .as_millis()
+            .try_into()
+            .context("query duration exceeds u64")?,
+    );
+    Ok((since_ms, limit))
 }
 
 fn since(arguments: &mut impl Iterator<Item = String>) -> Result<u64> {
@@ -106,6 +138,21 @@ fn now_ms() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_material_event_query_options() {
+        let mut arguments = vec![
+            "--since".to_owned(),
+            "2h".to_owned(),
+            "--limit".to_owned(),
+            "5".to_owned(),
+        ]
+        .into_iter();
+        let (_, limit) = material_event_query(&mut arguments).unwrap();
+        assert_eq!(limit, 5);
+        let mut invalid = vec!["--limit".to_owned(), "0".to_owned()].into_iter();
+        assert!(material_event_query(&mut invalid).is_err());
+    }
 
     #[test]
     fn parses_bounded_human_query_durations() {
