@@ -144,7 +144,7 @@ impl Default for OpportunitySelectionPolicy {
             minimum_pump_trades_10s: 2,
             minimum_pump_trades_60s: 10,
             maximum_pump_last_trade_age: Duration::from_millis(2_000),
-            candidate_hold_duration: Duration::from_millis(15_000),
+            candidate_hold_duration: Duration::from_secs(15),
             minimum_opportunity_starts_60s: 1,
             minimum_average_started_duration: Duration::from_millis(50),
         }
@@ -180,17 +180,12 @@ impl Default for OpportunitySummary {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum OpportunityState {
+    #[default]
     Idle,
     Active(GapDirection),
     Suspended(GapDirection),
-}
-
-impl Default for OpportunityState {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 #[derive(Clone, Copy, Debug)]

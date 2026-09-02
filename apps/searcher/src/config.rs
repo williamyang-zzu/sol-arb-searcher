@@ -143,6 +143,14 @@ impl SearcherConfig {
                 "30000",
             )?),
             maximum_notional_ratio_bps: parse("SEARCHER_MATERIAL_MAX_NOTIONAL_RATIO_BPS", "20000")?,
+            maximum_route_price_age: Duration::from_millis(parse(
+                "SEARCHER_MATERIAL_MAX_ROUTE_PRICE_AGE_MS",
+                "2000",
+            )?),
+            maximum_route_notional_ratio_bps: parse(
+                "SEARCHER_MATERIAL_MAX_ROUTE_NOTIONAL_RATIO_BPS",
+                "20000",
+            )?,
             safety_buffer_bps: parse("SEARCHER_MATERIAL_SAFETY_BUFFER_BPS", "20")?,
             minimum_net_gap_bps: parse("SEARCHER_MATERIAL_MIN_NET_GAP_BPS", "0")?,
             ttl: Duration::from_millis(parse("MATERIAL_EVENT_TTL_MS", "2000")?),
@@ -150,6 +158,7 @@ impl SearcherConfig {
         };
         if !material_event.is_valid()
             || material_event.maximum_baseline_age > Duration::from_secs(300)
+            || material_event.maximum_route_price_age > Duration::from_secs(60)
             || material_event.ttl > Duration::from_secs(10)
         {
             bail!("Searcher Material Event policy is invalid or unbounded");
@@ -226,43 +235,51 @@ impl SearcherConfig {
         {
             bail!("searcher replay slots must be non-zero, ordered, and bounded");
         }
-        let opportunity_selection = OpportunitySelectionPolicy {
-            tracker: OpportunityPolicy {
-                maximum_price_age: Duration::from_millis(parse(
-                    "SEARCHER_MAX_TRADE_PRICE_AGE_MS",
+        let opportunity_selection = match selection_mode {
+            SelectionMode::MaterialEvent => OpportunitySelectionPolicy::default(),
+            SelectionMode::HistoricalSpam => OpportunitySelectionPolicy {
+                tracker: OpportunityPolicy {
+                    maximum_price_age: Duration::from_millis(parse(
+                        "SEARCHER_MAX_TRADE_PRICE_AGE_MS",
+                        "2000",
+                    )?),
+                    maximum_notional_ratio_bps: parse(
+                        "SEARCHER_MAX_OBSERVED_TRADE_NOTIONAL_RATIO_BPS",
+                        "20000",
+                    )?,
+                    start_bps: parse("SEARCHER_OPPORTUNITY_START_BPS", "60")?,
+                    end_bps: parse("SEARCHER_OPPORTUNITY_END_BPS", "40")?,
+                },
+                minimum_pump_trades_10s: parse("SEARCHER_MIN_PUMP_TRADES_10S", "2")?,
+                minimum_pump_trades_60s: parse("SEARCHER_MIN_PUMP_SWAPS_1M", "10")?,
+                maximum_pump_last_trade_age: Duration::from_millis(parse(
+                    "SEARCHER_MAX_PUMP_LAST_TRADE_AGE_MS",
                     "2000",
                 )?),
-                maximum_notional_ratio_bps: parse(
-                    "SEARCHER_MAX_OBSERVED_TRADE_NOTIONAL_RATIO_BPS",
-                    "20000",
-                )?,
-                start_bps: parse("SEARCHER_OPPORTUNITY_START_BPS", "60")?,
-                end_bps: parse("SEARCHER_OPPORTUNITY_END_BPS", "40")?,
+                candidate_hold_duration: Duration::from_millis(parse(
+                    "SEARCHER_CANDIDATE_HOLD_MS",
+                    "15000",
+                )?),
+                minimum_opportunity_starts_60s: parse("SEARCHER_MIN_OPPORTUNITIES_60S", "1")?,
+                minimum_average_started_duration: Duration::from_millis(parse(
+                    "SEARCHER_MIN_AVG_OPPORTUNITY_DURATION_MS",
+                    "50",
+                )?),
             },
-            minimum_pump_trades_10s: parse("SEARCHER_MIN_PUMP_TRADES_10S", "2")?,
-            minimum_pump_trades_60s: parse("SEARCHER_MIN_PUMP_SWAPS_1M", "10")?,
-            maximum_pump_last_trade_age: Duration::from_millis(parse(
-                "SEARCHER_MAX_PUMP_LAST_TRADE_AGE_MS",
-                "2000",
-            )?),
-            candidate_hold_duration: Duration::from_millis(parse(
-                "SEARCHER_CANDIDATE_HOLD_MS",
-                "15000",
-            )?),
-            minimum_opportunity_starts_60s: parse("SEARCHER_MIN_OPPORTUNITIES_60S", "1")?,
-            minimum_average_started_duration: Duration::from_millis(parse(
-                "SEARCHER_MIN_AVG_OPPORTUNITY_DURATION_MS",
-                "50",
-            )?),
         };
-        if !opportunity_selection.is_valid()
-            || opportunity_selection.tracker.maximum_price_age > Duration::from_secs(60)
-            || opportunity_selection.maximum_pump_last_trade_age > Duration::from_secs(60)
-            || opportunity_selection.candidate_hold_duration > Duration::from_secs(60)
-            || opportunity_selection.minimum_average_started_duration > Duration::from_secs(60)
+        if selection_mode == SelectionMode::HistoricalSpam
+            && (!opportunity_selection.is_valid()
+                || opportunity_selection.tracker.maximum_price_age > Duration::from_secs(60)
+                || opportunity_selection.maximum_pump_last_trade_age > Duration::from_secs(60)
+                || opportunity_selection.candidate_hold_duration > Duration::from_secs(60)
+                || opportunity_selection.minimum_average_started_duration > Duration::from_secs(60))
         {
             bail!("Searcher opportunity-selection timings or thresholds are invalid");
         }
+        let min_pump_swap_quote_lamports = match selection_mode {
+            SelectionMode::MaterialEvent => 0,
+            SelectionMode::HistoricalSpam => parse("SEARCHER_MIN_PUMP_SWAP_QUOTE_LAMPORTS", "0")?,
+        };
         Ok(Self {
             rpc_url,
             snapshot_rpc_url,
@@ -285,7 +302,7 @@ impl SearcherConfig {
             max_total_fee_bps: parse("SEARCHER_MAX_TOTAL_FEE_BPS", "500")?,
             excluded_target_mints,
             opportunity_selection,
-            min_pump_swap_quote_lamports: parse("SEARCHER_MIN_PUMP_SWAP_QUOTE_LAMPORTS", "0")?,
+            min_pump_swap_quote_lamports,
             warm_set_size,
             materializer_concurrency,
             materialization_refresh_interval,

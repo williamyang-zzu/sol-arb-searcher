@@ -62,6 +62,12 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - One deduplicated qualifying Swap may authorize at most one short-lived
   Trigger.
 - Trigger Feed is FIFO, bounded, freshness-first, and non-durable.
+- Material admission keeps only bounded recent trade observations and per-pool,
+  per-side event baselines. It does not create the legacy minute-level activity
+  or Opportunity windows and does not wait for their warm-up.
+- A Pump-triggered event remains anchored to that Pump pool while comparing
+  eligible Meteora pools. A Meteora-triggered event remains anchored to that
+  Meteora pool while comparing eligible Pump pools.
 - Route preparation is on demand; the complete market universe is never fully
   hydrated into execution state.
 - This is the path new production-oriented work should preserve and test first.
@@ -69,6 +75,8 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 ### `historical-spam` — compatibility mode
 
 - Uses the retained rolling candidate/Warm Set and latest-state Candidate Feed.
+- It alone maintains and validates the 10-second/60-second Pump activity,
+  Opportunity episode, hold and Warm Set ranking policy.
 - Sends at a configured cadence while the target remains eligible.
 - Exists to reproduce earlier experiments and regression behavior.
 - It is not the default and must not silently influence Material Event semantics.

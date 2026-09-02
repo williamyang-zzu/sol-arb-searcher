@@ -27,6 +27,7 @@ impl CandidateFeedService {
 impl CandidateFeed for CandidateFeedService {
     type SubscribeStream = CandidateStream;
 
+    #[allow(clippy::result_large_err)] // Tonic fixes the stream error type to Status.
     async fn subscribe(
         &self,
         request: Request<pb::SubscribeRequest>,

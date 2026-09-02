@@ -37,6 +37,10 @@ pub struct MaterialEventPolicy {
     pub minimum_price_move_bps: u32,
     pub maximum_baseline_age: Duration,
     pub maximum_notional_ratio_bps: u32,
+    /// Maximum age of each venue's observed trade during route admission.
+    pub maximum_route_price_age: Duration,
+    /// Maximum larger/smaller WSOL notional ratio across the two venues.
+    pub maximum_route_notional_ratio_bps: u32,
     /// Extra headroom above both venue fees before a one-shot event is emitted.
     pub safety_buffer_bps: u32,
     /// Optional minimum net observed gap after fees and the safety buffer.
@@ -52,6 +56,8 @@ impl MaterialEventPolicy {
             && self.minimum_price_move_bps > 0
             && !self.maximum_baseline_age.is_zero()
             && self.maximum_notional_ratio_bps >= 10_000
+            && !self.maximum_route_price_age.is_zero()
+            && self.maximum_route_notional_ratio_bps >= 10_000
             && self.safety_buffer_bps <= 10_000
             && self.minimum_net_gap_bps <= 10_000
             && !self.ttl.is_zero()
@@ -331,6 +337,8 @@ mod tests {
             minimum_price_move_bps: 700,
             maximum_baseline_age: Duration::from_secs(30),
             maximum_notional_ratio_bps: 20_000,
+            maximum_route_price_age: Duration::from_secs(2),
+            maximum_route_notional_ratio_bps: 20_000,
             safety_buffer_bps: 20,
             minimum_net_gap_bps: 0,
             ttl: Duration::from_secs(2),

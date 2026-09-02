@@ -202,6 +202,7 @@ async fn missing_ata_preparation_to_simulation() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "started only by tests/surfpool/run.ts"]
+#[allow(clippy::too_many_lines)] // Keep the full gated boundary visible in one test.
 async fn material_event_to_trigger_feed_simulation() -> Result<()> {
     let fixture = load_runtime_fixture()?;
     ensure_loopback_rpc(&fixture.rpc_url)?;
@@ -217,6 +218,8 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
         maximum_baseline_age: Duration::from_secs(30),
         maximum_notional_ratio_bps: 20_000,
         safety_buffer_bps: 20,
+        maximum_route_price_age: Duration::from_secs(2),
+        maximum_route_notional_ratio_bps: 20_000,
         minimum_net_gap_bps: 0,
         ttl: Duration::from_secs(5),
         ttl_slots: 16,
@@ -257,13 +260,14 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
         bail!("deterministic trigger observation did not map to the public fixture");
     }
     let selection = registry
-        .material_route(
+        .evaluate_material_route_for_event(
             target_mint,
-            Some(pump_pool),
-            policy.safety_buffer_bps,
-            policy.minimum_net_gap_bps,
+            signal.trigger_venue,
+            signal.trigger_pool,
+            policy,
             now + Duration::from_millis(1),
         )
+        .selection
         .context("deterministic material event failed cross-venue route validation")?;
     if selection.key != candidate.key || selection.observed_gap_bps < selection.required_gap_bps {
         bail!("Material Event selected an invalid Surfpool route");

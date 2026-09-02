@@ -537,19 +537,22 @@ async fn main() -> Result<()> {
     let startup_mode = *startup_mode_receiver.borrow();
 
     let metrics_started_at = Instant::now();
-    let mut registry = PoolRegistry::new_with_selection(
+    let mut registry = PoolRegistry::new_with_selection_mode(
         config.coverage_policy(),
         config.min_pump_swap_quote_lamports,
         metrics_started_at,
         config.opportunity_selection,
+        config.selection_mode,
     );
-    let mut ranked = RankedCandidateSet::new(
-        config.profile_id,
-        config.candidate_ttl_slots,
-        config.max_total_fee_bps,
-        config.excluded_target_mints.clone(),
-        config.opportunity_selection,
-    );
+    let mut ranked = (config.selection_mode == SelectionMode::HistoricalSpam).then(|| {
+        RankedCandidateSet::new(
+            config.profile_id,
+            config.candidate_ttl_slots,
+            config.max_total_fee_bps,
+            config.excluded_target_mints.clone(),
+            config.opportunity_selection,
+        )
+    });
     let mut material_runtime = MaterialRuntime::new(
         trigger_sender,
         epoch,
@@ -661,14 +664,12 @@ async fn main() -> Result<()> {
                                         MonitorStage::MaterialEventDetected,
                                     );
                                     let _ = material_runtime.monitor.try_emit(detected);
-                                    let preferred_pump_pool =
-                                        (signal.trigger_venue == TriggerVenue::Pump)
-                                            .then_some(signal.trigger_pool);
-                                    let route_evaluation = registry.evaluate_material_route(
+                                    let route_evaluation =
+                                        registry.evaluate_material_route_for_event(
                                         target,
-                                        preferred_pump_pool,
-                                        config.material_event.safety_buffer_bps,
-                                        config.material_event.minimum_net_gap_bps,
+                                        signal.trigger_venue,
+                                        signal.trigger_pool,
+                                        config.material_event,
                                         Instant::now(),
                                     );
                                     emit_material_route_rejections(
@@ -1309,7 +1310,33 @@ async fn main() -> Result<()> {
         }
         if config.selection_mode == SelectionMode::MaterialEvent {
             publish_ready_material_triggers(&registry, &config, &mut material_runtime, unix_ms()?);
+            if emit_diagnostics {
+                tracing::info!(
+                    registry_health = ?registry.health(),
+                    latest_slot = registry.latest_slot(),
+                    pending_material_events = material_runtime.pending.len(),
+                    material_events_detected = material_runtime.diagnostics.detected,
+                    material_events_enqueued = material_runtime.diagnostics.enqueued,
+                    material_events_expired = material_runtime.diagnostics.expired,
+                    cross_venue_rejected = material_runtime.diagnostics.cross_venue_rejected,
+                    triggers_published = material_runtime.diagnostics.published,
+                    trigger_no_subscriber = material_runtime.diagnostics.no_subscriber,
+                    materialization_attempts = materialization_diagnostics.attempts,
+                    materialization_successes = materialization_diagnostics.successes,
+                    materialization_failures = materialization_diagnostics.failures,
+                    materialization_average_latency_ms =
+                        materialization_diagnostics.average_latency_ms(),
+                    materialization_max_latency_ms = materialization_diagnostics.max_latency_ms,
+                    monitor_dropped_events = material_runtime.monitor.dropped_events(),
+                    "searcher material-event pipeline ready"
+                );
+            }
+            dirty_candidates.clear();
+            continue;
         }
+        let ranked = ranked
+            .as_mut()
+            .expect("historical-spam mode must construct the legacy candidate ranker");
         if !(emit_diagnostics || evaluation_due && dirty_candidates.is_dirty()) {
             continue;
         }
@@ -1599,13 +1626,11 @@ fn publish_ready_material_triggers(
             runtime.diagnostics.expired = runtime.diagnostics.expired.saturating_add(1);
             continue;
         }
-        let preferred_pump_pool = (pending.signal.trigger_venue == TriggerVenue::Pump)
-            .then_some(pending.signal.trigger_pool);
-        let route_evaluation = registry.evaluate_material_route(
+        let route_evaluation = registry.evaluate_material_route_for_event(
             pending.signal.target_mint,
-            preferred_pump_pool,
-            config.material_event.safety_buffer_bps,
-            config.material_event.minimum_net_gap_bps,
+            pending.signal.trigger_venue,
+            pending.signal.trigger_pool,
+            config.material_event,
             now,
         );
         let Some(current_selection) = route_evaluation.selection else {

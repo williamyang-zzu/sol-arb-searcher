@@ -38,8 +38,7 @@ pub async fn serve(path: PathBuf, writer: mpsc::Sender<WriteRequest>) -> Result<
 pub fn cleanup(path: &Path) {
     if path
         .symlink_metadata()
-        .ok()
-        .is_some_and(|metadata| metadata.file_type().is_socket())
+        .is_ok_and(|metadata| metadata.file_type().is_socket())
     {
         let _ = fs::remove_file(path);
     }

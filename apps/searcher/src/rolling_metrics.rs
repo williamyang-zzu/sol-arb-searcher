@@ -17,6 +17,156 @@ use crate::{
 pub const ROLLING_WINDOW: Duration = Duration::from_secs(60);
 pub const RECENT_ACTIVITY_WINDOW: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Debug)]
+struct ObservedEvent {
+    observed_at: Instant,
+    id: SwapEventId,
+}
+
+#[derive(Default)]
+struct RecentVenueTrades {
+    events: VecDeque<ObservedEvent>,
+    event_ids: HashSet<SwapEventId>,
+    prices: VenuePrices,
+}
+
+impl RecentVenueTrades {
+    fn observe(&mut self, id: SwapEventId, trade: TimedTradePrice, is_buy: bool) -> bool {
+        if !self.event_ids.insert(id.clone()) {
+            return false;
+        }
+        if is_buy {
+            self.prices.observe_buy(trade);
+        } else {
+            self.prices.observe_sell(trade);
+        }
+        self.events.push_back(ObservedEvent {
+            observed_at: trade.observed_at,
+            id,
+        });
+        true
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while self
+            .events
+            .front()
+            .is_some_and(|event| now.saturating_duration_since(event.observed_at) > ROLLING_WINDOW)
+        {
+            let event = self.events.pop_front().expect("front event must exist");
+            self.event_ids.remove(&event.id);
+        }
+    }
+}
+
+/// Bounded latest-trade state shared by both scheduling modes.
+///
+/// This is deliberately separate from minute-level activity and Opportunity
+/// statistics: Material Event admission needs fresh prices and deduplication,
+/// but must not inherit historical candidate-ranking semantics.
+#[derive(Default)]
+pub struct RecentTradeBook {
+    pump: HashMap<Address, RecentVenueTrades>,
+    meteora: HashMap<Address, RecentVenueTrades>,
+}
+
+impl RecentTradeBook {
+    pub fn observe(
+        &mut self,
+        observation: &SwapObservation,
+        meteora_target_is_x: Option<bool>,
+    ) -> Option<Address> {
+        match observation {
+            SwapObservation::Pump {
+                slot,
+                ingress_observed_at,
+                id,
+                pool,
+                kind,
+                base_amount,
+                quote_amount,
+                pool_base_token_reserves,
+                pool_quote_token_reserves,
+            } => {
+                if *pool_base_token_reserves == 0 || *pool_quote_token_reserves == 0 {
+                    return None;
+                }
+                let price = TradePrice::new(*quote_amount, *base_amount)?;
+                self.pump
+                    .entry(*pool)
+                    .or_default()
+                    .observe(
+                        id.clone(),
+                        TimedTradePrice {
+                            price,
+                            observed_at: *ingress_observed_at,
+                            slot: *slot,
+                        },
+                        *kind == PumpSwapKind::Buy,
+                    )
+                    .then_some(*pool)
+            }
+            SwapObservation::Meteora {
+                slot,
+                ingress_observed_at,
+                id,
+                pool,
+                swap_for_y,
+                consumed_amount_in,
+                amount_out,
+            } => {
+                let target_is_x = meteora_target_is_x?;
+                let (is_buy, quote_atoms, base_atoms) = match (*swap_for_y, target_is_x) {
+                    (true, true) | (false, false) => (false, *amount_out, *consumed_amount_in),
+                    (true, false) | (false, true) => (true, *consumed_amount_in, *amount_out),
+                };
+                let price = TradePrice::new(quote_atoms, base_atoms)?;
+                self.meteora
+                    .entry(*pool)
+                    .or_default()
+                    .observe(
+                        id.clone(),
+                        TimedTradePrice {
+                            price,
+                            observed_at: *ingress_observed_at,
+                            slot: *slot,
+                        },
+                        is_buy,
+                    )
+                    .then_some(*pool)
+            }
+        }
+    }
+
+    pub fn expire(&mut self, now: Instant) {
+        for trades in self.pump.values_mut() {
+            trades.expire(now);
+        }
+        for trades in self.meteora.values_mut() {
+            trades.expire(now);
+        }
+    }
+
+    #[must_use]
+    pub fn pump_prices(&self, pool: Address) -> VenuePrices {
+        self.pump
+            .get(&pool)
+            .map_or(VenuePrices::default(), |trades| trades.prices)
+    }
+
+    #[must_use]
+    pub fn meteora_prices(&self, pool: Address) -> VenuePrices {
+        self.meteora
+            .get(&pool)
+            .map_or(VenuePrices::default(), |trades| trades.prices)
+    }
+
+    pub fn reset(&mut self) {
+        self.pump.clear();
+        self.meteora.clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ReservePrice {
     base: u64,

@@ -948,6 +948,39 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   fixture runs the complete start and stop flows offline and asserts exact
   forward and reverse dependency order without invoking systemd or networking.
 
+## ADR-048: Isolate Material Event observations from historical Warm Set metrics
+
+- Status: accepted
+- Decision: the default Material Event runtime maintains a bounded recent-trade
+  book for successful-event deduplication and the latest directional PumpSwap
+  and Meteora observations. It does not allocate or update minute-level Pump
+  activity, Opportunity episodes, candidate hold state or Warm Set ranking.
+  Those structures are constructed only in explicit `historical-spam` mode.
+- Decision: route freshness and cross-venue notional-comparability limits belong
+  to the Material Event policy. Historical candidate policy is parsed and
+  validated only in `historical-spam`; an irrelevant historical setting cannot
+  prevent the default runtime from starting.
+- Decision: route selection remains causally anchored to the event. A
+  Pump-triggered event fixes its Pump pool and compares eligible Meteora pools;
+  a Meteora-triggered event fixes its Meteora pool and compares eligible Pump
+  pools. Passing routes are ordered by current observed gap, lower Meteora fee
+  and a deterministic route key. Account materialization and the post-
+  materialization freshness/fee recheck remain unchanged.
+- Decision: the default main loop does not evaluate or rank the legacy Candidate
+  Feed and does not emit the Warm Set funnel. It emits event, route,
+  materialization and Trigger diagnostics instead. The Candidate Feed, rolling
+  warm-up and historical ranking remain available without semantic changes in
+  compatibility mode.
+- Rationale: minute-level ranking evidence was designed for repeated historical
+  candidate scheduling. Maintaining it on the one-shot path added work to the
+  latency-sensitive Swap handler and allowed past Pump activity to influence a
+  current Meteora-triggered route. Separating the state preserves fail-closed
+  current-price admission without allowing legacy ranking policy to shape the
+  accepted default.
+- Verification: Searcher unit tests cover recent-trade deduplication, immediate
+  pre-warm-up route admission, trigger-pool anchoring, absence of Opportunity
+  state in Material Event mode, and retained historical Warm Set behavior.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

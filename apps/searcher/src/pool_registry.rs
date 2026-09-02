@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use arb_contracts::{Address, CandidateKey, MarketExecutionContext};
+use arb_contracts::{Address, CandidateKey, MarketExecutionContext, TriggerVenue};
 use arb_protocol_adapters::{
     meteora::{self, BinArraySnapshot, BitmapExtensionSnapshot, MeteoraPairSnapshot},
     pump::{PumpGlobalSnapshot, PumpPoolSnapshot},
@@ -15,12 +15,13 @@ use arb_protocol_adapters::{
 
 use crate::{
     coverage::{self, CoverageError, CoveragePolicy, SUPPORT_ACCOUNT_ARRAY_RADIUS},
+    material_event::{MaterialEventPolicy, SelectionMode},
     materializer::{MaterializationRequest, MaterializedRoute, PairMaterializationRef},
     opportunity::{
         evaluate_direction_neutral_gap, DirectionNeutralGapEvaluation, OpportunitySelectionPolicy,
-        OpportunitySummary, OpportunityWindow,
+        OpportunitySummary, OpportunityWindow, VenuePrices,
     },
-    rolling_metrics::{PumpMetrics, RollingMetrics},
+    rolling_metrics::{PumpMetrics, RecentTradeBook, RollingMetrics},
     swap_observation::SwapObservation,
     universe::{MarketUniverse, TokenUniverseEntry},
 };
@@ -191,7 +192,8 @@ pub struct PoolRegistry {
     materialized_slots: HashMap<Address, u64>,
     materialized_keys: HashMap<Address, CandidateKey>,
     meteora_fee_rates: HashMap<Address, u128>,
-    rolling_metrics: RollingMetrics,
+    recent_trades: RecentTradeBook,
+    rolling_metrics: Option<RollingMetrics>,
     opportunity_policy: OpportunitySelectionPolicy,
     opportunities: HashMap<CandidateKey, OpportunityWindow>,
 }
@@ -229,6 +231,23 @@ impl PoolRegistry {
         started_at: Instant,
         opportunity_policy: OpportunitySelectionPolicy,
     ) -> Self {
+        Self::new_with_selection_mode(
+            coverage_policy,
+            minimum_pump_quote_amount,
+            started_at,
+            opportunity_policy,
+            SelectionMode::HistoricalSpam,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_selection_mode(
+        coverage_policy: CoveragePolicy,
+        minimum_pump_quote_amount: u64,
+        started_at: Instant,
+        opportunity_policy: OpportunitySelectionPolicy,
+        selection_mode: SelectionMode,
+    ) -> Self {
         Self {
             coverage_policy,
             health: RegistryHealth::Bootstrapping,
@@ -243,7 +262,9 @@ impl PoolRegistry {
             materialized_slots: HashMap::new(),
             materialized_keys: HashMap::new(),
             meteora_fee_rates: HashMap::new(),
-            rolling_metrics: RollingMetrics::new(started_at, minimum_pump_quote_amount),
+            recent_trades: RecentTradeBook::default(),
+            rolling_metrics: (selection_mode == SelectionMode::HistoricalSpam)
+                .then(|| RollingMetrics::new(started_at, minimum_pump_quote_amount)),
             opportunity_policy,
             opportunities: HashMap::new(),
         }
@@ -317,18 +338,27 @@ impl PoolRegistry {
     }
 
     pub fn reset_rolling_metrics(&mut self, now: Instant) {
-        self.rolling_metrics.reset(now);
+        self.recent_trades.reset();
+        if let Some(metrics) = &mut self.rolling_metrics {
+            metrics.reset(now);
+        }
         self.opportunities.clear();
     }
 
     #[must_use]
     pub fn rolling_metrics_are_warm(&self, now: Instant) -> bool {
-        self.rolling_metrics.is_warm(now)
+        self.rolling_metrics
+            .as_ref()
+            .is_none_or(|metrics| metrics.is_warm(now))
     }
 
     #[must_use]
     pub fn rolling_warmup_remaining(&self, now: Instant) -> std::time::Duration {
-        self.rolling_metrics.warmup_remaining(now)
+        self.rolling_metrics
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |metrics| {
+                metrics.warmup_remaining(now)
+            })
     }
 
     pub fn observe_swap(&mut self, observation: SwapObservation) -> SwapObservationResult {
@@ -336,8 +366,8 @@ impl PoolRegistry {
         let pool = observation.pool();
         let target_is_x = self.universe.meteora_target_is_x(pool);
         if self
-            .rolling_metrics
-            .observe(observation, target_is_x)
+            .recent_trades
+            .observe(&observation, target_is_x)
             .is_none()
         {
             return SwapObservationResult::Rejected;
@@ -345,16 +375,162 @@ impl PoolRegistry {
         let Some(target) = self.target_mint_for_pool(pool) else {
             return SwapObservationResult::Unmapped;
         };
-        self.refresh_target_opportunities(target, observed_at);
+        if let Some(metrics) = &mut self.rolling_metrics {
+            let accepted = metrics.observe(observation, target_is_x).is_some();
+            debug_assert!(accepted, "recent trade and rolling metric dedup must agree");
+            self.refresh_target_opportunities(target, observed_at);
+        }
         SwapObservationResult::Mapped(target)
     }
 
-    /// Evaluates all currently observed cross-venue routes for a material event.
-    ///
-    /// Selection semantics remain identical to `material_route`; the additional
-    /// rejection records are operational telemetry only.
+    /// Evaluates routes causally anchored to the pool that emitted a Material Event.
     #[must_use]
-    #[allow(clippy::too_many_lines)] // Keep selection and its diagnostics in one pass.
+    #[allow(clippy::too_many_lines)]
+    pub fn evaluate_material_route_for_event(
+        &self,
+        target: Address,
+        trigger_venue: TriggerVenue,
+        trigger_pool: Address,
+        policy: MaterialEventPolicy,
+        now: Instant,
+    ) -> MaterialRouteEvaluation {
+        let Some(entry) = self.universe.entry(target) else {
+            return MaterialRouteEvaluation::rejected(
+                (trigger_venue == TriggerVenue::Pump).then_some(trigger_pool),
+                (trigger_venue == TriggerVenue::Meteora).then_some(trigger_pool),
+                MaterialRouteRejectionReason::TargetNotInUniverse,
+            );
+        };
+        let pump_pools = match trigger_venue {
+            TriggerVenue::Pump if entry.pump_pools.contains(&trigger_pool) => vec![trigger_pool],
+            TriggerVenue::Pump => {
+                return MaterialRouteEvaluation::rejected(
+                    Some(trigger_pool),
+                    None,
+                    MaterialRouteRejectionReason::MissingPumpPool,
+                );
+            }
+            TriggerVenue::Meteora => entry.pump_pools.clone(),
+        };
+        if pump_pools.is_empty() {
+            return MaterialRouteEvaluation::rejected(
+                None,
+                (trigger_venue == TriggerVenue::Meteora).then_some(trigger_pool),
+                MaterialRouteRejectionReason::MissingPumpPool,
+            );
+        }
+        let meteora_pools = match trigger_venue {
+            TriggerVenue::Meteora if entry.meteora_pairs.contains(&trigger_pool) => {
+                vec![trigger_pool]
+            }
+            TriggerVenue::Meteora => {
+                return MaterialRouteEvaluation::rejected(
+                    None,
+                    Some(trigger_pool),
+                    MaterialRouteRejectionReason::MissingMeteoraPair,
+                );
+            }
+            TriggerVenue::Pump => entry.meteora_pairs.clone(),
+        };
+        if meteora_pools.is_empty() {
+            return MaterialRouteEvaluation::rejected(
+                (trigger_venue == TriggerVenue::Pump).then_some(trigger_pool),
+                None,
+                MaterialRouteRejectionReason::MissingMeteoraPair,
+            );
+        }
+        let Some(pump_global) = self.pump_global.as_ref() else {
+            return MaterialRouteEvaluation::rejected(
+                (trigger_venue == TriggerVenue::Pump).then_some(trigger_pool),
+                (trigger_venue == TriggerVenue::Meteora).then_some(trigger_pool),
+                MaterialRouteRejectionReason::MissingPumpFeeState,
+            );
+        };
+        let pump_fee_bps = pump_global.fees.total_bps();
+        let mut eligible = Vec::new();
+        let mut rejections = Vec::new();
+        for pump_pool in pump_pools {
+            for meteora_pool in &meteora_pools {
+                let evaluation = evaluate_direction_neutral_gap(
+                    self.recent_trades.pump_prices(pump_pool),
+                    self.recent_trades.meteora_prices(*meteora_pool),
+                    now,
+                    policy.maximum_route_price_age,
+                    policy.maximum_route_notional_ratio_bps,
+                );
+                let Some(observed_gap_bps) = evaluation.valid_gap_bps() else {
+                    rejections.push(MaterialRouteRejection {
+                        pump_pool: Some(pump_pool),
+                        meteora_pool: Some(*meteora_pool),
+                        reason: material_gap_rejection_reason(evaluation),
+                    });
+                    continue;
+                };
+                let Some(pair) = self.meteora_pairs.get(meteora_pool) else {
+                    rejections.push(MaterialRouteRejection {
+                        pump_pool: Some(pump_pool),
+                        meteora_pool: Some(*meteora_pool),
+                        reason: MaterialRouteRejectionReason::MissingMeteoraState,
+                    });
+                    continue;
+                };
+                let (Ok(meteora_fee_rate), Ok(meteora_fee_bps)) = (
+                    pair.fee_parameters.total_rate(),
+                    pair.fee_parameters.total_bps_ceil(),
+                ) else {
+                    rejections.push(MaterialRouteRejection {
+                        pump_pool: Some(pump_pool),
+                        meteora_pool: Some(*meteora_pool),
+                        reason: MaterialRouteRejectionReason::InvalidMeteoraFee,
+                    });
+                    continue;
+                };
+                let required_gap_bps = pump_fee_bps
+                    .saturating_add(meteora_fee_bps)
+                    .saturating_add(policy.safety_buffer_bps)
+                    .saturating_add(policy.minimum_net_gap_bps);
+                if observed_gap_bps < required_gap_bps {
+                    rejections.push(MaterialRouteRejection {
+                        pump_pool: Some(pump_pool),
+                        meteora_pool: Some(*meteora_pool),
+                        reason: MaterialRouteRejectionReason::InsufficientObservedGap,
+                    });
+                    continue;
+                }
+                let selection = MaterialRouteSelection {
+                    key: CandidateKey {
+                        target_mint: target,
+                        pump_pool,
+                        meteora_pool: *meteora_pool,
+                    },
+                    observed_gap_bps,
+                    pump_fee_bps,
+                    meteora_fee_bps,
+                    required_gap_bps,
+                };
+                eligible.push((
+                    observed_gap_bps,
+                    std::cmp::Reverse(meteora_fee_rate),
+                    std::cmp::Reverse(selection.key),
+                    selection,
+                ));
+            }
+        }
+        MaterialRouteEvaluation {
+            selection: eligible
+                .into_iter()
+                .max()
+                .map(|(_, _, _, selection)| selection),
+            rejections,
+        }
+    }
+
+    /// Evaluates all currently observed cross-venue routes for compatibility callers.
+    ///
+    /// Material Event scheduling uses `evaluate_material_route_for_event` so
+    /// the trigger venue remains causally anchored.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn evaluate_material_route(
         &self,
         target: Address,
@@ -399,8 +575,8 @@ impl PoolRegistry {
         let mut rejections = Vec::new();
         for meteora_pool in &entry.meteora_pairs {
             let evaluation = evaluate_direction_neutral_gap(
-                self.rolling_metrics.pump_prices(pump_pool),
-                self.rolling_metrics.meteora_prices(*meteora_pool),
+                self.recent_trades.pump_prices(pump_pool),
+                self.recent_trades.meteora_prices(*meteora_pool),
                 now,
                 self.opportunity_policy.tracker.maximum_price_age,
                 self.opportunity_policy.tracker.maximum_notional_ratio_bps,
@@ -515,7 +691,7 @@ impl PoolRegistry {
         let meteora_fee_rate = pair.fee_parameters.total_rate().ok()?;
         let meteora_fee_bps = pair.fee_parameters.total_bps_ceil().ok()?;
         let now = Instant::now();
-        let pump_metrics = self.rolling_metrics.pump(key.pump_pool, now);
+        let pump_metrics = self.rolling_pump(key.pump_pool, now);
         let opportunity = self
             .opportunities
             .get(&key)
@@ -545,9 +721,12 @@ impl PoolRegistry {
     }
 
     pub fn expire_rolling_metrics(&mut self, now: Instant) -> BTreeSet<Address> {
-        let mut targets: BTreeSet<_> = self
-            .rolling_metrics
-            .expire(now)
+        self.recent_trades.expire(now);
+        let Some(metrics) = &mut self.rolling_metrics else {
+            return BTreeSet::new();
+        };
+        let expired_pools = metrics.expire(now);
+        let mut targets: BTreeSet<_> = expired_pools
             .into_iter()
             .filter_map(|pool| self.target_mint_for_pool(pool))
             .collect();
@@ -563,22 +742,26 @@ impl PoolRegistry {
     }
 
     fn refresh_target_opportunities(&mut self, target: Address, now: Instant) {
+        if self.rolling_metrics.is_none() {
+            return;
+        }
         let Some(entry) = self.universe.entry(target).cloned() else {
             return;
         };
         let Some(pump_pool) = self.primary_pump(&entry, now) else {
             return;
         };
-        let pump_prices = self.rolling_metrics.pump_prices(pump_pool);
+        let pump_prices = self.rolling_pump_prices(pump_pool);
         for meteora_pool in entry.meteora_pairs {
             let key = CandidateKey {
                 target_mint: target,
                 pump_pool,
                 meteora_pool,
             };
+            let meteora_prices = self.rolling_meteora_prices(meteora_pool);
             self.opportunities.entry(key).or_default().refresh(
                 pump_prices,
-                self.rolling_metrics.meteora_prices(meteora_pool),
+                meteora_prices,
                 now,
                 self.opportunity_policy.tracker,
             );
@@ -590,12 +773,36 @@ impl PoolRegistry {
     fn primary_pump(&self, entry: &TokenUniverseEntry, now: Instant) -> Option<Address> {
         entry.pump_pools.iter().copied().max_by(|left, right| {
             compare_primary_pump(
-                self.rolling_metrics.pump(*left, now),
+                self.rolling_pump(*left, now),
                 *left,
-                self.rolling_metrics.pump(*right, now),
+                self.rolling_pump(*right, now),
                 *right,
             )
         })
+    }
+
+    fn rolling_pump(&self, pool: Address, now: Instant) -> PumpMetrics {
+        self.rolling_metrics
+            .as_ref()
+            .map_or_else(PumpMetrics::default, |metrics| metrics.pump(pool, now))
+    }
+
+    fn rolling_pump_prices(&self, pool: Address) -> VenuePrices {
+        self.rolling_metrics
+            .as_ref()
+            .map_or_else(VenuePrices::default, |metrics| metrics.pump_prices(pool))
+    }
+
+    fn rolling_meteora_prices(&self, pool: Address) -> VenuePrices {
+        self.rolling_metrics
+            .as_ref()
+            .map_or_else(VenuePrices::default, |metrics| metrics.meteora_prices(pool))
+    }
+
+    fn rolling_meteora_swap_count(&self, pool: Address) -> u64 {
+        self.rolling_metrics
+            .as_ref()
+            .map_or(0, |metrics| metrics.meteora_swap_count(pool))
     }
 
     fn pump_activity_is_eligible(&self, metrics: PumpMetrics) -> bool {
@@ -744,7 +951,7 @@ impl PoolRegistry {
             key,
             meteora_pair: PairMaterializationRef {
                 address: key.meteora_pool,
-                swap_count_1m: self.rolling_metrics.meteora_swap_count(key.meteora_pool),
+                swap_count_1m: self.rolling_meteora_swap_count(key.meteora_pool),
             },
             min_context_slot: self.latest_slot,
         })
@@ -877,7 +1084,7 @@ impl PoolRegistry {
                 continue;
             };
             diagnostics.primary_pump_mints = diagnostics.primary_pump_mints.saturating_add(1);
-            let metrics = self.rolling_metrics.pump(pump_pool, now);
+            let metrics = self.rolling_pump(pump_pool, now);
             if metrics.swap_count_10s < self.opportunity_policy.minimum_pump_trades_10s {
                 continue;
             }
@@ -905,7 +1112,7 @@ impl PoolRegistry {
             diagnostics.routes_after_pump_activity = diagnostics
                 .routes_after_pump_activity
                 .saturating_add(entry.meteora_pairs.len());
-            let pump_prices = self.rolling_metrics.pump_prices(pump_pool);
+            let pump_prices = self.rolling_pump_prices(pump_pool);
             let mut best_route = None;
             for pair in &entry.meteora_pairs {
                 let key = CandidateKey {
@@ -920,7 +1127,7 @@ impl PoolRegistry {
                 }
                 let gap = evaluate_direction_neutral_gap(
                     pump_prices,
-                    self.rolling_metrics.meteora_prices(*pair),
+                    self.rolling_meteora_prices(*pair),
                     now,
                     self.opportunity_policy.tracker.maximum_price_age,
                     self.opportunity_policy.tracker.maximum_notional_ratio_bps,
@@ -1157,16 +1364,16 @@ impl PoolRegistry {
                     materialized_key.is_some_and(|key| key.pump_pool == right.address);
                 left_selected.cmp(&right_selected).then_with(|| {
                     compare_primary_pump(
-                        self.rolling_metrics.pump(left.address, now),
+                        self.rolling_pump(left.address, now),
                         left.address,
-                        self.rolling_metrics.pump(right.address, now),
+                        self.rolling_pump(right.address, now),
                         right.address,
                     )
                 })
             }) else {
                 continue;
             };
-            let pump_metrics = self.rolling_metrics.pump(pump.address, now);
+            let pump_metrics = self.rolling_pump(pump.address, now);
             let mut best_route: Option<SelectedMeteoraRoute> = None;
             for pair in meteora_pairs {
                 if materialized_key.is_some_and(|key| pair.address != key.meteora_pool) {
@@ -1224,7 +1431,7 @@ impl PoolRegistry {
                     provided_bin_arrays: coverage.provided_bin_arrays,
                     fee_rate: meteora_fee_rate,
                     fee_bps: meteora_fee_bps,
-                    swap_count: self.rolling_metrics.meteora_swap_count(pair.address),
+                    swap_count: self.rolling_meteora_swap_count(pair.address),
                 };
                 if best_route
                     .as_ref()
@@ -1487,7 +1694,20 @@ mod tests {
     }
 
     fn normalized_replay_fixture(reverse: bool) -> PoolRegistry {
-        let mut registry = PoolRegistry::default();
+        normalized_replay_fixture_for_mode(reverse, SelectionMode::HistoricalSpam)
+    }
+
+    fn normalized_replay_fixture_for_mode(
+        reverse: bool,
+        selection_mode: SelectionMode,
+    ) -> PoolRegistry {
+        let mut registry = PoolRegistry::new_with_selection_mode(
+            CoveragePolicy::default(),
+            0,
+            Instant::now(),
+            OpportunitySelectionPolicy::default(),
+            selection_mode,
+        );
         let target = address(1);
         let wsol = wsol_address();
         let global = PumpGlobalSnapshot {
@@ -1835,6 +2055,90 @@ mod tests {
             )),
             SwapObservationResult::Unmapped
         );
+    }
+
+    #[test]
+    fn material_event_mode_uses_recent_trades_without_historical_warmup() {
+        let mut registry = normalized_replay_fixture_for_mode(false, SelectionMode::MaterialEvent);
+        let now = Instant::now();
+        assert!(registry.rolling_metrics.is_none());
+        assert_eq!(
+            registry.rolling_warmup_remaining(now),
+            std::time::Duration::ZERO
+        );
+        assert!(registry
+            .evaluate_warm_routes(now, &BTreeSet::new(), 10)
+            .routes
+            .is_empty());
+
+        let mut fresh_pump = registry.pump_pools[&address(5)].clone();
+        fresh_pump.address = address(30);
+        fresh_pump.base_vault = address(31);
+        fresh_pump.quote_vault = address(32);
+        registry.upsert_pump(fresh_pump, 1_001);
+
+        let pump_trade =
+            pump_observation(now, "material-current-pump".to_owned(), 0, address(30), 100);
+        assert_eq!(
+            registry.observe_swap(pump_trade.clone()),
+            SwapObservationResult::Mapped(address(1))
+        );
+        assert_eq!(
+            registry.observe_swap(pump_trade),
+            SwapObservationResult::Rejected
+        );
+        assert_eq!(
+            registry.observe_swap(SwapObservation::Meteora {
+                slot: 101,
+                ingress_observed_at: now,
+                id: SwapEventId {
+                    signature: "material-trigger-meteora".to_owned(),
+                    transaction_index: 0,
+                    event_ordinal: 0,
+                },
+                pool: address(9),
+                swap_for_y: true,
+                consumed_amount_in: 10,
+                amount_out: 11,
+            }),
+            SwapObservationResult::Mapped(address(1))
+        );
+
+        let policy = MaterialEventPolicy {
+            minimum_quote_lamports: 1,
+            minimum_price_move_bps: 1,
+            maximum_baseline_age: std::time::Duration::from_secs(30),
+            maximum_notional_ratio_bps: 20_000,
+            maximum_route_price_age: std::time::Duration::from_secs(2),
+            maximum_route_notional_ratio_bps: 20_000,
+            safety_buffer_bps: 20,
+            minimum_net_gap_bps: 0,
+            ttl: std::time::Duration::from_secs(2),
+            ttl_slots: 5,
+        };
+        let selected = registry
+            .evaluate_material_route_for_event(
+                address(1),
+                TriggerVenue::Meteora,
+                address(9),
+                policy,
+                now,
+            )
+            .selection
+            .expect("fresh current route must not wait for rolling warm-up");
+        assert_eq!(selected.key.pump_pool, address(30));
+        assert_eq!(selected.key.meteora_pool, address(9));
+        assert!(registry
+            .evaluate_material_route_for_event(
+                address(1),
+                TriggerVenue::Pump,
+                address(5),
+                policy,
+                now,
+            )
+            .selection
+            .is_none());
+        assert!(registry.opportunities.is_empty());
     }
 
     #[test]
