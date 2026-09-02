@@ -206,10 +206,9 @@ async fn missing_ata_preparation_to_simulation() -> Result<()> {
 async fn material_event_to_trigger_feed_simulation() -> Result<()> {
     let fixture = load_runtime_fixture()?;
     ensure_loopback_rpc(&fixture.rpc_url)?;
-    let (mut registry, target_mint, target_is_x) = registry_from_fixture(&fixture)?;
+    let (mut registry, target_mint, _) = registry_from_fixture(&fixture)?;
     let candidate = candidate_from_registry(&registry)?;
     let pump_pool: Address = fixture.pump_pool.address.parse()?;
-    let meteora_pool: Address = fixture.meteora_pair.address.parse()?;
     let observed_slot = registry.latest_slot();
     let now = Instant::now();
     let policy = MaterialEventPolicy {
@@ -217,9 +216,6 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
         minimum_price_move_bps: 700,
         maximum_baseline_age: Duration::from_secs(30),
         maximum_notional_ratio_bps: 20_000,
-        safety_buffer_bps: 20,
-        maximum_route_price_age: Duration::from_secs(2),
-        minimum_net_gap_bps: 0,
         ttl: Duration::from_secs(5),
         ttl_slots: 16,
     };
@@ -230,8 +226,6 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
         "surfpool-material-baseline",
         1_000_000,
     );
-    let meteora_reference =
-        deterministic_meteora_observation(meteora_pool, observed_slot, now, target_is_x);
     let pump_trigger = deterministic_pump_observation(
         pump_pool,
         observed_slot,
@@ -247,10 +241,8 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
     {
         bail!("Material Event baseline unexpectedly produced a trigger");
     }
-    if registry.observe_swap(pump_baseline) != SwapObservationResult::Mapped(target_mint)
-        || registry.observe_swap(meteora_reference) != SwapObservationResult::Mapped(target_mint)
-    {
-        bail!("deterministic cross-venue observations did not map to the public fixture");
+    if registry.observe_swap(pump_baseline) != SwapObservationResult::Mapped(target_mint) {
+        bail!("deterministic Pump observation did not map to the public fixture");
     }
     let signal = detector
         .observe(target_mint, &pump_trigger, None, 2, policy)
@@ -259,16 +251,10 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
         bail!("deterministic trigger observation did not map to the public fixture");
     }
     let selection = registry
-        .evaluate_material_route_for_event(
-            target_mint,
-            signal.trigger_venue,
-            signal.trigger_pool,
-            policy,
-            now + Duration::from_millis(1),
-        )
+        .evaluate_material_route_for_event(target_mint, signal.trigger_venue, signal.trigger_pool)
         .selection
-        .context("deterministic material event failed cross-venue route validation")?;
-    if selection.key != candidate.key || selection.observed_gap_bps < selection.required_gap_bps {
+        .context("deterministic material event failed structural route selection")?;
+    if selection.key != candidate.key {
         bail!("Material Event selected an invalid Surfpool route");
     }
     let valid_until_slot = candidate
@@ -283,10 +269,7 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
         trigger_signature: signal.trigger_signature,
         trigger_trade_quote_lamports: signal.trigger_trade_quote_lamports,
         trigger_price_move_bps: signal.price_move_bps,
-        observed_gap_bps: selection.observed_gap_bps,
-        pump_fee_bps: selection.pump_fee_bps,
-        meteora_fee_bps: selection.meteora_fee_bps,
-        required_gap_bps: selection.required_gap_bps,
+        observed_route: None,
         valid_until_slot,
         candidate,
     };
@@ -329,27 +312,6 @@ fn deterministic_pump_observation(
         quote_amount: 100_000_000,
         pool_base_token_reserves: 1_000_000,
         pool_quote_token_reserves: quote_reserves,
-    }
-}
-
-fn deterministic_meteora_observation(
-    pool: Address,
-    slot: u64,
-    observed_at: Instant,
-    target_is_x: bool,
-) -> SwapObservation {
-    SwapObservation::Meteora {
-        slot,
-        ingress_observed_at: observed_at,
-        id: SwapEventId {
-            signature: "surfpool-meteora-reference".to_owned(),
-            transaction_index: 0,
-            event_ordinal: 0,
-        },
-        pool,
-        swap_for_y: target_is_x,
-        consumed_amount_in: 250_000,
-        amount_out: 100_000_000,
     }
 }
 

@@ -669,8 +669,6 @@ async fn main() -> Result<()> {
                                         target,
                                         signal.trigger_venue,
                                         signal.trigger_pool,
-                                        config.material_event,
-                                        Instant::now(),
                                     );
                                     emit_material_route_rejections(
                                         &material_runtime.monitor,
@@ -1630,8 +1628,6 @@ fn publish_ready_material_triggers(
             pending.signal.target_mint,
             pending.signal.trigger_venue,
             pending.signal.trigger_pool,
-            config.material_event,
-            now,
         );
         let Some(current_selection) = route_evaluation.selection else {
             emit_material_route_rejections(&runtime.monitor, &pending.signal, &route_evaluation);
@@ -1689,10 +1685,7 @@ fn publish_ready_material_triggers(
                 trigger_signature: pending.signal.trigger_signature,
                 trigger_trade_quote_lamports: pending.signal.trigger_trade_quote_lamports,
                 trigger_price_move_bps: pending.signal.price_move_bps,
-                observed_gap_bps: pending.selection.observed_gap_bps,
-                pump_fee_bps: pending.selection.pump_fee_bps,
-                meteora_fee_bps: pending.selection.meteora_fee_bps,
-                required_gap_bps: pending.selection.required_gap_bps,
+                observed_route: None,
                 valid_until_slot,
                 candidate,
             },
@@ -2117,13 +2110,7 @@ mod tests {
             pump_pool: Address::new([2; 32]),
             meteora_pool: Address::new([3; 32]),
         };
-        let selection = MaterialRouteSelection {
-            key,
-            observed_gap_bps: 500,
-            pump_fee_bps: 100,
-            meteora_fee_bps: 200,
-            required_gap_bps: 320,
-        };
+        let selection = MaterialRouteSelection { key };
         let signal = |byte| MaterialSignal {
             trigger_id: TriggerId([byte; 32]),
             trigger_venue: TriggerVenue::Pump,

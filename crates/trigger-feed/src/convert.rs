@@ -1,6 +1,7 @@
 use arb_contracts::{
     Address, CandidateId, CandidateKey, CandidateUpdate, ExecutionProfileId, ExecutionTrigger,
-    MarketExecutionContext, SnapshotRef, TriggerEnvelope, TriggerId, TriggerVenue,
+    MarketExecutionContext, ObservedRouteTelemetry, SnapshotRef, TriggerEnvelope, TriggerId,
+    TriggerVenue,
 };
 use thiserror::Error;
 
@@ -30,6 +31,12 @@ impl From<TriggerEnvelope> for pb::TriggerEnvelope {
 
 impl From<ExecutionTrigger> for pb::ExecutionTrigger {
     fn from(value: ExecutionTrigger) -> Self {
+        let observed_route = value.observed_route.unwrap_or(ObservedRouteTelemetry {
+            observed_gap_bps: 0,
+            pump_fee_bps: 0,
+            meteora_fee_bps: 0,
+            required_gap_bps: 0,
+        });
         Self {
             trigger_id: value.trigger_id.0.to_vec(),
             execution_profile_id: value.execution_profile_id.0,
@@ -44,10 +51,11 @@ impl From<ExecutionTrigger> for pb::ExecutionTrigger {
             trigger_signature: value.trigger_signature,
             trigger_trade_quote_lamports: value.trigger_trade_quote_lamports,
             trigger_price_move_bps: value.trigger_price_move_bps,
-            observed_gap_bps: value.observed_gap_bps,
-            pump_fee_bps: value.pump_fee_bps,
-            meteora_fee_bps: value.meteora_fee_bps,
-            required_gap_bps: value.required_gap_bps,
+            observed_gap_bps: observed_route.observed_gap_bps,
+            pump_fee_bps: observed_route.pump_fee_bps,
+            meteora_fee_bps: observed_route.meteora_fee_bps,
+            required_gap_bps: observed_route.required_gap_bps,
+            has_observed_route_telemetry: value.observed_route.is_some(),
         }
     }
 }
@@ -124,6 +132,17 @@ impl TryFrom<pb::ExecutionTrigger> for ExecutionTrigger {
             2 => TriggerVenue::Meteora,
             _ => return Err(TriggerConversionError::InvalidTriggerVenue),
         };
+        let observed_route = (value.has_observed_route_telemetry
+            || value.observed_gap_bps != 0
+            || value.pump_fee_bps != 0
+            || value.meteora_fee_bps != 0
+            || value.required_gap_bps != 0)
+            .then_some(ObservedRouteTelemetry {
+                observed_gap_bps: value.observed_gap_bps,
+                pump_fee_bps: value.pump_fee_bps,
+                meteora_fee_bps: value.meteora_fee_bps,
+                required_gap_bps: value.required_gap_bps,
+            });
         Ok(Self {
             trigger_id,
             execution_profile_id: ExecutionProfileId(value.execution_profile_id),
@@ -133,10 +152,7 @@ impl TryFrom<pb::ExecutionTrigger> for ExecutionTrigger {
             trigger_signature: value.trigger_signature,
             trigger_trade_quote_lamports: value.trigger_trade_quote_lamports,
             trigger_price_move_bps: value.trigger_price_move_bps,
-            observed_gap_bps: value.observed_gap_bps,
-            pump_fee_bps: value.pump_fee_bps,
-            meteora_fee_bps: value.meteora_fee_bps,
-            required_gap_bps: value.required_gap_bps,
+            observed_route,
             valid_until_slot: value.valid_until_slot,
             candidate: value
                 .candidate
@@ -250,10 +266,7 @@ mod tests {
             trigger_signature: "signature".to_owned(),
             trigger_trade_quote_lamports: 50_000_000,
             trigger_price_move_bps: 700,
-            observed_gap_bps: 500,
-            pump_fee_bps: 100,
-            meteora_fee_bps: 200,
-            required_gap_bps: 320,
+            observed_route: None,
             valid_until_slot: 15,
             candidate: CandidateUpdate {
                 candidate_id: key.id(),
@@ -295,6 +308,40 @@ mod tests {
         };
         let decoded = TriggerEnvelope::try_from(pb::TriggerEnvelope::from(input.clone()));
         assert_eq!(decoded, Ok(input));
+    }
+
+    #[test]
+    fn compatibility_observed_route_telemetry_round_trips() {
+        let mut input = trigger();
+        input.observed_route = Some(ObservedRouteTelemetry {
+            observed_gap_bps: 300,
+            pump_fee_bps: 10,
+            meteora_fee_bps: 20,
+            required_gap_bps: 200,
+        });
+        let decoded = ExecutionTrigger::try_from(pb::ExecutionTrigger::from(input.clone()));
+        assert_eq!(decoded, Ok(input));
+    }
+
+    #[test]
+    fn legacy_nonzero_route_fields_imply_telemetry_presence() {
+        let mut wire = pb::ExecutionTrigger::from(trigger());
+        wire.observed_gap_bps = 300;
+        wire.pump_fee_bps = 10;
+        wire.meteora_fee_bps = 20;
+        wire.required_gap_bps = 200;
+        wire.has_observed_route_telemetry = false;
+
+        let decoded = ExecutionTrigger::try_from(wire).expect("legacy trigger should decode");
+        assert_eq!(
+            decoded.observed_route,
+            Some(ObservedRouteTelemetry {
+                observed_gap_bps: 300,
+                pump_fee_bps: 10,
+                meteora_fee_bps: 20,
+                required_gap_bps: 200,
+            })
+        );
     }
 
     #[test]

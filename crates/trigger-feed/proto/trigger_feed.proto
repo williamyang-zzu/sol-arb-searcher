@@ -33,6 +33,7 @@ message ExecutionTrigger {
   uint32 pump_fee_bps = 12;
   uint32 meteora_fee_bps = 13;
   uint32 required_gap_bps = 14;
+  bool has_observed_route_telemetry = 15;
 }
 
 message CandidateUpdate {

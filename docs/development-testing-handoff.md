@@ -27,7 +27,7 @@ compact Pump/WSOL intersection Meteora/WSOL universe
 deduplicated successful Swap -> Material Event detector
                     |
                     v
-fresh cross-venue admission signal (not a swap quote)
+event-anchored structural route selection (not a swap quote)
                     |
                     v
 bounded on-demand route/account-coverage materialization
@@ -68,9 +68,13 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - A Pump-triggered event remains anchored to that Pump pool while comparing
   eligible Meteora pools. A Meteora-triggered event remains anchored to that
   Meteora pool while comparing eligible Pump pools.
-- Cross-venue route admission requires present, fresh observed prices but does
-  not require the two latest trades to have comparable notionals. The same-pool
-  baseline comparability check used to detect a material move remains in force.
+- Cross-venue route admission does not require an opposite-venue trade, a fresh
+  opposite-venue trade, comparable cross-venue notionals or an off-chain
+  observed-gap estimate. The same-pool baseline comparability check used to
+  detect the triggering material move remains in force.
+- Searcher chooses one deterministic route from the compact universe, then the
+  bounded materializer validates current account relationships, non-zero TVL,
+  fee state and complete BinArray coverage before a Trigger can be published.
 - Route preparation is on demand; the complete market universe is never fully
   hydrated into execution state.
 - This is the path new production-oriented work should preserve and test first.

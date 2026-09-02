@@ -60,16 +60,16 @@ deferred choices, and minimum verification requirements.
    are not guaranteed to appear in logs.
 2. In the default `material-event` mode, only a deduplicated successful Swap
    already mapped through the Pump/WSOL and Meteora/WSOL intersection can
-   trigger work. Searcher updates lightweight observed market state, applies a
-   configured material-size and pool-movement filter, then requires a fresh
-   direction-neutral cross-venue gap that covers both venue fees and a safety
-   allowance. This is an admission proxy, not an off-chain swap quote or a
-   direction decision.
+   trigger work. Searcher applies the configured material-size and same-pool
+   movement filter, anchors the triggering pool, and deterministically selects
+   one structural route from the compact universe. It does not require an
+   opposite-venue trade or use a cross-venue observed-price gap as admission.
 3. A passing event pins one exact route for bounded on-demand preparation.
    Searcher resolves the token Program, reserves, zero-TVL pool validity,
-   bitmap and drift-aware BinArray coverage only then. After hydration it
-   repeats the freshness and fee-aware gap gate. A still-valid route becomes
-   one short-lived Trigger Feed event; the same market event cannot authorize
+   public fee state, bitmap and drift-aware BinArray coverage only then. A
+   structurally ready and still-valid route becomes one short-lived Trigger
+   Feed event; the Program remains authoritative for executable quotes,
+   direction, complete fill and profit. The same market event cannot authorize
    a second transaction, while a later independent event for the same token can.
 4. `sol-arb-executor-client` consumes Trigger Feed through a tiny FIFO. Overflow
    drops the oldest pending event, disconnect clears pending events, and expiry

@@ -829,8 +829,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-045: Make one-shot Material Events the default execution scheduler
 
-- Status: accepted; the cross-venue notional-comparability clause is superseded
-  by ADR-049
+- Status: accepted; the cross-venue observed-price admission clauses are
+  superseded by ADR-050
 - Decision: the default Searcher path starts from a deduplicated successful
   PumpSwap or Meteora Swap that already maps through the compact
   `Pump WSOL mint ∩ Meteora WSOL mint` universe. A bounded detector compares
@@ -951,8 +951,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-048: Isolate Material Event observations from historical Warm Set metrics
 
-- Status: accepted; the Material Event route-notional clause is superseded by
-  ADR-049
+- Status: accepted; the Material Event route-price admission clauses are
+  superseded by ADR-050
 - Decision: the default Material Event runtime maintains a bounded recent-trade
   book for successful-event deduplication and the latest directional PumpSwap
   and Meteora observations. It does not allocate or update minute-level Pump
@@ -985,7 +985,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-049: Do not gate Material Event routes on cross-venue trade notional
 
-- Status: accepted
+- Status: superseded by ADR-050
 - Decision: `material-event` route admission compares the latest present and
   fresh PumpSwap and Meteora observed prices without requiring the two observed
   trades to have comparable WSOL notionals. The detector's same-pool baseline
@@ -1007,6 +1007,46 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 - Verification: unit coverage proves that Material Event route evaluation
   accepts fresh cross-venue prices with mismatched observed notionals while the
   historical direction-neutral evaluator continues to reject the same input.
+
+## ADR-050: Admit Material Event routes from synchronized structure, not opposite trades
+
+- Status: accepted
+- Decision: `material-event` route admission does not require an
+  opposite-venue trade and does not use cross-venue trade age, notional or an
+  observed price-gap/fee proxy. The triggering venue pool remains fixed. The
+  Searcher deterministically selects one exact PumpSwap/Meteora route from the
+  compact relationship universe without hydrating the whole universe or
+  treating the selection step as an off-chain swap quote.
+- Decision: the selected exact route enters the existing bounded on-demand
+  materializer. A Trigger may be published only after current synchronized
+  accounts pass relationship and token-ownership checks, Meteora reserves show
+  non-zero TVL, public fee state is valid, and the bounded BinArray/bitmap
+  account coverage is complete. Existing TTL, minimum-context-slot, stream
+  continuity, generation fencing and one-trigger/one-build checks remain fail
+  closed. The Program remains the sole authority for executable quotes,
+  direction, complete fill and profit.
+- Decision: `historical-spam` retains observed-trade presence, freshness,
+  notional, Opportunity and ranking semantics. Existing structured rejection
+  values remain versioned compatibility values. Trigger observed-route gap and
+  fee evidence becomes optional: existing protobuf field numbers and schema
+  version are retained, with an explicit presence bit so mixed Searcher and
+  Executor versions continue to decode safely.
+- Rationale: under continuous account ingestion, an idle Meteora pool can have
+  current executable state even when it has no recent trade. Its stale last
+  trade price may be the very reason an execution-time dislocation exists, so a
+  trade-presence or trade-age prerequisite rejects useful events before current
+  accounts and the Program can evaluate them.
+- Consequence: the default path may materialize and simulate more routes that
+  are ultimately unprofitable. That is intentional: account readiness,
+  simulation and Program invariants remain the safety gates. One event still
+  selects at most one route; exhaustive multi-pool execution-time comparison is
+  deferred. Material route-age, route safety-buffer and minimum observed-gap
+  runtime settings are removed from the default configuration surface.
+- Verification: Searcher unit coverage proves no opposite trade history is
+  required and trigger-pool anchoring is preserved; historical tests retain
+  missing/stale/notional behavior; contract and Trigger Feed tests cover absent
+  and compatibility observed-route telemetry; the gated Surfpool path no
+  longer injects an opposite-venue reference trade before route preparation.
 
 ## Decision update rule
 

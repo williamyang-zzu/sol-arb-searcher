@@ -143,18 +143,11 @@ impl SearcherConfig {
                 "30000",
             )?),
             maximum_notional_ratio_bps: parse("SEARCHER_MATERIAL_MAX_NOTIONAL_RATIO_BPS", "20000")?,
-            maximum_route_price_age: Duration::from_millis(parse(
-                "SEARCHER_MATERIAL_MAX_ROUTE_PRICE_AGE_MS",
-                "2000",
-            )?),
-            safety_buffer_bps: parse("SEARCHER_MATERIAL_SAFETY_BUFFER_BPS", "20")?,
-            minimum_net_gap_bps: parse("SEARCHER_MATERIAL_MIN_NET_GAP_BPS", "0")?,
             ttl: Duration::from_millis(parse("MATERIAL_EVENT_TTL_MS", "2000")?),
             ttl_slots: parse("MATERIAL_EVENT_TTL_SLOTS", "5")?,
         };
         if !material_event.is_valid()
             || material_event.maximum_baseline_age > Duration::from_secs(300)
-            || material_event.maximum_route_price_age > Duration::from_secs(60)
             || material_event.ttl > Duration::from_secs(10)
         {
             bail!("Searcher Material Event policy is invalid or unbounded");

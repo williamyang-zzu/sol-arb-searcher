@@ -415,10 +415,7 @@ fn log_material_trigger_ready(trigger: &ExecutionTrigger) {
         meteora_pool = %trigger.candidate.key.meteora_pool,
         trigger_trade_quote_lamports = trigger.trigger_trade_quote_lamports,
         trigger_price_move_bps = trigger.trigger_price_move_bps,
-        observed_gap_bps = trigger.observed_gap_bps,
-        pump_fee_bps = trigger.pump_fee_bps,
-        meteora_fee_bps = trigger.meteora_fee_bps,
-        required_gap_bps = trigger.required_gap_bps,
+        observed_route_telemetry = trigger.observed_route.is_some(),
         candidate_age_ms,
         "material execution trigger ready for one transaction build"
     );

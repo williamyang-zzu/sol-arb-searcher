@@ -34,7 +34,7 @@ one atomic executor call at a time:
 ```text
 public chain updates
     -> pool registry with multiple token/pool candidates
-    -> successful-Swap Material Event and fee-aware pair selection in the searcher
+    -> successful-Swap Material Event and event-anchored structural pair selection
     -> one PumpSwap pool + one Meteora pool + one fixed input amount
     -> fixed-direction or on-chain best-direction executor instruction
     -> final on-chain profit and balance invariants
@@ -237,13 +237,17 @@ on-demand materialization, and the Material Event to Trigger Feed simulation
 boundary cover this architecture. This is not permission to weaken account
 coverage or publish partially materialized state.
 
-The default Material Event runtime now separates bounded recent-trade state
-from the retained historical candidate statistics. It keeps current
-directional trade observations and event deduplication for fee/freshness
-admission, but does not allocate the 10-second/60-second activity and
-Opportunity windows, wait for rolling warm-up, rank a Warm Set, or evaluate the
-legacy Candidate Feed. The event's triggering venue pool remains fixed while
-the Searcher selects a currently admissible pool on the opposite venue.
+The default Material Event runtime now separates bounded event-detector state
+from the retained historical candidate statistics. It keeps successful-event
+deduplication and comparable same-pool baselines for detecting a material move,
+but does not require an opposite-venue trade or use cross-venue trade freshness,
+notional or observed-gap admission. It also does not allocate the
+10-second/60-second activity and Opportunity windows, wait for rolling warm-up,
+rank a Warm Set, or evaluate the legacy Candidate Feed. The event's triggering
+venue pool remains fixed while the Searcher deterministically selects one
+structurally eligible opposite-venue pool. The bounded materializer then checks
+current account relationships, non-zero TVL, fee state and complete account
+coverage before a Trigger may be published.
 
 ## Active handoff milestone: physical-server acceptance
 

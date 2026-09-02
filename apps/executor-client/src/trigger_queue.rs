@@ -97,10 +97,7 @@ mod tests {
             trigger_signature: format!("signature-{byte}"),
             trigger_trade_quote_lamports: 50_000_000,
             trigger_price_move_bps: 700,
-            observed_gap_bps: 500,
-            pump_fee_bps: 100,
-            meteora_fee_bps: 200,
-            required_gap_bps: 320,
+            observed_route: None,
             valid_until_slot: 15,
             candidate: CandidateUpdate {
                 candidate_id: key.id(),

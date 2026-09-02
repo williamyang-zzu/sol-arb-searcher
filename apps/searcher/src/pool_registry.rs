@@ -15,12 +15,11 @@ use arb_protocol_adapters::{
 
 use crate::{
     coverage::{self, CoverageError, CoveragePolicy, SUPPORT_ACCOUNT_ARRAY_RADIUS},
-    material_event::{MaterialEventPolicy, SelectionMode},
+    material_event::SelectionMode,
     materializer::{MaterializationRequest, MaterializedRoute, PairMaterializationRef},
     opportunity::{
-        evaluate_direction_neutral_gap, evaluate_material_direction_neutral_gap,
-        DirectionNeutralGapEvaluation, OpportunitySelectionPolicy, OpportunitySummary,
-        OpportunityWindow, VenuePrices,
+        evaluate_direction_neutral_gap, DirectionNeutralGapEvaluation, OpportunitySelectionPolicy,
+        OpportunitySummary, OpportunityWindow, VenuePrices,
     },
     rolling_metrics::{PumpMetrics, RecentTradeBook, RollingMetrics},
     swap_observation::SwapObservation,
@@ -52,10 +51,6 @@ pub struct CandidateContext {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MaterialRouteSelection {
     pub key: CandidateKey,
-    pub observed_gap_bps: u32,
-    pub pump_fee_bps: u32,
-    pub meteora_fee_bps: u32,
-    pub required_gap_bps: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -386,14 +381,11 @@ impl PoolRegistry {
 
     /// Evaluates routes causally anchored to the pool that emitted a Material Event.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn evaluate_material_route_for_event(
         &self,
         target: Address,
         trigger_venue: TriggerVenue,
         trigger_pool: Address,
-        policy: MaterialEventPolicy,
-        now: Instant,
     ) -> MaterialRouteEvaluation {
         let Some(entry) = self.universe.entry(target) else {
             return MaterialRouteEvaluation::rejected(
@@ -440,88 +432,36 @@ impl PoolRegistry {
                 MaterialRouteRejectionReason::MissingMeteoraPair,
             );
         }
-        let Some(pump_global) = self.pump_global.as_ref() else {
+        if self.pump_global.is_none() {
             return MaterialRouteEvaluation::rejected(
                 (trigger_venue == TriggerVenue::Pump).then_some(trigger_pool),
                 (trigger_venue == TriggerVenue::Meteora).then_some(trigger_pool),
                 MaterialRouteRejectionReason::MissingPumpFeeState,
             );
-        };
-        let pump_fee_bps = pump_global.fees.total_bps();
-        let mut eligible = Vec::new();
-        let mut rejections = Vec::new();
-        for pump_pool in pump_pools {
-            for meteora_pool in &meteora_pools {
-                let evaluation = evaluate_material_direction_neutral_gap(
-                    self.recent_trades.pump_prices(pump_pool),
-                    self.recent_trades.meteora_prices(*meteora_pool),
-                    now,
-                    policy.maximum_route_price_age,
-                );
-                let Some(observed_gap_bps) = evaluation.valid_gap_bps() else {
-                    rejections.push(MaterialRouteRejection {
-                        pump_pool: Some(pump_pool),
-                        meteora_pool: Some(*meteora_pool),
-                        reason: material_gap_rejection_reason(evaluation),
-                    });
-                    continue;
-                };
-                let Some(pair) = self.meteora_pairs.get(meteora_pool) else {
-                    rejections.push(MaterialRouteRejection {
-                        pump_pool: Some(pump_pool),
-                        meteora_pool: Some(*meteora_pool),
-                        reason: MaterialRouteRejectionReason::MissingMeteoraState,
-                    });
-                    continue;
-                };
-                let (Ok(meteora_fee_rate), Ok(meteora_fee_bps)) = (
-                    pair.fee_parameters.total_rate(),
-                    pair.fee_parameters.total_bps_ceil(),
-                ) else {
-                    rejections.push(MaterialRouteRejection {
-                        pump_pool: Some(pump_pool),
-                        meteora_pool: Some(*meteora_pool),
-                        reason: MaterialRouteRejectionReason::InvalidMeteoraFee,
-                    });
-                    continue;
-                };
-                let required_gap_bps = pump_fee_bps
-                    .saturating_add(meteora_fee_bps)
-                    .saturating_add(policy.safety_buffer_bps)
-                    .saturating_add(policy.minimum_net_gap_bps);
-                if observed_gap_bps < required_gap_bps {
-                    rejections.push(MaterialRouteRejection {
-                        pump_pool: Some(pump_pool),
-                        meteora_pool: Some(*meteora_pool),
-                        reason: MaterialRouteRejectionReason::InsufficientObservedGap,
-                    });
-                    continue;
-                }
-                let selection = MaterialRouteSelection {
-                    key: CandidateKey {
-                        target_mint: target,
-                        pump_pool,
-                        meteora_pool: *meteora_pool,
-                    },
-                    observed_gap_bps,
-                    pump_fee_bps,
-                    meteora_fee_bps,
-                    required_gap_bps,
-                };
-                eligible.push((
-                    observed_gap_bps,
-                    std::cmp::Reverse(meteora_fee_rate),
-                    std::cmp::Reverse(selection.key),
-                    selection,
-                ));
-            }
         }
+        // Material Event admission deliberately does not inspect recent trades,
+        // derive an off-chain gap, or require already-materialized execution
+        // state. The exact anchored route is selected deterministically from the
+        // compact universe, then the existing bounded materializer validates
+        // current accounts, TVL, fees and complete BinArray coverage.
+        let selection = pump_pools
+            .into_iter()
+            .flat_map(|pump_pool| {
+                meteora_pools
+                    .iter()
+                    .copied()
+                    .map(move |meteora_pool| MaterialRouteSelection {
+                        key: CandidateKey {
+                            target_mint: target,
+                            pump_pool,
+                            meteora_pool,
+                        },
+                    })
+            })
+            .min();
         MaterialRouteEvaluation {
-            selection: eligible
-                .into_iter()
-                .max()
-                .map(|(_, _, _, selection)| selection),
-            rejections,
+            selection,
+            rejections: Vec::new(),
         }
     }
 
@@ -626,10 +566,6 @@ impl PoolRegistry {
                     pump_pool,
                     meteora_pool: *meteora_pool,
                 },
-                observed_gap_bps,
-                pump_fee_bps,
-                meteora_fee_bps,
-                required_gap_bps,
             };
             eligible.push((
                 observed_gap_bps,
@@ -2058,8 +1994,8 @@ mod tests {
     }
 
     #[test]
-    fn material_event_mode_uses_recent_trades_without_historical_warmup() {
-        let mut registry = normalized_replay_fixture_for_mode(false, SelectionMode::MaterialEvent);
+    fn material_event_mode_selects_an_anchored_route_without_trade_history_or_warmup() {
+        let registry = normalized_replay_fixture_for_mode(false, SelectionMode::MaterialEvent);
         let now = Instant::now();
         assert!(registry.rolling_metrics.is_none());
         assert_eq!(
@@ -2071,75 +2007,35 @@ mod tests {
             .routes
             .is_empty());
 
-        let mut fresh_pump = registry.pump_pools[&address(5)].clone();
-        fresh_pump.address = address(30);
-        fresh_pump.base_vault = address(31);
-        fresh_pump.quote_vault = address(32);
-        registry.upsert_pump(fresh_pump, 1_001);
-
-        let pump_trade =
-            pump_observation(now, "material-current-pump".to_owned(), 0, address(30), 100);
-        assert_eq!(
-            registry.observe_swap(pump_trade.clone()),
-            SwapObservationResult::Mapped(address(1))
-        );
-        assert_eq!(
-            registry.observe_swap(pump_trade),
-            SwapObservationResult::Rejected
-        );
-        assert_eq!(
-            registry.observe_swap(SwapObservation::Meteora {
-                slot: 101,
-                ingress_observed_at: now,
-                id: SwapEventId {
-                    signature: "material-trigger-meteora".to_owned(),
-                    transaction_index: 0,
-                    event_ordinal: 0,
-                },
-                pool: address(9),
-                swap_for_y: true,
-                // Deliberately much larger than the Pump observation. Material
-                // Event route admission must not inherit historical notional
-                // comparability semantics.
-                consumed_amount_in: 1_000,
-                amount_out: 1_100,
-            }),
-            SwapObservationResult::Mapped(address(1))
-        );
-
-        let policy = MaterialEventPolicy {
-            minimum_quote_lamports: 1,
-            minimum_price_move_bps: 1,
-            maximum_baseline_age: std::time::Duration::from_secs(30),
-            maximum_notional_ratio_bps: 20_000,
-            maximum_route_price_age: std::time::Duration::from_secs(2),
-            safety_buffer_bps: 20,
-            minimum_net_gap_bps: 0,
-            ttl: std::time::Duration::from_secs(2),
-            ttl_slots: 5,
-        };
         let selected = registry
-            .evaluate_material_route_for_event(
-                address(1),
-                TriggerVenue::Meteora,
-                address(9),
-                policy,
-                now,
-            )
+            .evaluate_material_route_for_event(address(1), TriggerVenue::Pump, address(5))
             .selection
-            .expect("fresh current route must ignore cross-venue trade notional mismatch");
-        assert_eq!(selected.key.pump_pool, address(30));
+            .expect("structural route must not require either venue's trade history");
+        assert_eq!(selected.key.pump_pool, address(5));
         assert_eq!(selected.key.meteora_pool, address(9));
-        assert!(registry
-            .evaluate_material_route_for_event(
-                address(1),
-                TriggerVenue::Pump,
-                address(5),
-                policy,
-                now,
-            )
+        let meteora_triggered = registry
+            .evaluate_material_route_for_event(address(1), TriggerVenue::Meteora, address(9))
             .selection
-            .is_none());
+            .expect("Meteora-triggered structural route must remain anchored");
+        assert_eq!(meteora_triggered.key.meteora_pool, address(9));
+        let invalid_trigger =
+            registry.evaluate_material_route_for_event(address(1), TriggerVenue::Pump, address(99));
+        assert_eq!(invalid_trigger.selection, None);
+        assert_eq!(
+            invalid_trigger.rejections[0].reason,
+            MaterialRouteRejectionReason::MissingPumpPool
+        );
+        assert_eq!(
+            registry.evaluate_material_route(address(1), Some(address(5)), 0, 0, now),
+            MaterialRouteEvaluation {
+                selection: None,
+                rejections: vec![MaterialRouteRejection {
+                    pump_pool: Some(address(5)),
+                    meteora_pool: Some(address(9)),
+                    reason: MaterialRouteRejectionReason::MissingBothTrades,
+                }],
+            }
+        );
         assert!(registry.opportunities.is_empty());
     }
 
@@ -2179,18 +2075,7 @@ mod tests {
             .expect("fresh ten-percent gap must cover fixture fees");
         assert_eq!(selection.key.pump_pool, address(5));
         assert_eq!(selection.key.meteora_pool, address(9));
-        assert_eq!(
-            selection.required_gap_bps,
-            selection
-                .pump_fee_bps
-                .saturating_add(selection.meteora_fee_bps)
-                .saturating_add(20)
-        );
-        let excessive_buffer = selection
-            .observed_gap_bps
-            .saturating_sub(selection.pump_fee_bps)
-            .saturating_sub(selection.meteora_fee_bps)
-            .saturating_add(1);
+        let excessive_buffer = 10_000;
         let rejected = registry.evaluate_material_route(
             address(1),
             Some(address(5)),

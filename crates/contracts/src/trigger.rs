@@ -35,6 +35,16 @@ pub enum TriggerVenue {
     Meteora,
 }
 
+/// Optional advisory evidence retained for compatibility with observed-gap
+/// schedulers. Structural Material Event admission deliberately omits it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ObservedRouteTelemetry {
+    pub observed_gap_bps: u32,
+    pub pump_fee_bps: u32,
+    pub meteora_fee_bps: u32,
+    pub required_gap_bps: u32,
+}
+
 /// One short-lived permission to build at most one unique transaction.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionTrigger {
@@ -46,10 +56,7 @@ pub struct ExecutionTrigger {
     pub trigger_signature: String,
     pub trigger_trade_quote_lamports: u64,
     pub trigger_price_move_bps: u32,
-    pub observed_gap_bps: u32,
-    pub pump_fee_bps: u32,
-    pub meteora_fee_bps: u32,
-    pub required_gap_bps: u32,
+    pub observed_route: Option<ObservedRouteTelemetry>,
     pub valid_until_slot: u64,
     pub candidate: CandidateUpdate,
 }
@@ -67,7 +74,10 @@ impl ExecutionTrigger {
         }
         if self.trigger_signature.is_empty()
             || self.trigger_trade_quote_lamports == 0
-            || self.observed_gap_bps < self.required_gap_bps
+            || self.trigger_price_move_bps == 0
+            || self
+                .observed_route
+                .is_some_and(|route| route.observed_gap_bps < route.required_gap_bps)
         {
             return Err(TriggerContractError::InvalidTelemetry);
         }
@@ -150,10 +160,7 @@ mod tests {
             trigger_signature: "signature".to_owned(),
             trigger_trade_quote_lamports: 50_000_000,
             trigger_price_move_bps: 700,
-            observed_gap_bps: 500,
-            pump_fee_bps: 100,
-            meteora_fee_bps: 200,
-            required_gap_bps: 320,
+            observed_route: None,
             valid_until_slot: 105,
             candidate: CandidateUpdate {
                 candidate_id: key.id(),
@@ -191,6 +198,38 @@ mod tests {
         assert_eq!(
             trigger().validate(106),
             Err(TriggerContractError::ExpiredTrigger)
+        );
+    }
+
+    #[test]
+    fn accepts_absent_observed_route_telemetry() {
+        let value = trigger();
+        assert_eq!(value.observed_route, None);
+        assert_eq!(value.validate(104), Ok(()));
+    }
+
+    #[test]
+    fn rejects_inconsistent_compatibility_telemetry() {
+        let mut value = trigger();
+        value.observed_route = Some(ObservedRouteTelemetry {
+            observed_gap_bps: 99,
+            pump_fee_bps: 10,
+            meteora_fee_bps: 20,
+            required_gap_bps: 100,
+        });
+        assert_eq!(
+            value.validate(104),
+            Err(TriggerContractError::InvalidTelemetry)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_material_price_move() {
+        let mut value = trigger();
+        value.trigger_price_move_bps = 0;
+        assert_eq!(
+            value.validate(104),
+            Err(TriggerContractError::InvalidTelemetry)
         );
     }
 }

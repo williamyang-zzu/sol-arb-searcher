@@ -18,6 +18,6 @@ pub use monitor::{
 };
 pub use outcome::{AttemptId, AttemptOutcome, TerminalState};
 pub use trigger::{
-    ExecutionTrigger, TriggerContractError, TriggerEnvelope, TriggerId, TriggerVenue,
-    CURRENT_TRIGGER_SCHEMA_VERSION,
+    ExecutionTrigger, ObservedRouteTelemetry, TriggerContractError, TriggerEnvelope, TriggerId,
+    TriggerVenue, CURRENT_TRIGGER_SCHEMA_VERSION,
 };
