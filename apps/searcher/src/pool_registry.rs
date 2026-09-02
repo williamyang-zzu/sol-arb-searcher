@@ -18,8 +18,9 @@ use crate::{
     material_event::{MaterialEventPolicy, SelectionMode},
     materializer::{MaterializationRequest, MaterializedRoute, PairMaterializationRef},
     opportunity::{
-        evaluate_direction_neutral_gap, DirectionNeutralGapEvaluation, OpportunitySelectionPolicy,
-        OpportunitySummary, OpportunityWindow, VenuePrices,
+        evaluate_direction_neutral_gap, evaluate_material_direction_neutral_gap,
+        DirectionNeutralGapEvaluation, OpportunitySelectionPolicy, OpportunitySummary,
+        OpportunityWindow, VenuePrices,
     },
     rolling_metrics::{PumpMetrics, RecentTradeBook, RollingMetrics},
     swap_observation::SwapObservation,
@@ -451,12 +452,11 @@ impl PoolRegistry {
         let mut rejections = Vec::new();
         for pump_pool in pump_pools {
             for meteora_pool in &meteora_pools {
-                let evaluation = evaluate_direction_neutral_gap(
+                let evaluation = evaluate_material_direction_neutral_gap(
                     self.recent_trades.pump_prices(pump_pool),
                     self.recent_trades.meteora_prices(*meteora_pool),
                     now,
                     policy.maximum_route_price_age,
-                    policy.maximum_route_notional_ratio_bps,
                 );
                 let Some(observed_gap_bps) = evaluation.valid_gap_bps() else {
                     rejections.push(MaterialRouteRejection {
@@ -2098,8 +2098,11 @@ mod tests {
                 },
                 pool: address(9),
                 swap_for_y: true,
-                consumed_amount_in: 10,
-                amount_out: 11,
+                // Deliberately much larger than the Pump observation. Material
+                // Event route admission must not inherit historical notional
+                // comparability semantics.
+                consumed_amount_in: 1_000,
+                amount_out: 1_100,
             }),
             SwapObservationResult::Mapped(address(1))
         );
@@ -2110,7 +2113,6 @@ mod tests {
             maximum_baseline_age: std::time::Duration::from_secs(30),
             maximum_notional_ratio_bps: 20_000,
             maximum_route_price_age: std::time::Duration::from_secs(2),
-            maximum_route_notional_ratio_bps: 20_000,
             safety_buffer_bps: 20,
             minimum_net_gap_bps: 0,
             ttl: std::time::Duration::from_secs(2),
@@ -2125,7 +2127,7 @@ mod tests {
                 now,
             )
             .selection
-            .expect("fresh current route must not wait for rolling warm-up");
+            .expect("fresh current route must ignore cross-venue trade notional mismatch");
         assert_eq!(selected.key.pump_pool, address(30));
         assert_eq!(selected.key.meteora_pool, address(9));
         assert!(registry

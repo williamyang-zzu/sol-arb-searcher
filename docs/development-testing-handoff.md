@@ -68,6 +68,9 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - A Pump-triggered event remains anchored to that Pump pool while comparing
   eligible Meteora pools. A Meteora-triggered event remains anchored to that
   Meteora pool while comparing eligible Pump pools.
+- Cross-venue route admission requires present, fresh observed prices but does
+  not require the two latest trades to have comparable notionals. The same-pool
+  baseline comparability check used to detect a material move remains in force.
 - Route preparation is on demand; the complete market universe is never fully
   hydrated into execution state.
 - This is the path new production-oriented work should preserve and test first.

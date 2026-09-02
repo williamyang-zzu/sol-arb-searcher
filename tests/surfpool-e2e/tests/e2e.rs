@@ -219,7 +219,6 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
         maximum_notional_ratio_bps: 20_000,
         safety_buffer_bps: 20,
         maximum_route_price_age: Duration::from_secs(2),
-        maximum_route_notional_ratio_bps: 20_000,
         minimum_net_gap_bps: 0,
         ttl: Duration::from_secs(5),
         ttl_slots: 16,

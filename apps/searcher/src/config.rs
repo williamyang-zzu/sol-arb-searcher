@@ -147,10 +147,6 @@ impl SearcherConfig {
                 "SEARCHER_MATERIAL_MAX_ROUTE_PRICE_AGE_MS",
                 "2000",
             )?),
-            maximum_route_notional_ratio_bps: parse(
-                "SEARCHER_MATERIAL_MAX_ROUTE_NOTIONAL_RATIO_BPS",
-                "20000",
-            )?,
             safety_buffer_bps: parse("SEARCHER_MATERIAL_SAFETY_BUFFER_BPS", "20")?,
             minimum_net_gap_bps: parse("SEARCHER_MATERIAL_MIN_NET_GAP_BPS", "0")?,
             ttl: Duration::from_millis(parse("MATERIAL_EVENT_TTL_MS", "2000")?),

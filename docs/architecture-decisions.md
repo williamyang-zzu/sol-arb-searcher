@@ -829,7 +829,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-045: Make one-shot Material Events the default execution scheduler
 
-- Status: accepted
+- Status: accepted; the cross-venue notional-comparability clause is superseded
+  by ADR-049
 - Decision: the default Searcher path starts from a deduplicated successful
   PumpSwap or Meteora Swap that already maps through the compact
   `Pump WSOL mint ∩ Meteora WSOL mint` universe. A bounded detector compares
@@ -950,7 +951,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-048: Isolate Material Event observations from historical Warm Set metrics
 
-- Status: accepted
+- Status: accepted; the Material Event route-notional clause is superseded by
+  ADR-049
 - Decision: the default Material Event runtime maintains a bounded recent-trade
   book for successful-event deduplication and the latest directional PumpSwap
   and Meteora observations. It does not allocate or update minute-level Pump
@@ -980,6 +982,31 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 - Verification: Searcher unit tests cover recent-trade deduplication, immediate
   pre-warm-up route admission, trigger-pool anchoring, absence of Opportunity
   state in Material Event mode, and retained historical Warm Set behavior.
+
+## ADR-049: Do not gate Material Event routes on cross-venue trade notional
+
+- Status: accepted
+- Decision: `material-event` route admission compares the latest present and
+  fresh PumpSwap and Meteora observed prices without requiring the two observed
+  trades to have comparable WSOL notionals. The detector's same-pool baseline
+  comparability check remains unchanged because it guards whether two
+  observations can establish a material move in the triggering pool.
+- Decision: `historical-spam` retains its existing cross-venue notional gate and
+  rolling Opportunity semantics. The structured `notional-mismatch` Monitor
+  value remains in the versioned contract for compatibility, although the
+  default Material Event route path no longer emits it.
+- Rationale: a materially sized Swap can itself move the triggering pool and
+  create the short-lived dislocation that the event path is intended to catch.
+  Requiring the other venue's latest trade to have a similar notional can reject
+  that event before execution-time state is checked. Observed prices remain a
+  route-admission signal rather than an off-chain executable quote.
+- Consequence: the default path may prepare more routes whose execution-time
+  quote is not profitable. Account readiness, simulation and the on-chain
+  Program's bidirectional quote, complete-fill, coverage and profit checks stay
+  fail closed and authoritative. No shared feed or executor ABI changes.
+- Verification: unit coverage proves that Material Event route evaluation
+  accepts fresh cross-venue prices with mismatched observed notionals while the
+  historical direction-neutral evaluator continues to reject the same input.
 
 ## Decision update rule
 

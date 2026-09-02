@@ -263,6 +263,12 @@ enum DirectionNeutralGapStage {
     Valid,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NotionalGate {
+    Ignore,
+    Enforce(u32),
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct DirectionNeutralGapEvaluation {
     stage: DirectionNeutralGapStage,
@@ -481,6 +487,42 @@ pub(crate) fn evaluate_direction_neutral_gap(
     maximum_age: Duration,
     maximum_notional_ratio_bps: u32,
 ) -> DirectionNeutralGapEvaluation {
+    evaluate_direction_neutral_gap_with_notional_gate(
+        pump,
+        meteora,
+        now,
+        maximum_age,
+        NotionalGate::Enforce(maximum_notional_ratio_bps),
+    )
+}
+
+/// Compares fresh latest trades without requiring their observed notionals to match.
+///
+/// Material Event route admission uses this path because execution-time state and
+/// profitability remain authoritative in the on-chain Program. Historical
+/// opportunity tracking continues to use [`evaluate_direction_neutral_gap`].
+pub(crate) fn evaluate_material_direction_neutral_gap(
+    pump: VenuePrices,
+    meteora: VenuePrices,
+    now: Instant,
+    maximum_age: Duration,
+) -> DirectionNeutralGapEvaluation {
+    evaluate_direction_neutral_gap_with_notional_gate(
+        pump,
+        meteora,
+        now,
+        maximum_age,
+        NotionalGate::Ignore,
+    )
+}
+
+fn evaluate_direction_neutral_gap_with_notional_gate(
+    pump: VenuePrices,
+    meteora: VenuePrices,
+    now: Instant,
+    maximum_age: Duration,
+    notional_gate: NotionalGate,
+) -> DirectionNeutralGapEvaluation {
     let (pump, meteora) = match (pump.latest_trade, meteora.latest_trade) {
         (None, None) => return DirectionNeutralGapEvaluation::default(),
         (None, Some(_)) => {
@@ -503,11 +545,13 @@ pub(crate) fn evaluate_direction_neutral_gap(
             gap: None,
         };
     }
-    if !comparable_notional(pump, meteora, maximum_notional_ratio_bps) {
-        return DirectionNeutralGapEvaluation {
-            stage: DirectionNeutralGapStage::NotionalMismatch,
-            gap: None,
-        };
+    if let NotionalGate::Enforce(maximum_ratio_bps) = notional_gate {
+        if !comparable_notional(pump, meteora, maximum_ratio_bps) {
+            return DirectionNeutralGapEvaluation {
+                stage: DirectionNeutralGapStage::NotionalMismatch,
+                gap: None,
+            };
+        }
     }
     let gap = match pump.price.cmp(meteora.price) {
         std::cmp::Ordering::Less => ObservedGap {
@@ -753,6 +797,18 @@ mod tests {
         assert!(evaluation.both_prices_fresh());
         assert!(!evaluation.comparable_notional());
         assert_eq!(evaluation.observed_gap_bps(), None);
+    }
+
+    #[test]
+    fn material_gap_accepts_fresh_prices_with_incompatible_trade_sizes() {
+        let now = Instant::now();
+        let (pump, meteora) = prices(now, (100, 100), (1_010, 1_000));
+        let evaluation =
+            evaluate_material_direction_neutral_gap(pump, meteora, now, Duration::from_secs(1));
+        assert!(evaluation.pump_trade_present());
+        assert!(evaluation.meteora_trade_present());
+        assert!(evaluation.both_prices_fresh());
+        assert_eq!(evaluation.observed_gap_bps(), Some(100));
     }
 
     #[test]
