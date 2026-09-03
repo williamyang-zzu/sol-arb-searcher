@@ -37,8 +37,6 @@ pub struct MaterialEventPolicy {
     pub minimum_price_move_bps: u32,
     pub maximum_baseline_age: Duration,
     pub maximum_notional_ratio_bps: u32,
-    pub ttl: Duration,
-    pub ttl_slots: u64,
 }
 
 impl MaterialEventPolicy {
@@ -48,8 +46,6 @@ impl MaterialEventPolicy {
             && self.minimum_price_move_bps > 0
             && !self.maximum_baseline_age.is_zero()
             && self.maximum_notional_ratio_bps >= 10_000
-            && !self.ttl.is_zero()
-            && self.ttl_slots > 0
     }
 }
 
@@ -104,14 +100,6 @@ pub struct MaterialSignal {
     pub trigger_trade_quote_lamports: u64,
     pub trigger_trade_side: MaterialTradeSide,
     pub price_move_bps: u32,
-}
-
-impl MaterialSignal {
-    #[must_use]
-    pub fn expired(&self, now: Instant, current_slot: u64, policy: MaterialEventPolicy) -> bool {
-        now.saturating_duration_since(self.observed_at) >= policy.ttl
-            || current_slot > self.trigger_slot.saturating_add(policy.ttl_slots)
-    }
 }
 
 #[derive(Default)]
@@ -325,8 +313,6 @@ mod tests {
             minimum_price_move_bps: 700,
             maximum_baseline_age: Duration::from_secs(30),
             maximum_notional_ratio_bps: 20_000,
-            ttl: Duration::from_secs(2),
-            ttl_slots: 5,
         }
     }
 
@@ -501,26 +487,5 @@ mod tests {
             .observe(target, &pump(now, 3, 50, 1_160), None, 3, policy())
             .unwrap();
         assert_ne!(first.trigger_id, second.trigger_id);
-    }
-
-    #[test]
-    fn signal_expires_by_time_or_slot() {
-        let now = Instant::now();
-        let signal = MaterialSignal {
-            trigger_id: TriggerId([1; 32]),
-            trigger_venue: TriggerVenue::Pump,
-            target_mint: Address::new([2; 32]),
-            trigger_pool: Address::new([3; 32]),
-            trigger_slot: 10,
-            observed_at: now,
-            observed_at_unix_ms: 1,
-            trigger_signature: "signature".to_owned(),
-            trigger_trade_quote_lamports: 50_000_000,
-            trigger_trade_side: MaterialTradeSide::Buy,
-            price_move_bps: 700,
-        };
-        assert!(!signal.expired(now + Duration::from_millis(1_999), 15, policy()));
-        assert!(signal.expired(now + Duration::from_secs(2), 15, policy()));
-        assert!(signal.expired(now, 16, policy()));
     }
 }

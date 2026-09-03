@@ -378,23 +378,8 @@ async fn material_account_readiness(
     }
 }
 
-fn material_trigger_is_expired(
-    config: &ExecutorConfig,
-    trigger: &ExecutionTrigger,
-    observed_slot: u64,
-) -> bool {
-    if trigger.validate(observed_slot).is_err() {
-        return true;
-    }
-    unix_ms().map_or(true, |now_ms| {
-        now_ms
-            .checked_sub(trigger.observed_at_unix_ms)
-            .is_none_or(|age_ms| age_ms >= duration_millis(config.material_event_ttl))
-    })
-}
-
-fn duration_millis(duration: Duration) -> u64 {
-    duration.as_millis().try_into().unwrap_or(u64::MAX)
+fn material_trigger_is_expired(trigger: &ExecutionTrigger, observed_slot: u64) -> bool {
+    trigger.validate(observed_slot).is_err()
 }
 
 fn prune_seen_triggers(seen: &mut HashMap<TriggerId, u64>, observed_slot: u64) {
@@ -479,7 +464,7 @@ async fn run_material_continuous(
         if seen
             .insert(trigger.trigger_id, trigger.valid_until_slot)
             .is_some()
-            || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
+            || material_trigger_is_expired(&trigger, blockhash.context_slot)
         {
             monitor_context.emit(&monitor, MonitorStage::TriggerExpired);
             continue;
@@ -499,7 +484,7 @@ async fn run_material_continuous(
         tokio::time::sleep_until(next_send_at).await;
         let blockhash = blockhash_receiver.borrow().clone();
         if blockhash.fetched_at.elapsed() > config.blockhash_max_age
-            || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
+            || material_trigger_is_expired(&trigger, blockhash.context_slot)
         {
             monitor_context.emit(&monitor, MonitorStage::TriggerExpired);
             continue;
@@ -634,7 +619,7 @@ async fn run_material_smoke(
         if seen
             .insert(trigger.trigger_id, trigger.valid_until_slot)
             .is_some()
-            || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
+            || material_trigger_is_expired(&trigger, blockhash.context_slot)
         {
             monitor_context.emit(&monitor, MonitorStage::TriggerExpired);
             continue;
@@ -658,7 +643,7 @@ async fn run_material_smoke(
         }
         let blockhash = blockhash_receiver.borrow().clone();
         if blockhash.fetched_at.elapsed() > config.blockhash_max_age
-            || material_trigger_is_expired(&config, &trigger, blockhash.context_slot)
+            || material_trigger_is_expired(&trigger, blockhash.context_slot)
         {
             monitor_context.emit(&monitor, MonitorStage::TriggerExpired);
             continue;

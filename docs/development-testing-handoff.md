@@ -59,9 +59,9 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 ### `material-event` — accepted default
 
 - Searcher and Executor must both select the Material Event scheduling mode.
-- One deduplicated qualifying Swap may authorize at most one short-lived
-  Trigger.
-- Trigger Feed is FIFO, bounded, freshness-first, and non-durable.
+- One deduplicated qualifying Swap may authorize at most one Trigger. The
+  original event's wall-clock age and slot do not expire route preparation.
+- Trigger Feed is FIFO, bounded, snapshot-validity checked, and non-durable.
 - Material admission keeps only bounded recent trade observations and per-pool,
   per-side event baselines. It does not create the legacy minute-level activity
   or Opportunity windows and does not wait for their warm-up.
@@ -75,6 +75,10 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - Searcher chooses one deterministic route from the compact universe, then the
   bounded materializer validates current account relationships, non-zero TVL,
   fee state and complete BinArray coverage before a Trigger can be published.
+- Pending work is keyed by the exact route. A newer event for the same route
+  replaces the retained event metadata without cancelling the in-flight
+  materialization. Trigger validity is derived from the materialized account
+  snapshot, not from the age of the Swap that activated the route.
 - Route preparation is on demand; the complete market universe is never fully
   hydrated into execution state.
 - This is the path new production-oriented work should preserve and test first.

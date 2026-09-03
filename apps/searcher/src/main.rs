@@ -1,7 +1,7 @@
 //! Market-data process entry point.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -83,8 +83,8 @@ struct MaterialDiagnostics {
     detected: u64,
     cross_venue_rejected: u64,
     enqueued: u64,
+    coalesced: u64,
     queue_evicted: u64,
-    expired: u64,
     route_changed: u64,
     published: u64,
     no_subscriber: u64,
@@ -98,34 +98,29 @@ struct PendingMaterialEvent {
 struct MaterialRuntime {
     detector: MaterialEventDetector,
     pending: VecDeque<PendingMaterialEvent>,
-    seen: HashMap<TriggerId, Instant>,
+    seen: HashSet<TriggerId>,
+    seen_order: VecDeque<TriggerId>,
     sender: broadcast::Sender<TriggerEnvelope>,
     epoch: u64,
     sequence: u64,
     next_candidate_version: u64,
     capacity: usize,
-    event_ttl: Duration,
     diagnostics: MaterialDiagnostics,
     monitor: MonitorClient,
 }
 
 impl MaterialRuntime {
-    fn new(
-        sender: broadcast::Sender<TriggerEnvelope>,
-        epoch: u64,
-        capacity: usize,
-        event_ttl: Duration,
-    ) -> Self {
+    fn new(sender: broadcast::Sender<TriggerEnvelope>, epoch: u64, capacity: usize) -> Self {
         Self {
             detector: MaterialEventDetector::default(),
             pending: VecDeque::with_capacity(capacity),
-            seen: HashMap::with_capacity(capacity.saturating_mul(2)),
+            seen: HashSet::with_capacity(capacity.saturating_mul(2)),
+            seen_order: VecDeque::with_capacity(capacity.saturating_mul(2)),
             sender,
             epoch,
             sequence: 0,
             next_candidate_version: 1,
             capacity,
-            event_ttl,
             diagnostics: MaterialDiagnostics::default(),
             monitor: MonitorClient::disabled(),
         }
@@ -137,13 +132,33 @@ impl MaterialRuntime {
     }
 
     fn enqueue(&mut self, selection: MaterialRouteSelection, signal: MaterialSignal) {
-        let now = Instant::now();
-        self.seen.retain(|_, expires_at| *expires_at > now);
-        if self.seen.contains_key(&signal.trigger_id) {
+        if !self.seen.insert(signal.trigger_id) {
             return;
         }
-        self.seen
-            .insert(signal.trigger_id, signal.observed_at + self.event_ttl);
+        self.seen_order.push_back(signal.trigger_id);
+        let seen_capacity = self.capacity.saturating_mul(2);
+        while self.seen_order.len() > seen_capacity {
+            if let Some(trigger_id) = self.seen_order.pop_front() {
+                self.seen.remove(&trigger_id);
+            }
+        }
+        if let Some(existing) = self
+            .pending
+            .iter_mut()
+            .find(|pending| pending.selection.key == selection.key)
+        {
+            let incoming_order = (signal.trigger_slot, signal.observed_at_unix_ms);
+            let existing_order = (
+                existing.signal.trigger_slot,
+                existing.signal.observed_at_unix_ms,
+            );
+            if incoming_order >= existing_order {
+                *existing = PendingMaterialEvent { selection, signal };
+            }
+            self.diagnostics.coalesced = self.diagnostics.coalesced.saturating_add(1);
+            self.diagnostics.enqueued = self.diagnostics.enqueued.saturating_add(1);
+            return;
+        }
         if self.pending.len() >= self.capacity {
             self.pending.pop_front();
             self.diagnostics.queue_evicted = self.diagnostics.queue_evicted.saturating_add(1);
@@ -161,6 +176,7 @@ impl MaterialRuntime {
         self.detector.clear();
         self.pending.clear();
         self.seen.clear();
+        self.seen_order.clear();
     }
 }
 
@@ -553,13 +569,9 @@ async fn main() -> Result<()> {
             config.opportunity_selection,
         )
     });
-    let mut material_runtime = MaterialRuntime::new(
-        trigger_sender,
-        epoch,
-        config.trigger_feed_capacity,
-        config.material_event.ttl,
-    )
-    .with_monitor(monitor);
+    let mut material_runtime =
+        MaterialRuntime::new(trigger_sender, epoch, config.trigger_feed_capacity)
+            .with_monitor(monitor);
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
     let (support_refresh_sender, mut support_refresh_receiver) = mpsc::channel(1);
     let (materialization_sender, mut materialization_receiver) =
@@ -1315,7 +1327,7 @@ async fn main() -> Result<()> {
                     pending_material_events = material_runtime.pending.len(),
                     material_events_detected = material_runtime.diagnostics.detected,
                     material_events_enqueued = material_runtime.diagnostics.enqueued,
-                    material_events_expired = material_runtime.diagnostics.expired,
+                    material_events_coalesced = material_runtime.diagnostics.coalesced,
                     cross_venue_rejected = material_runtime.diagnostics.cross_venue_rejected,
                     triggers_published = material_runtime.diagnostics.published,
                     trigger_no_subscriber = material_runtime.diagnostics.no_subscriber,
@@ -1433,8 +1445,8 @@ async fn main() -> Result<()> {
                     material_events_detected = material_runtime.diagnostics.detected,
                     material_cross_venue_rejected = material_runtime.diagnostics.cross_venue_rejected,
                     material_events_enqueued = material_runtime.diagnostics.enqueued,
+                    material_events_coalesced = material_runtime.diagnostics.coalesced,
                     material_queue_evicted = material_runtime.diagnostics.queue_evicted,
-                    material_events_expired = material_runtime.diagnostics.expired,
                     material_route_changed = material_runtime.diagnostics.route_changed,
                     material_triggers_published = material_runtime.diagnostics.published,
                     material_trigger_no_subscriber = material_runtime.diagnostics.no_subscriber,
@@ -1613,17 +1625,9 @@ fn publish_ready_material_triggers(
     runtime: &mut MaterialRuntime,
     now_unix_ms: u64,
 ) {
-    let now = Instant::now();
     let current_slot = registry.latest_slot();
     let mut retained = VecDeque::with_capacity(runtime.pending.len());
     while let Some(mut pending) = runtime.pending.pop_front() {
-        if pending
-            .signal
-            .expired(now, current_slot, config.material_event)
-        {
-            runtime.diagnostics.expired = runtime.diagnostics.expired.saturating_add(1);
-            continue;
-        }
         let route_evaluation = registry.evaluate_material_route_for_event(
             pending.signal.target_mint,
             pending.signal.trigger_venue,
@@ -1644,16 +1648,11 @@ fn publish_ready_material_triggers(
             retained.push_back(pending);
             continue;
         };
-        let event_deadline = pending
-            .signal
-            .trigger_slot
-            .saturating_add(config.material_event.ttl_slots);
-        let route_deadline = context
+        let valid_until_slot = context
             .source_slot
             .saturating_add(config.candidate_ttl_slots);
-        let valid_until_slot = event_deadline.min(route_deadline);
-        if valid_until_slot < context.source_slot || current_slot > valid_until_slot {
-            runtime.diagnostics.expired = runtime.diagnostics.expired.saturating_add(1);
+        if current_slot > valid_until_slot {
+            retained.push_back(pending);
             continue;
         }
         let candidate_version = runtime.next_candidate_version;
@@ -2102,38 +2101,52 @@ mod tests {
     }
 
     #[test]
-    fn material_runtime_deduplicates_events_not_tokens_and_evicts_oldest() {
+    fn material_runtime_coalesces_latest_event_per_route_and_evicts_oldest_route() {
         let (sender, _) = broadcast::channel(4);
-        let mut runtime = MaterialRuntime::new(sender, 1, 2, Duration::from_secs(2));
+        let mut runtime = MaterialRuntime::new(sender, 1, 2);
         let key = CandidateKey {
             target_mint: Address::new([1; 32]),
             pump_pool: Address::new([2; 32]),
             meteora_pool: Address::new([3; 32]),
         };
-        let selection = MaterialRouteSelection { key };
-        let signal = |byte| MaterialSignal {
+        let selection = |byte| MaterialRouteSelection {
+            key: CandidateKey {
+                target_mint: Address::new([byte; 32]),
+                pump_pool: Address::new([byte.saturating_add(1); 32]),
+                meteora_pool: Address::new([byte.saturating_add(2); 32]),
+            },
+        };
+        let signal = |byte, key: CandidateKey| MaterialSignal {
             trigger_id: TriggerId([byte; 32]),
             trigger_venue: TriggerVenue::Pump,
             target_mint: key.target_mint,
             trigger_pool: key.pump_pool,
-            trigger_slot: 10,
+            trigger_slot: u64::from(byte),
             observed_at: Instant::now(),
-            observed_at_unix_ms: 1,
+            observed_at_unix_ms: u64::from(byte),
             trigger_signature: format!("signature-{byte}"),
             trigger_trade_quote_lamports: 50_000_000,
             trigger_trade_side: MaterialTradeSide::Buy,
             price_move_bps: 700,
         };
 
-        runtime.enqueue(selection, signal(1));
-        runtime.enqueue(selection, signal(1));
+        let first_route = MaterialRouteSelection { key };
+        runtime.enqueue(first_route, signal(1, key));
+        runtime.enqueue(first_route, signal(1, key));
         assert_eq!(runtime.pending.len(), 1);
-        runtime.enqueue(selection, signal(2));
+        runtime.enqueue(first_route, signal(2, key));
+        assert_eq!(runtime.pending.len(), 1);
+        assert_eq!(runtime.pending[0].signal.trigger_id, TriggerId([2; 32]));
+        assert_eq!(runtime.diagnostics.coalesced, 1);
+
+        let second_route = selection(10);
+        runtime.enqueue(second_route, signal(10, second_route.key));
         assert_eq!(runtime.pending.len(), 2);
-        runtime.enqueue(selection, signal(3));
+        let third_route = selection(20);
+        runtime.enqueue(third_route, signal(20, third_route.key));
         assert_eq!(runtime.pending.len(), 2);
         assert_eq!(runtime.diagnostics.queue_evicted, 1);
-        assert_eq!(runtime.pending[0].signal.trigger_id, TriggerId([2; 32]));
-        assert_eq!(runtime.pending[1].signal.trigger_id, TriggerId([3; 32]));
+        assert_eq!(runtime.pending[0].selection, second_route);
+        assert_eq!(runtime.pending[1].selection, third_route);
     }
 }

@@ -216,8 +216,6 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
         minimum_price_move_bps: 700,
         maximum_baseline_age: Duration::from_secs(30),
         maximum_notional_ratio_bps: 20_000,
-        ttl: Duration::from_secs(5),
-        ttl_slots: 16,
     };
     let pump_baseline = deterministic_pump_observation(
         pump_pool,
@@ -257,9 +255,7 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
     if selection.key != candidate.key {
         bail!("Material Event selected an invalid Surfpool route");
     }
-    let valid_until_slot = candidate
-        .valid_until_slot
-        .min(signal.trigger_slot.saturating_add(policy.ttl_slots));
+    let valid_until_slot = candidate.valid_until_slot;
     let trigger = ExecutionTrigger {
         trigger_id: signal.trigger_id,
         execution_profile_id: ExecutionProfileId(1),

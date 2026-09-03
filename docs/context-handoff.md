@@ -170,9 +170,9 @@ and sender outcomes for success/revert/expiry.
 The workspace now contains the first Searcher and Executor Client runtime:
 Yellowstone account/transaction/slot ingestion, fail-closed RPC reconciliation,
 protocol decoders, a compact cross-DEX universe, a one-shot Material Event
-detector, a separate non-durable Trigger Feed, a bounded freshness-first event
-queue, the retained historical latest-candidate compatibility path, loopback-first gRPC
-transport, pinned instruction and account construction, reusable-ALT v0
+detector, a separate non-durable Trigger Feed, a bounded snapshot-validated
+event queue, the retained historical latest-candidate compatibility path,
+loopback-first gRPC transport, pinned instruction and account construction, reusable-ALT v0
 compilation, signing, absolute-cadence scheduling, bounded non-confirming
 broadcast, and account-readiness checks.
 Live sending remains disabled by default.
@@ -248,6 +248,11 @@ venue pool remains fixed while the Searcher deterministically selects one
 structurally eligible opposite-venue pool. The bounded materializer then checks
 current account relationships, non-zero TVL, fee state and complete account
 coverage before a Trigger may be published.
+The original Material Event age does not cancel that preparation. Pending work
+is coalesced by exact route so a newer event replaces the retained event
+metadata while reusing in-flight materialization. Trigger expiry is based on the
+current materialized account snapshot rather than the activating Swap timestamp
+or slot.
 
 ## Active handoff milestone: physical-server acceptance
 

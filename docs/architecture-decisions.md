@@ -1010,7 +1010,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-050: Admit Material Event routes from synchronized structure, not opposite trades
 
-- Status: accepted
+- Status: accepted; the event-TTL clause is superseded by ADR-051
 - Decision: `material-event` route admission does not require an
   opposite-venue trade and does not use cross-venue trade age, notional or an
   observed price-gap/fee proxy. The triggering venue pool remains fixed. The
@@ -1047,6 +1047,45 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   missing/stale/notional behavior; contract and Trigger Feed tests cover absent
   and compatibility observed-route telemetry; the gated Surfpool path no
   longer injects an opposite-venue reference trade before route preparation.
+
+## ADR-051: Do not expire Material Event preparation by activating-event age
+
+- Status: accepted
+- Decision: in `material-event` mode, the activating Swap timestamp and slot
+  are retained as observable event identity and diagnostics but do not expire
+  pending route preparation or Executor intake. The
+  `MATERIAL_EVENT_TTL_MS` and `MATERIAL_EVENT_TTL_SLOTS` configuration surface
+  is removed. Trigger validity is derived from the current materialized route
+  snapshot and remains bounded by `valid_until_slot`.
+- Decision: pending work is coalesced by exact route. A newer distinct event
+  for that route replaces the retained event metadata without cancelling an
+  in-flight materialization. Duplicate trigger identities are rejected through
+  a bounded insertion-order set, and the bounded route queue evicts its oldest
+  distinct route under pressure.
+- Decision: removing event-age expiry does not authorize periodic retries after
+  execution. Each retained distinct Material Event can publish at most one
+  Trigger; another execution attempt requires another event. Account
+  relationships, token ownership, non-zero TVL, fee validity, BinArray/bitmap
+  coverage, candidate snapshot validity, current blockhash, readiness,
+  stream-epoch checks and one-trigger/one-build behavior remain fail closed.
+- Rationale: Material Events identify volatile targets and exact structural
+  routes; they are not off-chain executable quotes. The Program quotes current
+  accounts, chooses direction, requires complete fill and enforces profit.
+  Expiring preparation by the activating Swap age prevented current accounts
+  from reaching that authority and repeatedly cancelled slow first-time
+  materialization.
+- Consequence: an event can keep one bounded route preparation alive until it
+  succeeds, is structurally rejected, is superseded on the same route or is
+  evicted by bounded queue pressure. An old event cannot make an old account
+  snapshot executable: stale snapshots are refreshed, and Executor still
+  rejects a Trigger after its snapshot-derived `valid_until_slot`. Program
+  rollback protects execution invariants but not transaction fees, so
+  simulation, bounded concurrency and event-driven one-shot behavior remain
+  operationally important.
+- Verification: Searcher tests cover duplicate identity rejection, latest-event
+  route coalescing and oldest-route eviction; Surfpool derives Trigger validity
+  only from the candidate snapshot; Executor tests and strict linting cover the
+  retained snapshot-slot validation path.
 
 ## Decision update rule
 

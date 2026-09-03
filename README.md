@@ -66,15 +66,18 @@ deferred choices, and minimum verification requirements.
    opposite-venue trade or use a cross-venue observed-price gap as admission.
 3. A passing event pins one exact route for bounded on-demand preparation.
    Searcher resolves the token Program, reserves, zero-TVL pool validity,
-   public fee state, bitmap and drift-aware BinArray coverage only then. A
-   structurally ready and still-valid route becomes one short-lived Trigger
+   public fee state, bitmap and drift-aware BinArray coverage only then. Event
+   age does not cancel preparation; a newer event for the exact route replaces
+   the pending event metadata while reusing the same work. A structurally ready
+   route with a current account snapshot becomes one snapshot-bounded Trigger
    Feed event; the Program remains authoritative for executable quotes,
    direction, complete fill and profit. The same market event cannot authorize
-   a second transaction, while a later independent event for the same token can.
+   a second transaction, while a later independent event can.
 4. `sol-arb-executor-client` consumes Trigger Feed through a tiny FIFO. Overflow
-   drops the oldest pending event, disconnect clears pending events, and expiry
-   is checked before and after account readiness. Rate limiting controls send
-   capacity without turning an event into a persistent target. The prior
+   drops the oldest pending event, disconnect clears pending events, and
+   snapshot validity is checked before and after account readiness. Rate
+   limiting controls send capacity without turning an event into a persistent
+   target. The prior
    rolling Top-10/fixed-cadence scheduler remains available only when both
    processes explicitly select `historical-spam`.
 5. Each attempt uses a fresh cached blockhash, the pre-created reusable ALT,

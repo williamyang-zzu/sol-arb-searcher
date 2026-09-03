@@ -143,12 +143,9 @@ impl SearcherConfig {
                 "30000",
             )?),
             maximum_notional_ratio_bps: parse("SEARCHER_MATERIAL_MAX_NOTIONAL_RATIO_BPS", "20000")?,
-            ttl: Duration::from_millis(parse("MATERIAL_EVENT_TTL_MS", "2000")?),
-            ttl_slots: parse("MATERIAL_EVENT_TTL_SLOTS", "5")?,
         };
         if !material_event.is_valid()
             || material_event.maximum_baseline_age > Duration::from_secs(300)
-            || material_event.ttl > Duration::from_secs(10)
         {
             bail!("Searcher Material Event policy is invalid or unbounded");
         }

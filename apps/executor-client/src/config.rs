@@ -51,7 +51,6 @@ pub struct ExecutorConfig {
     pub trigger_feed_url: String,
     pub scheduling_mode: SchedulingMode,
     pub trigger_queue_capacity: usize,
-    pub material_event_ttl: Duration,
     pub wallet_path: PathBuf,
     pub lookup_table: Pubkey,
     pub profile_id: ExecutionProfileId,
@@ -109,25 +108,17 @@ impl ExecutorConfig {
             &env::var("EXECUTOR_SCHEDULING_MODE").unwrap_or_else(|_| "material-event".to_owned()),
         )?;
         let trigger_queue_capacity = parse("EXECUTOR_EVENT_QUEUE_CAPACITY", "2")?;
-        let material_event_ttl = Duration::from_millis(parse("MATERIAL_EVENT_TTL_MS", "2000")?);
         let blockhash_refresh = Duration::from_millis(parse("BLOCKHASH_REFRESH_MS", "400")?);
         let blockhash_max_age = Duration::from_millis(parse("BLOCKHASH_MAX_AGE_MS", "1500")?);
         let rpc_timeout = Duration::from_millis(parse("EXECUTOR_RPC_TIMEOUT_MS", "3000")?);
         let startup_rpc_max_attempts = parse("EXECUTOR_STARTUP_RPC_MAX_ATTEMPTS", "5")?;
         let startup_rpc_initial_backoff =
             Duration::from_millis(parse("EXECUTOR_STARTUP_RPC_INITIAL_BACKOFF_MS", "200")?);
-        if interval.is_zero()
-            || blockhash_refresh.is_zero()
-            || rpc_timeout.is_zero()
-            || material_event_ttl.is_zero()
-        {
+        if interval.is_zero() || blockhash_refresh.is_zero() || rpc_timeout.is_zero() {
             bail!("executor timing intervals must be greater than zero");
         }
         if !(1..=64).contains(&trigger_queue_capacity) {
             bail!("EXECUTOR_EVENT_QUEUE_CAPACITY must be between 1 and 64");
-        }
-        if material_event_ttl > Duration::from_secs(10) {
-            bail!("MATERIAL_EVENT_TTL_MS must not exceed 10000");
         }
         if !(1..=20).contains(&startup_rpc_max_attempts) {
             bail!("EXECUTOR_STARTUP_RPC_MAX_ATTEMPTS must be between 1 and 20");
@@ -151,7 +142,6 @@ impl ExecutorConfig {
             trigger_feed_url,
             scheduling_mode,
             trigger_queue_capacity,
-            material_event_ttl,
             wallet_path: PathBuf::from(required("WALLET_PATH")?),
             lookup_table: required_parse("ADDRESS_LOOKUP_TABLE")?,
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),

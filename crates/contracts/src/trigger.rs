@@ -209,6 +209,13 @@ mod tests {
     }
 
     #[test]
+    fn activating_event_timestamp_is_diagnostic_not_a_validity_deadline() {
+        let mut value = trigger();
+        value.observed_at_unix_ms = 0;
+        assert_eq!(value.validate(104), Ok(()));
+    }
+
+    #[test]
     fn rejects_inconsistent_compatibility_telemetry() {
         let mut value = trigger();
         value.observed_route = Some(ObservedRouteTelemetry {
