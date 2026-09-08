@@ -1,10 +1,6 @@
 //! Detects short-lived material market events without quoting an executable swap.
 
-use std::{
-    collections::HashMap,
-    str::FromStr,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, str::FromStr, time::Instant};
 
 use anyhow::{bail, Result};
 use arb_contracts::{Address, TriggerId, TriggerVenue};
@@ -35,17 +31,12 @@ impl FromStr for SelectionMode {
 pub struct MaterialEventPolicy {
     pub minimum_quote_lamports: u64,
     pub minimum_price_move_bps: u32,
-    pub maximum_baseline_age: Duration,
-    pub maximum_notional_ratio_bps: u32,
 }
 
 impl MaterialEventPolicy {
     #[must_use]
     pub const fn is_valid(self) -> bool {
-        self.minimum_quote_lamports > 0
-            && self.minimum_price_move_bps > 0
-            && !self.maximum_baseline_age.is_zero()
-            && self.maximum_notional_ratio_bps >= 10_000
+        self.minimum_quote_lamports > 0 && self.minimum_price_move_bps > 0
     }
 }
 
@@ -58,14 +49,11 @@ pub enum MaterialTradeSide {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct BaselineKey {
     pool: Address,
-    side: MaterialTradeSide,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Baseline {
     price: RationalPrice,
-    quote_lamports: u64,
-    observed_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,9 +105,10 @@ pub struct MaterialEventEvaluation {
 impl MaterialEventDetector {
     /// Observes one universe-mapped successful Swap and returns a material signal.
     ///
-    /// The baseline is updated even when the event does not trigger. Pump uses
-    /// its post-swap reserve ratio; Meteora uses same-direction user-effective
-    /// execution price because the pinned event does not expose post-swap bins.
+    /// The baseline is updated even when the event does not trigger. Both
+    /// venues use the successful Swap's user-effective WSOL-per-token price.
+    /// V1 deliberately compares the immediately preceding trade for the pool
+    /// without side, age, or notional-comparability gates.
     pub fn observe(
         &mut self,
         target_mint: Address,
@@ -153,37 +142,15 @@ impl MaterialEventDetector {
         let amount_pass = event.quote_lamports >= policy.minimum_quote_lamports;
         let key = BaselineKey {
             pool: observation.pool(),
-            side: event.side,
         };
-        let Some(previous) = self.baselines.insert(
-            key,
-            Baseline {
-                price: event.price,
-                quote_lamports: event.quote_lamports,
-                observed_at: observation.ingress_observed_at(),
-            },
-        ) else {
+        let Some(previous) = self.baselines.insert(key, Baseline { price: event.price }) else {
             return MaterialEventEvaluation {
                 amount_pass,
                 ..MaterialEventEvaluation::default()
             };
         };
-        let baseline_is_comparable = observation
-            .ingress_observed_at()
-            .saturating_duration_since(previous.observed_at)
-            <= policy.maximum_baseline_age
-            && comparable_notional(
-                previous.quote_lamports,
-                event.quote_lamports,
-                policy.maximum_notional_ratio_bps,
-            );
-        let price_move_bps = if baseline_is_comparable {
-            relative_movement_bps(previous.price, event.price)
-        } else {
-            0
-        };
-        let price_move_pass =
-            baseline_is_comparable && price_move_bps >= policy.minimum_price_move_bps;
+        let price_move_bps = relative_movement_bps(previous.price, event.price);
+        let price_move_pass = price_move_bps >= policy.minimum_price_move_bps;
         let signal = (amount_pass && price_move_pass).then(|| MaterialSignal {
             trigger_id: trigger_id(target_mint, observation.pool(), event.id),
             trigger_venue: event.venue,
@@ -225,9 +192,8 @@ fn normalized_event(
         SwapObservation::Pump {
             id,
             kind,
+            base_amount,
             quote_amount,
-            pool_base_token_reserves,
-            pool_quote_token_reserves,
             ..
         } => Some(NormalizedEvent {
             id,
@@ -237,7 +203,7 @@ fn normalized_event(
                 PumpSwapKind::Sell => MaterialTradeSide::Sell,
             },
             quote_lamports: *quote_amount,
-            price: RationalPrice::new(*pool_quote_token_reserves, *pool_base_token_reserves)?,
+            price: RationalPrice::new(*quote_amount, *base_amount)?,
         }),
         SwapObservation::Meteora {
             id,
@@ -276,14 +242,6 @@ fn trigger_id(target: Address, pool: Address, id: &SwapEventId) -> TriggerId {
     TriggerId(hasher.finalize().into())
 }
 
-fn comparable_notional(left: u64, right: u64, maximum_ratio_bps: u32) -> bool {
-    let smaller = left.min(right);
-    let larger = left.max(right);
-    smaller > 0
-        && u128::from(larger).saturating_mul(10_000)
-            <= u128::from(smaller).saturating_mul(u128::from(maximum_ratio_bps))
-}
-
 fn relative_movement_bps(left: RationalPrice, right: RationalPrice) -> u32 {
     let left_cross = u128::from(left.quote_atoms).saturating_mul(u128::from(right.base_atoms));
     let right_cross = u128::from(right.quote_atoms).saturating_mul(u128::from(left.base_atoms));
@@ -305,18 +263,18 @@ fn relative_movement_bps(left: RationalPrice, right: RationalPrice) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn policy() -> MaterialEventPolicy {
         MaterialEventPolicy {
             minimum_quote_lamports: 50,
             minimum_price_move_bps: 700,
-            maximum_baseline_age: Duration::from_secs(30),
-            maximum_notional_ratio_bps: 20_000,
         }
     }
 
-    fn pump(now: Instant, ordinal: u32, quote: u64, quote_reserve: u64) -> SwapObservation {
+    fn pump(now: Instant, ordinal: u32, quote: u64, base: u64) -> SwapObservation {
         SwapObservation::Pump {
             slot: 100 + u64::from(ordinal),
             ingress_observed_at: now,
@@ -327,10 +285,10 @@ mod tests {
             },
             pool: Address::new([2; 32]),
             kind: PumpSwapKind::Buy,
-            base_amount: 100,
+            base_amount: base,
             quote_amount: quote,
             pool_base_token_reserves: 1_000,
-            pool_quote_token_reserves: quote_reserve,
+            pool_quote_token_reserves: 1_000,
         }
     }
 
@@ -363,7 +321,7 @@ mod tests {
         assert!(detector
             .observe(
                 Address::new([1; 32]),
-                &pump(now, 1, 50, 1_000),
+                &pump(now, 1, 50, 100),
                 None,
                 1,
                 policy()
@@ -372,7 +330,7 @@ mod tests {
         let signal = detector
             .observe(
                 Address::new([1; 32]),
-                &pump(now + Duration::from_millis(1), 2, 60, 1_080),
+                &pump(now + Duration::from_millis(1), 2, 54, 100),
                 None,
                 2,
                 policy(),
@@ -383,28 +341,26 @@ mod tests {
     }
 
     #[test]
-    fn rejects_small_stale_and_incomparable_followups() {
+    fn compares_the_immediately_previous_trade_without_side_age_or_notional_gates() {
         let now = Instant::now();
         let target = Address::new([1; 32]);
         let mut detector = MaterialEventDetector::default();
         assert!(detector
-            .observe(target, &pump(now, 1, 50, 1_000), None, 1, policy())
+            .observe(target, &pump(now, 1, 50, 100), None, 1, policy())
             .is_none());
         assert!(detector
-            .observe(target, &pump(now, 2, 49, 1_100), None, 2, policy())
+            .observe(target, &pump(now, 2, 49, 90), None, 2, policy())
             .is_none());
-        assert!(detector
-            .observe(target, &pump(now, 3, 200, 1_200), None, 3, policy())
-            .is_none());
-        assert!(detector
+        let signal = detector
             .observe(
                 target,
-                &pump(now + Duration::from_secs(31), 4, 100, 1_400),
+                &pump(now + std::time::Duration::from_secs(31), 3, 200, 300),
                 None,
-                4,
+                3,
                 policy(),
             )
-            .is_none());
+            .unwrap();
+        assert!(signal.price_move_bps >= 700);
     }
 
     #[test]
@@ -412,21 +368,21 @@ mod tests {
         let now = Instant::now();
         let target = Address::new([1; 32]);
         let mut detector = MaterialEventDetector::default();
-        detector.evaluate(target, &pump(now, 1, 50, 1_000), None, 1, policy());
+        detector.evaluate(target, &pump(now, 1, 50, 100), None, 1, policy());
 
-        let small = detector.evaluate(target, &pump(now, 2, 49, 1_080), None, 2, policy());
+        let small = detector.evaluate(target, &pump(now, 2, 49, 90), None, 2, policy());
         assert!(!small.amount_pass);
         assert!(small.price_move_pass);
         assert!(small.signal.is_none());
 
-        let weak = detector.evaluate(target, &pump(now, 3, 50, 1_100), None, 3, policy());
+        let weak = detector.evaluate(target, &pump(now, 3, 50, 90), None, 3, policy());
         assert!(weak.amount_pass);
         assert!(!weak.price_move_pass);
         assert!(weak.signal.is_none());
     }
 
     #[test]
-    fn meteora_buy_and_sell_use_wsol_per_token_without_reciprocal_inversion() {
+    fn meteora_buy_and_sell_share_one_wsol_per_token_baseline() {
         let now = Instant::now();
         let target = Address::new([1; 32]);
         let mut detector = MaterialEventDetector::default();
@@ -452,15 +408,16 @@ mod tests {
         assert_eq!(sell.trigger_venue, TriggerVenue::Meteora);
         assert_eq!(sell.price_move_bps, 800);
 
-        assert!(detector
+        let buy_after_sell = detector
             .observe(
                 target,
                 &meteora(now, 3, false, 100, 100),
                 Some(true),
                 3,
-                policy()
+                policy(),
             )
-            .is_none());
+            .unwrap();
+        assert_eq!(buy_after_sell.price_move_bps, 800);
         let buy = detector
             .observe(
                 target,
@@ -479,12 +436,12 @@ mod tests {
         let now = Instant::now();
         let target = Address::new([1; 32]);
         let mut detector = MaterialEventDetector::default();
-        detector.observe(target, &pump(now, 1, 50, 1_000), None, 1, policy());
+        detector.observe(target, &pump(now, 1, 50, 100), None, 1, policy());
         let first = detector
-            .observe(target, &pump(now, 2, 50, 1_080), None, 2, policy())
+            .observe(target, &pump(now, 2, 54, 100), None, 2, policy())
             .unwrap();
         let second = detector
-            .observe(target, &pump(now, 3, 50, 1_160), None, 3, policy())
+            .observe(target, &pump(now, 3, 59, 100), None, 3, policy())
             .unwrap();
         assert_ne!(first.trigger_id, second.trigger_id);
     }

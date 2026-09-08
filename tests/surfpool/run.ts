@@ -447,18 +447,18 @@ async function run(): Promise<void> {
     const forwardArrays = await dlmm.getBinArrayForSwap(targetIsX, 2);
     const reverseArrays = await dlmm.getBinArrayForSwap(!targetIsX, 2);
     currentStage = `meteora-bin-array-selection-forward-${forwardArrays.length}-reverse-${reverseArrays.length}`;
-    const selectedArrays = scenario.startsWith("best")
-      ? [
-          ...new Map(
-            [...forwardArrays, ...reverseArrays].map((array) => [
-              array.publicKey.toBase58(),
-              array,
-            ]),
-          ).values(),
-        ]
-      : scenario.endsWith("forward")
-        ? forwardArrays
-        : reverseArrays;
+    // CandidateUpdate is direction-neutral even when the Executor later uses a
+    // fixed-direction compatibility mode. Keep the fixture's account coverage
+    // identical across scenarios so candidate construction does not depend on
+    // an accidental overlap between the current forward and reverse arrays.
+    const selectedArrays = [
+      ...new Map(
+        [...forwardArrays, ...reverseArrays].map((array) => [
+          array.publicKey.toBase58(),
+          array,
+        ]),
+      ).values(),
+    ];
     if (selectedArrays.length === 0 || selectedArrays.length > 4) {
       throw new Error(
         `scenario requires one to four unique Meteora bin arrays (selected ${selectedArrays.length})`,

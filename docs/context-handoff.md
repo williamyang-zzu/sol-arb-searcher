@@ -35,13 +35,13 @@ one atomic executor call at a time:
 public chain updates
     -> pool registry with multiple token/pool candidates
     -> successful-Swap Material Event and event-anchored structural pair selection
-    -> one PumpSwap pool + one Meteora pool + one fixed input amount
+    -> one PumpSwap pool + one Meteora pool + one bounded burst profile
     -> fixed-direction or on-chain best-direction executor instruction
     -> final on-chain profit and balance invariants
 ```
 
 The default scheduler selects the target token and a single PumpSwap/Meteora
-pool pair for one transaction per qualifying market event. The historical
+pool pair for one globally exclusive short burst per qualifying market event. The historical
 Top-10 cadence remains an explicit compatibility mode rather than the default.
 `execute_best_direction` chooses only between the two
 directions for that supplied pair; it does not search across tokens or pools.
@@ -169,7 +169,7 @@ and sender outcomes for success/revert/expiry.
 
 The workspace now contains the first Searcher and Executor Client runtime:
 Yellowstone account/transaction/slot ingestion, fail-closed RPC reconciliation,
-protocol decoders, a compact cross-DEX universe, a one-shot Material Event
+protocol decoders, a compact cross-DEX universe, a Material Event burst trigger
 detector, a separate non-durable Trigger Feed, a bounded snapshot-validated
 event queue, the retained historical latest-candidate compatibility path,
 loopback-first gRPC transport, pinned instruction and account construction, reusable-ALT v0
@@ -177,7 +177,8 @@ compilation, signing, absolute-cadence scheduling, bounded non-confirming
 broadcast, and account-readiness checks.
 Live sending remains disabled by default.
 
-The independent Monitor is implemented for the default Material Event path.
+The independent Monitor is implemented for the default Material Event path,
+including one burst projection and independently replayable attempts.
 Searcher emits versioned public detection, concrete pool-route selection and
 structured rejection telemetry; Searcher and Executor enqueue later lifecycle
 events without waiting; a background worker delivers them over a private Unix
@@ -193,7 +194,8 @@ harness is implemented and its four real-protocol scenarios have executed
 successfully against a currently viable public-state fixture and a hash-matched
 Executor artifact. The same harness now also validates the default Material
 Event boundary from deterministic normalized Swap observations through route
-validation, Trigger Feed, exactly-once queue intake and local simulation. Live
+validation, Trigger Feed, deduplicated activation, two distinct burst attempts,
+and local simulation. Live
 Yellowstone transport remains a separate read-only acceptance boundary. Any
 mainnet smoke test remains separately authorized.
 
@@ -239,7 +241,7 @@ coverage or publish partially materialized state.
 
 The default Material Event runtime now separates bounded event-detector state
 from the retained historical candidate statistics. It keeps successful-event
-deduplication and comparable same-pool baselines for detecting a material move,
+deduplication and the immediately preceding same-pool trade baseline for detecting a material move,
 but does not require an opposite-venue trade or use cross-venue trade freshness,
 notional or observed-gap admission. It also does not allocate the
 10-second/60-second activity and Opportunity windows, wait for rolling warm-up,
@@ -248,11 +250,11 @@ venue pool remains fixed while the Searcher deterministically selects one
 structurally eligible opposite-venue pool. The bounded materializer then checks
 current account relationships, non-zero TVL, fee state and complete account
 coverage before a Trigger may be published.
-The original Material Event age does not cancel that preparation. Pending work
-is coalesced by exact route so a newer event replaces the retained event
-metadata while reusing in-flight materialization. Trigger expiry is based on the
-current materialized account snapshot rather than the activating Swap timestamp
-or slot.
+Executor rejects stale activations, owns one active burst plus one pending
+candidate, schedules the first attempt immediately, and uses absolute intervals
+without waiting for confirmation. Pending replacement and preemption use only
+price movement plus a configured margin; every attempted send has a distinct
+nonce, message, signature, and Monitor identity.
 
 ## Active handoff milestone: physical-server acceptance
 

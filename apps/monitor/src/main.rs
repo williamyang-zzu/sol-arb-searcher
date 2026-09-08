@@ -29,6 +29,7 @@ async fn main() -> Result<()> {
             reporter::material_events(&config::database_path(), since_ms, limit)
         }
         "attempts" => reporter::attempts(&config::database_path(), since(&mut arguments)?, false),
+        "bursts" => reporter::bursts(&config::database_path(), since(&mut arguments)?),
         "successful" => reporter::attempts(&config::database_path(), since(&mut arguments)?, true),
         "failures" => reporter::failures(&config::database_path(), since(&mut arguments)?),
         "show" => {
@@ -37,7 +38,7 @@ async fn main() -> Result<()> {
                 .context("show requires a public signature, Trigger ID, or attempt key")?;
             reporter::show(&config::database_path(), &identity)
         }
-        _ => bail!("unknown command; use serve, summary, material-events, attempts, successful, failures, or show"),
+        _ => bail!("unknown command; use serve, summary, material-events, bursts, attempts, successful, failures, or show"),
     }
 }
 

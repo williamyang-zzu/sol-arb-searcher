@@ -155,16 +155,40 @@ impl MaterialRuntime {
             if incoming_order >= existing_order {
                 *existing = PendingMaterialEvent { selection, signal };
             }
+            self.pending.make_contiguous().sort_by(|left, right| {
+                right
+                    .signal
+                    .price_move_bps
+                    .cmp(&left.signal.price_move_bps)
+                    .then_with(|| {
+                        right
+                            .signal
+                            .observed_at_unix_ms
+                            .cmp(&left.signal.observed_at_unix_ms)
+                    })
+            });
             self.diagnostics.coalesced = self.diagnostics.coalesced.saturating_add(1);
             self.diagnostics.enqueued = self.diagnostics.enqueued.saturating_add(1);
             return;
         }
-        if self.pending.len() >= self.capacity {
-            self.pending.pop_front();
-            self.diagnostics.queue_evicted = self.diagnostics.queue_evicted.saturating_add(1);
-        }
         self.pending
             .push_back(PendingMaterialEvent { selection, signal });
+        self.pending.make_contiguous().sort_by(|left, right| {
+            right
+                .signal
+                .price_move_bps
+                .cmp(&left.signal.price_move_bps)
+                .then_with(|| {
+                    right
+                        .signal
+                        .observed_at_unix_ms
+                        .cmp(&left.signal.observed_at_unix_ms)
+                })
+        });
+        if self.pending.len() > self.capacity {
+            self.pending.pop_back();
+            self.diagnostics.queue_evicted = self.diagnostics.queue_evicted.saturating_add(1);
+        }
         self.diagnostics.enqueued = self.diagnostics.enqueued.saturating_add(1);
     }
 
@@ -1302,8 +1326,10 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        let material_preparation_due = config.selection_mode == SelectionMode::MaterialEvent
+            && !material_runtime.pending.is_empty();
         if evaluation_due
-            && dirty_candidates.is_dirty()
+            && (dirty_candidates.is_dirty() || material_preparation_due)
             && registry.health() == RegistryHealth::Synced
             && (config.selection_mode == SelectionMode::MaterialEvent
                 || registry.rolling_metrics_are_warm(Instant::now()))
@@ -2101,7 +2127,7 @@ mod tests {
     }
 
     #[test]
-    fn material_runtime_coalesces_latest_event_per_route_and_evicts_oldest_route() {
+    fn material_runtime_coalesces_routes_and_retains_the_strongest_pending_work() {
         let (sender, _) = broadcast::channel(4);
         let mut runtime = MaterialRuntime::new(sender, 1, 2);
         let key = CandidateKey {
@@ -2146,7 +2172,7 @@ mod tests {
         runtime.enqueue(third_route, signal(20, third_route.key));
         assert_eq!(runtime.pending.len(), 2);
         assert_eq!(runtime.diagnostics.queue_evicted, 1);
-        assert_eq!(runtime.pending[0].selection, second_route);
-        assert_eq!(runtime.pending[1].selection, third_route);
+        assert_eq!(runtime.pending[0].selection, third_route);
+        assert_eq!(runtime.pending[1].selection, second_route);
     }
 }

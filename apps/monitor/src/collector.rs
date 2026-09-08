@@ -125,6 +125,9 @@ pub async fn run(
                             landed.fee_lamports,
                         );
                         let mut payload = payload;
+                        payload.gross_wsol_delta_lamports = landed.gross_wsol_delta_lamports;
+                        payload.net_wsol_delta_after_tx_fee_lamports =
+                            landed.net_wsol_delta_after_tx_fee_lamports;
                         payload.error_class = error_class;
                         payload.normalized_error = normalized_error;
                         persist_internal(&writer, &boot_id, &sequence, payload).await;
@@ -161,6 +164,7 @@ fn terminal_payload(
     payload.transaction_index = transaction_index;
     payload.compute_units_consumed = compute_units;
     payload.total_fee_lamports = fee_lamports;
+    payload.burst_send_index = attempt.burst_send_index;
     payload
 }
 

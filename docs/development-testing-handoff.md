@@ -36,7 +36,7 @@ bounded on-demand route/account-coverage materialization
 versioned non-durable Trigger Feed
                     |
                     v
-Executor freshness queue -> readiness -> v0 + reusable ALT
+Executor readiness -> single active burst + one pending -> v0 + reusable ALT
                     |
                     v
 simulate or explicitly authorized broadcast
@@ -49,8 +49,8 @@ independent Monitor pre-execution and terminal-state journal
 ```
 
 Searcher never becomes the final profitability authority. It may decide that a
-public market event is worth one execution attempt and may prepare a conservative
-account superset. The Program still uses execution-time state to quote both
+public market event is worth a bounded short burst and may prepare a conservative
+account superset. The Program still uses execution-time state for every attempt to quote both
 supported directions, choose an eligible direction, require complete fill and
 coverage, execute both legs atomically, and enforce final WSOL profit.
 
@@ -59,26 +59,31 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 ### `material-event` — accepted default
 
 - Searcher and Executor must both select the Material Event scheduling mode.
-- One deduplicated qualifying Swap may authorize at most one Trigger. The
-  original event's wall-clock age and slot do not expire route preparation.
-- Trigger Feed is FIFO, bounded, snapshot-validity checked, and non-durable.
+- One deduplicated qualifying Swap may authorize at most one burst activation.
+  Trigger activation remains bounded by both event age and snapshot validity.
+- Trigger Feed is FIFO, bounded, validity checked, and non-durable.
 - Material admission keeps only bounded recent trade observations and per-pool,
-  per-side event baselines. It does not create the legacy minute-level activity
+  per-pool event baselines. It does not create the legacy minute-level activity
   or Opportunity windows and does not wait for their warm-up.
 - A Pump-triggered event remains anchored to that Pump pool while comparing
   eligible Meteora pools. A Meteora-triggered event remains anchored to that
   Meteora pool while comparing eligible Pump pools.
 - Cross-venue route admission does not require an opposite-venue trade, a fresh
   opposite-venue trade, comparable cross-venue notionals or an off-chain
-  observed-gap estimate. The same-pool baseline comparability check used to
-  detect the triggering material move remains in force.
+  observed-gap estimate. Material detection compares each successful trade to
+  the immediately preceding successful trade in the same pool, independent of
+  trade side; the minimum amount remains a separate admission gate.
 - Searcher chooses one deterministic route from the compact universe, then the
   bounded materializer validates current account relationships, non-zero TVL,
   fee state and complete BinArray coverage before a Trigger can be published.
-- Pending work is keyed by the exact route. A newer event for the same route
-  replaces the retained event metadata without cancelling the in-flight
-  materialization. Trigger validity is derived from the materialized account
-  snapshot, not from the age of the Swap that activated the route.
+- Executor owns exactly one active burst and one short-lived pending activation.
+  The first attempt is scheduled immediately and later attempts use an absolute
+  interval without waiting for prior confirmation. A pending activation can
+  preempt only when its price move clears the configured margin; V1 does not use
+  amount ratios or a composite score for preemption.
+- Every attempt receives a distinct attempt identity, submission nonce, message
+  and signature. Already submitted transactions are never cancelled by a
+  preemption.
 - Route preparation is on demand; the complete market universe is never fully
   hydrated into execution state.
 - This is the path new production-oriented work should preserve and test first.
@@ -144,7 +149,7 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - `crates/executor-program-client`: pinned executor instruction and account
   construction.
 - `crates/candidate-feed`: latest-state compatibility transport.
-- `crates/trigger-feed`: one-shot Material Event transport.
+- `crates/trigger-feed`: versioned Material Event burst-activation transport.
 - `crates/monitor-client`: non-blocking best-effort producer boundary.
 - `tests/surfpool-e2e` and `tests/surfpool`: isolated real-protocol acceptance.
 - `ops`: Linux installation, systemd lifecycle and readiness checks only.
@@ -189,10 +194,11 @@ off-chain adapter.
 
 ### Material Event or candidate change
 
-- Keep the default path direction-neutral and one-shot.
-- Test deduplication, baseline age, material size/move gates, route mapping,
-  freshness, fee-aware admission, expiry, burst overflow and independent later
-  events for the same mint.
+- Keep the default path direction-neutral and burst-bounded.
+- Test deduplication, immediately preceding per-pool price baseline,
+  material size/move gates, route mapping, activation expiry, one-active/
+  one-pending bounds, absolute cadence, preemption, and independent later events
+  for the same mint.
 - Do not turn admission into the final quote or expose private parameter values
   in fixtures, logs, documentation, or shared contracts.
 

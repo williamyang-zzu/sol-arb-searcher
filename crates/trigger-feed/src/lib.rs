@@ -5,5 +5,5 @@ pub mod server;
 
 #[allow(clippy::all, clippy::pedantic)]
 pub mod pb {
-    tonic::include_proto!("arb.trigger.v1");
+    tonic::include_proto!("arb.trigger.v2");
 }

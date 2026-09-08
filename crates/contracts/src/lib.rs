@@ -12,9 +12,9 @@ pub use execution::{
 };
 pub use market::{Address, CandidateId, CandidateKey, SnapshotRef};
 pub use monitor::{
-    MonitorContractError, MonitorErrorClass, MonitorEvent, MonitorEventPayload, MonitorProducer,
-    MonitorRouteRejectionReason, MonitorStage, MonitorTradeSide, CURRENT_MONITOR_SCHEMA_VERSION,
-    MIN_SUPPORTED_MONITOR_SCHEMA_VERSION,
+    MonitorBurstEndReason, MonitorContractError, MonitorErrorClass, MonitorEvent,
+    MonitorEventPayload, MonitorProducer, MonitorRouteRejectionReason, MonitorStage,
+    MonitorTradeSide, CURRENT_MONITOR_SCHEMA_VERSION, MIN_SUPPORTED_MONITOR_SCHEMA_VERSION,
 };
 pub use outcome::{AttemptId, AttemptOutcome, TerminalState};
 pub use trigger::{

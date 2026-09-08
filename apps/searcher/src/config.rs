@@ -138,16 +138,9 @@ impl SearcherConfig {
         let material_event = MaterialEventPolicy {
             minimum_quote_lamports: material_minimum_quote_lamports,
             minimum_price_move_bps: parse("SEARCHER_MATERIAL_MIN_PRICE_MOVE_BPS", "700")?,
-            maximum_baseline_age: Duration::from_millis(parse(
-                "SEARCHER_MATERIAL_MAX_BASELINE_AGE_MS",
-                "30000",
-            )?),
-            maximum_notional_ratio_bps: parse("SEARCHER_MATERIAL_MAX_NOTIONAL_RATIO_BPS", "20000")?,
         };
-        if !material_event.is_valid()
-            || material_event.maximum_baseline_age > Duration::from_secs(300)
-        {
-            bail!("Searcher Material Event policy is invalid or unbounded");
+        if !material_event.is_valid() {
+            bail!("Searcher Material Event policy is invalid");
         }
         let trigger_feed_capacity = parse("TRIGGER_FEED_CAPACITY", "64")?;
         if !(2..=4096).contains(&trigger_feed_capacity) {

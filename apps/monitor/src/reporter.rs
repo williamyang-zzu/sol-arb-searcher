@@ -110,6 +110,59 @@ pub fn attempts(path: &Path, since_ms: u64, successful_only: bool) -> Result<()>
     Ok(())
 }
 
+pub fn bursts(path: &Path, since_ms: u64) -> Result<()> {
+    let connection = Connection::open(path).context("failed to open Monitor database")?;
+    let mut statement = connection.prepare(
+        "SELECT trigger_id,COALESCE(target_mint,''),COALESCE(pump_pool,''),COALESCE(meteora_pool,''),COALESCE(trigger_venue,''),COALESCE(trigger_trade_quote_lamports,0),COALESCE(trigger_price_move_bps,0),COALESCE(started_at_ms,0),COALESCE(ended_at_ms,0),COALESCE(end_reason,''),scheduled_count,submitted_count,landed_success_count,no_profit_reject_count,other_failure_count,realized_gross_wsol_lamports,realized_net_wsol_lamports FROM bursts WHERE last_observed_at_ms >= ?1 ORDER BY last_observed_at_ms DESC LIMIT 500",
+    )?;
+    let rows = statement.query_map(params![to_i64(since_ms)?], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, u64>(5)?,
+            row.get::<_, u32>(6)?,
+            row.get::<_, u64>(7)?,
+            row.get::<_, u64>(8)?,
+            row.get::<_, String>(9)?,
+            row.get::<_, u64>(10)?,
+            row.get::<_, u64>(11)?,
+            row.get::<_, u64>(12)?,
+            row.get::<_, u64>(13)?,
+            row.get::<_, u64>(14)?,
+            row.get::<_, i64>(15)?,
+            row.get::<_, i64>(16)?,
+        ))
+    })?;
+    for row in rows {
+        let (
+            trigger_id,
+            mint,
+            pump,
+            meteora,
+            venue,
+            amount,
+            move_bps,
+            started,
+            ended,
+            reason,
+            scheduled,
+            submitted,
+            landed,
+            no_profit,
+            other_failure,
+            gross,
+            net,
+        ) = row?;
+        println!(
+            "burst={trigger_id} mint={mint} pump_pool={pump} meteora_pool={meteora} trigger_venue={venue} trigger_quote_lamports={amount} trigger_move_bps={move_bps} started_at_ms={started} ended_at_ms={ended} end_reason={reason} scheduled={scheduled} submitted={submitted} landed_success={landed} no_profit_rejects={no_profit} other_failures={other_failure} gross_wsol_delta_lamports={gross} net_after_tx_fee_lamports={net}"
+        );
+    }
+    Ok(())
+}
+
 pub fn failures(path: &Path, since_ms: u64) -> Result<()> {
     let connection = Connection::open(path).context("failed to open Monitor database")?;
     let mut statement = connection.prepare(

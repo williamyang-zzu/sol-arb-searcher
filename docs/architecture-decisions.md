@@ -829,8 +829,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-045: Make one-shot Material Events the default execution scheduler
 
-- Status: accepted; the cross-venue observed-price admission clauses are
-  superseded by ADR-050
+- Status: superseded by ADR-052
 - Decision: the default Searcher path starts from a deduplicated successful
   PumpSwap or Meteora Swap that already maps through the compact
   `Pump WSOL mint ∩ Meteora WSOL mint` universe. A bounded detector compares
@@ -1050,7 +1049,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-051: Do not expire Material Event preparation by activating-event age
 
-- Status: accepted
+- Status: superseded by ADR-052
 - Decision: in `material-event` mode, the activating Swap timestamp and slot
   are retained as observable event identity and diagnostics but do not expire
   pending route preparation or Executor intake. The
@@ -1086,6 +1085,49 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   route coalescing and oldest-route eviction; Surfpool derives Trigger validity
   only from the candidate snapshot; Executor tests and strict linting cover the
   retained snapshot-slot validation path.
+
+## ADR-052: Turn Material Events into single-active bounded bursts
+
+- Status: accepted
+- Decision: the default `material-event` path treats one qualifying successful
+  Swap as a burst activation rather than a one-shot transaction instruction.
+  Searcher still requires membership in the compact PumpSwap/Meteora WSOL
+  intersection, applies independent minimum-size and same-pool price-move
+  gates, anchors one structural route, and performs bounded on-demand execution
+  account materialization. It does not require a fresh opposite trade or an
+  observed cross-pool profit proxy.
+- Decision: price movement is measured against the immediately preceding
+  successful trade in the same pool. Buy and sell observations share one
+  baseline; baseline age, trade-side, and notional-ratio comparison are not V1
+  gates. These observations select a volatile regime only. The Program remains
+  the sole executable quote, direction, complete-fill, coverage, and profit
+  authority for every burst attempt.
+- Decision: Executor owns exactly one active burst and one pending activation.
+  A burst attempts immediately and then follows an absolute configured cadence
+  until its duration, transaction count, snapshot validity, or execution
+  context ends it. Each attempt has a distinct identity, nonce, message, and
+  signature and never waits for a prior confirmation. Already submitted
+  transactions are not cancelled by preemption.
+- Decision: pending replacement and preemption compare price movement only,
+  with event recency used solely as a deterministic tie-breaker. Preemption
+  requires the configured movement margin. V1 deliberately omits amount ratios,
+  composite scores, a long pending queue, concurrent bursts, and same-target
+  burst extension.
+- Decision: Trigger contract v2 represents burst activation semantics without
+  changing the public route fields or the on-chain Program ABI. Monitor schema
+  v3 journals burst start, replacement, preemption, end, skipped ticks, and
+  individually keyed attempts. Its SQLite projection can report burst outcomes
+  and derives trader WSOL delta from public token-balance metadata without
+  reading or persisting wallet key material.
+- Consequence: `historical-spam` retains the old Top-10 scheduler as an explicit
+  compatibility mode. Default scheduling no longer depends on it. Event age and
+  candidate snapshot expiry remain fail-closed because the strategy targets a
+  newly entered high-volatility regime rather than indefinite target reuse.
+- Verification: unit tests cover AND admission, shared per-pool baselines,
+  both venues, immediate/absolute burst scheduling, one-active/one-pending
+  bounds, price-only replacement, margin-based preemption, termination reasons,
+  unique attempt projection, and WSOL profit derivation. The existing Surfpool
+  suite remains the deterministic real-protocol boundary.
 
 ## Decision update rule
 

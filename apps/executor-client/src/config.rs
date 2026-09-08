@@ -44,6 +44,14 @@ pub struct SmokeLimits {
     pub report_file: PathBuf,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BurstPolicy {
+    pub duration: Duration,
+    pub max_transactions: u32,
+    pub activation_max_age: Duration,
+    pub preempt_price_move_margin_bps: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutorConfig {
     pub rpc_url: String,
@@ -51,6 +59,7 @@ pub struct ExecutorConfig {
     pub trigger_feed_url: String,
     pub scheduling_mode: SchedulingMode,
     pub trigger_queue_capacity: usize,
+    pub burst: BurstPolicy,
     pub wallet_path: PathBuf,
     pub lookup_table: Pubkey,
     pub profile_id: ExecutionProfileId,
@@ -107,6 +116,20 @@ impl ExecutorConfig {
         let scheduling_mode = SchedulingMode::from_str(
             &env::var("EXECUTOR_SCHEDULING_MODE").unwrap_or_else(|_| "material-event".to_owned()),
         )?;
+        let mode = execution_mode(&required("EXECUTION_MODE")?)?;
+        if scheduling_mode == SchedulingMode::MaterialEvent && mode != ExecutionMode::BestDirection
+        {
+            bail!("material-event scheduling requires EXECUTION_MODE=best-direction");
+        }
+        let burst = validate_burst_policy(
+            parse("EXECUTOR_BURST_DURATION_MS", "20000")?,
+            parse("EXECUTOR_MAX_BURST_TX", "20")?,
+            parse("EXECUTOR_MATERIAL_ACTIVATION_MAX_AGE_MS", "2000")?,
+            parse("EXECUTOR_PREEMPT_PRICE_MOVE_MARGIN_BPS", "200")?,
+        )?;
+        if scheduling_mode == SchedulingMode::MaterialEvent && interval > burst.duration {
+            bail!("TRANSACTION_INTERVAL_MS must not exceed EXECUTOR_BURST_DURATION_MS");
+        }
         let trigger_queue_capacity = parse("EXECUTOR_EVENT_QUEUE_CAPACITY", "2")?;
         let blockhash_refresh = Duration::from_millis(parse("BLOCKHASH_REFRESH_MS", "400")?);
         let blockhash_max_age = Duration::from_millis(parse("BLOCKHASH_MAX_AGE_MS", "1500")?);
@@ -142,10 +165,11 @@ impl ExecutorConfig {
             trigger_feed_url,
             scheduling_mode,
             trigger_queue_capacity,
+            burst,
             wallet_path: PathBuf::from(required("WALLET_PATH")?),
             lookup_table: required_parse("ADDRESS_LOOKUP_TABLE")?,
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),
-            mode: execution_mode(&required("EXECUTION_MODE")?)?,
+            mode,
             wsol_amount_in,
             min_profit_lamports,
             compute_unit_limit,
@@ -163,6 +187,34 @@ impl ExecutorConfig {
             ata_preparer,
         })
     }
+}
+
+fn validate_burst_policy(
+    duration_ms: u64,
+    max_transactions: u32,
+    activation_max_age_ms: u64,
+    preempt_price_move_margin_bps: u32,
+) -> Result<BurstPolicy> {
+    let duration = Duration::from_millis(duration_ms);
+    let activation_max_age = Duration::from_millis(activation_max_age_ms);
+    if duration.is_zero() || duration > Duration::from_secs(300) {
+        bail!("EXECUTOR_BURST_DURATION_MS must be between 1 and 300000");
+    }
+    if !(1..=1_000).contains(&max_transactions) {
+        bail!("EXECUTOR_MAX_BURST_TX must be between 1 and 1000");
+    }
+    if activation_max_age.is_zero() || activation_max_age > duration {
+        bail!("EXECUTOR_MATERIAL_ACTIVATION_MAX_AGE_MS must be positive and no greater than the burst duration");
+    }
+    if preempt_price_move_margin_bps == 0 || preempt_price_move_margin_bps > 100_000 {
+        bail!("EXECUTOR_PREEMPT_PRICE_MOVE_MARGIN_BPS is outside the supported range");
+    }
+    Ok(BurstPolicy {
+        duration,
+        max_transactions,
+        activation_max_age,
+        preempt_price_move_margin_bps,
+    })
 }
 
 fn smoke_limits(submission_mode: SubmissionMode, one_shot: bool) -> Result<Option<SmokeLimits>> {
@@ -341,5 +393,21 @@ mod tests {
         assert!(validate_smoke_limits(1, 0, 0, path()).is_err());
         assert!(validate_smoke_limits(1, 1, 51, path()).is_err());
         assert!(validate_smoke_limits(1, 1, 0, PathBuf::new()).is_err());
+    }
+
+    #[test]
+    fn validates_bounded_burst_policy() {
+        let policy = validate_burst_policy(20_000, 20, 2_000, 200).unwrap();
+        assert_eq!(policy.duration, Duration::from_secs(20));
+        assert_eq!(policy.max_transactions, 20);
+        assert_eq!(policy.activation_max_age, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn rejects_inconsistent_burst_policy() {
+        assert!(validate_burst_policy(0, 20, 2_000, 200).is_err());
+        assert!(validate_burst_policy(1_000, 20, 2_000, 200).is_err());
+        assert!(validate_burst_policy(20_000, 0, 2_000, 200).is_err());
+        assert!(validate_burst_policy(20_000, 20, 2_000, 0).is_err());
     }
 }

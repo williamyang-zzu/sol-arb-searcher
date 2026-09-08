@@ -28,6 +28,7 @@ pub struct PendingAttempt {
     pub meteora_pool: Option<arb_contracts::Address>,
     pub signature: String,
     pub last_valid_block_height: u64,
+    pub burst_send_index: Option<u32>,
 }
 
 #[allow(clippy::too_many_lines)] // Keep the declarative SQLite schema visible in one place.
@@ -85,6 +86,11 @@ pub fn initialize(path: &Path, retention_days: u64) -> Result<()> {
             transaction_index INTEGER,
             compute_units INTEGER,
             fee_lamports INTEGER,
+            burst_send_index INTEGER,
+            burst_elapsed_ms INTEGER,
+            burst_end_reason TEXT,
+            gross_wsol_delta_lamports INTEGER,
+            net_wsol_delta_after_tx_fee_lamports INTEGER,
             error_class TEXT,
             normalized_error TEXT,
             UNIQUE (producer, boot_id, sequence)
@@ -112,15 +118,42 @@ pub fn initialize(path: &Path, retention_days: u64) -> Result<()> {
             transaction_index INTEGER,
             compute_units INTEGER,
             fee_lamports INTEGER,
+            burst_send_index INTEGER,
+            burst_elapsed_ms INTEGER,
+            gross_wsol_delta_lamports INTEGER,
+            net_wsol_delta_after_tx_fee_lamports INTEGER,
             error_class TEXT,
             normalized_error TEXT,
             terminal INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS attempts_observed_idx ON attempts(first_observed_at_ms);
         CREATE INDEX IF NOT EXISTS attempts_signature_idx ON attempts(signature);
+        CREATE TABLE IF NOT EXISTS bursts (
+            trigger_id TEXT PRIMARY KEY,
+            candidate_id TEXT,
+            target_mint TEXT,
+            pump_pool TEXT,
+            meteora_pool TEXT,
+            trigger_venue TEXT,
+            trigger_trade_quote_lamports INTEGER,
+            trigger_price_move_bps INTEGER,
+            started_at_ms INTEGER,
+            last_observed_at_ms INTEGER NOT NULL,
+            ended_at_ms INTEGER,
+            end_reason TEXT,
+            scheduled_count INTEGER NOT NULL DEFAULT 0,
+            submitted_count INTEGER NOT NULL DEFAULT 0,
+            landed_success_count INTEGER NOT NULL DEFAULT 0,
+            no_profit_reject_count INTEGER NOT NULL DEFAULT 0,
+            other_failure_count INTEGER NOT NULL DEFAULT 0,
+            realized_gross_wsol_lamports INTEGER NOT NULL DEFAULT 0,
+            realized_net_wsol_lamports INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS bursts_observed_idx ON bursts(last_observed_at_ms);
         ",
     )?;
-    ensure_event_columns(&connection)?;
+    ensure_columns(&connection, "events", &event_column_definitions())?;
+    ensure_columns(&connection, "attempts", &attempt_column_definitions())?;
     let cutoff = unix_ms()?.saturating_sub(retention_days.saturating_mul(86_400_000));
     connection.execute(
         "DELETE FROM events WHERE observed_at_ms < ?1",
@@ -188,7 +221,7 @@ pub async fn persist(
 pub fn pending_attempts(path: &Path) -> Result<Vec<PendingAttempt>> {
     let connection = open(path)?;
     let mut statement = connection.prepare(
-        "SELECT trigger_id, attempt_id, candidate_id, target_mint, pump_pool, meteora_pool, signature, last_valid_block_height FROM attempts WHERE terminal = 0 AND signature IS NOT NULL AND last_valid_block_height IS NOT NULL AND latest_stage IN ('broadcast-submitted','broadcast-acknowledged','broadcast-uncertain') ORDER BY first_observed_at_ms LIMIT 256",
+        "SELECT trigger_id, attempt_id, candidate_id, target_mint, pump_pool, meteora_pool, signature, last_valid_block_height, burst_send_index FROM attempts WHERE terminal = 0 AND signature IS NOT NULL AND last_valid_block_height IS NOT NULL AND latest_stage IN ('broadcast-submitted','broadcast-acknowledged','broadcast-uncertain') ORDER BY first_observed_at_ms LIMIT 256",
     )?;
     let rows = statement.query_map([], |row| {
         Ok(PendingAttempt {
@@ -200,19 +233,33 @@ pub fn pending_attempts(path: &Path) -> Result<Vec<PendingAttempt>> {
             meteora_pool: decode_address(row.get::<_, Option<String>>(5)?),
             signature: row.get(6)?,
             last_valid_block_height: row.get(7)?,
+            burst_send_index: row.get(8)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
 }
 
-fn ensure_event_columns(connection: &Connection) -> Result<()> {
-    let mut statement = connection.prepare("PRAGMA table_info(events)")?;
+fn ensure_columns(connection: &Connection, table: &str, definitions: &[&str]) -> Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
     let columns = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
     drop(statement);
-    for definition in [
+    for definition in definitions {
+        let definition = *definition;
+        let name = definition
+            .split_once(' ')
+            .map_or(definition, |(name, _)| name);
+        if !columns.contains(name) {
+            connection.execute(&format!("ALTER TABLE {table} ADD COLUMN {definition}"), [])?;
+        }
+    }
+    Ok(())
+}
+
+fn event_column_definitions() -> [&'static str; 13] {
+    [
         "trigger_venue TEXT",
         "trigger_pool TEXT",
         "trigger_slot INTEGER",
@@ -221,15 +268,21 @@ fn ensure_event_columns(connection: &Connection) -> Result<()> {
         "trigger_trade_quote_lamports INTEGER",
         "trigger_price_move_bps INTEGER",
         "route_rejection_reason TEXT",
-    ] {
-        let name = definition
-            .split_once(' ')
-            .map_or(definition, |(name, _)| name);
-        if !columns.contains(name) {
-            connection.execute(&format!("ALTER TABLE events ADD COLUMN {definition}"), [])?;
-        }
-    }
-    Ok(())
+        "burst_send_index INTEGER",
+        "burst_elapsed_ms INTEGER",
+        "burst_end_reason TEXT",
+        "gross_wsol_delta_lamports INTEGER",
+        "net_wsol_delta_after_tx_fee_lamports INTEGER",
+    ]
+}
+
+fn attempt_column_definitions() -> [&'static str; 4] {
+    [
+        "burst_send_index INTEGER",
+        "burst_elapsed_ms INTEGER",
+        "gross_wsol_delta_lamports INTEGER",
+        "net_wsol_delta_after_tx_fee_lamports INTEGER",
+    ]
 }
 
 fn open(path: &Path) -> Result<Connection> {
@@ -264,7 +317,7 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
         .map(|id| bs58::encode(id.0).into_string());
     let computed_attempt_key = attempt_key(event, trigger_id.as_deref());
     let inserted = transaction.execute(
-        "INSERT OR IGNORE INTO events(schema_version,producer,boot_id,sequence,observed_at_ms,stage,trigger_venue,trigger_pool,trigger_slot,trigger_signature,trigger_trade_side,trigger_trade_quote_lamports,trigger_price_move_bps,route_rejection_reason,trigger_id,attempt_id,attempt_key,candidate_id,target_mint,pump_pool,meteora_pool,signature,source_slot,valid_until_slot,blockhash_context_slot,last_valid_block_height,landed_slot,transaction_index,compute_units,fee_lamports,error_class,normalized_error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
+        "INSERT OR IGNORE INTO events(schema_version,producer,boot_id,sequence,observed_at_ms,stage,trigger_venue,trigger_pool,trigger_slot,trigger_signature,trigger_trade_side,trigger_trade_quote_lamports,trigger_price_move_bps,route_rejection_reason,trigger_id,attempt_id,attempt_key,candidate_id,target_mint,pump_pool,meteora_pool,signature,source_slot,valid_until_slot,blockhash_context_slot,last_valid_block_height,landed_slot,transaction_index,compute_units,fee_lamports,burst_send_index,burst_elapsed_ms,burst_end_reason,gross_wsol_delta_lamports,net_wsol_delta_after_tx_fee_lamports,error_class,normalized_error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37)",
         params![
             event.schema_version,
             producer,
@@ -298,6 +351,11 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
             payload.transaction_index,
             payload.compute_units_consumed,
             payload.total_fee_lamports,
+            payload.burst_send_index,
+            payload.elapsed_since_burst_start_ms,
+            payload.burst_end_reason.map(arb_contracts::MonitorBurstEndReason::as_str),
+            payload.gross_wsol_delta_lamports,
+            payload.net_wsol_delta_after_tx_fee_lamports,
             payload.error_class.map(arb_contracts::MonitorErrorClass::as_str),
             payload.normalized_error,
         ],
@@ -305,11 +363,17 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
     if inserted == 0 {
         return Ok(());
     }
+    upsert_burst(
+        transaction,
+        event,
+        trigger_id.as_deref(),
+        candidate_id.as_deref(),
+    )?;
     let Some(attempt_key) = computed_attempt_key else {
         return Ok(());
     };
     transaction.execute(
-        "INSERT INTO attempts(attempt_key,trigger_id,attempt_id,candidate_id,target_mint,pump_pool,meteora_pool,signature,first_observed_at_ms,latest_observed_at_ms,latest_stage,source_slot,valid_until_slot,blockhash_context_slot,last_valid_block_height,landed_slot,transaction_index,compute_units,fee_lamports,error_class,normalized_error,terminal) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21) ON CONFLICT(attempt_key) DO UPDATE SET trigger_id=COALESCE(excluded.trigger_id,trigger_id),attempt_id=COALESCE(excluded.attempt_id,attempt_id),candidate_id=COALESCE(excluded.candidate_id,candidate_id),target_mint=COALESCE(excluded.target_mint,target_mint),pump_pool=COALESCE(excluded.pump_pool,pump_pool),meteora_pool=COALESCE(excluded.meteora_pool,meteora_pool),signature=COALESCE(excluded.signature,signature),latest_observed_at_ms=MAX(latest_observed_at_ms,excluded.latest_observed_at_ms),latest_stage=CASE WHEN excluded.latest_observed_at_ms>=latest_observed_at_ms THEN excluded.latest_stage ELSE latest_stage END,source_slot=COALESCE(excluded.source_slot,source_slot),valid_until_slot=COALESCE(excluded.valid_until_slot,valid_until_slot),blockhash_context_slot=COALESCE(excluded.blockhash_context_slot,blockhash_context_slot),last_valid_block_height=COALESCE(excluded.last_valid_block_height,last_valid_block_height),landed_slot=COALESCE(excluded.landed_slot,landed_slot),transaction_index=COALESCE(excluded.transaction_index,transaction_index),compute_units=COALESCE(excluded.compute_units,compute_units),fee_lamports=COALESCE(excluded.fee_lamports,fee_lamports),error_class=COALESCE(excluded.error_class,error_class),normalized_error=COALESCE(excluded.normalized_error,normalized_error),terminal=MAX(terminal,excluded.terminal)",
+        "INSERT INTO attempts(attempt_key,trigger_id,attempt_id,candidate_id,target_mint,pump_pool,meteora_pool,signature,first_observed_at_ms,latest_observed_at_ms,latest_stage,source_slot,valid_until_slot,blockhash_context_slot,last_valid_block_height,landed_slot,transaction_index,compute_units,fee_lamports,burst_send_index,burst_elapsed_ms,gross_wsol_delta_lamports,net_wsol_delta_after_tx_fee_lamports,error_class,normalized_error,terminal) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25) ON CONFLICT(attempt_key) DO UPDATE SET trigger_id=COALESCE(excluded.trigger_id,trigger_id),attempt_id=COALESCE(excluded.attempt_id,attempt_id),candidate_id=COALESCE(excluded.candidate_id,candidate_id),target_mint=COALESCE(excluded.target_mint,target_mint),pump_pool=COALESCE(excluded.pump_pool,pump_pool),meteora_pool=COALESCE(excluded.meteora_pool,meteora_pool),signature=COALESCE(excluded.signature,signature),latest_observed_at_ms=MAX(latest_observed_at_ms,excluded.latest_observed_at_ms),latest_stage=CASE WHEN excluded.latest_observed_at_ms>=latest_observed_at_ms THEN excluded.latest_stage ELSE latest_stage END,source_slot=COALESCE(excluded.source_slot,source_slot),valid_until_slot=COALESCE(excluded.valid_until_slot,valid_until_slot),blockhash_context_slot=COALESCE(excluded.blockhash_context_slot,blockhash_context_slot),last_valid_block_height=COALESCE(excluded.last_valid_block_height,last_valid_block_height),landed_slot=COALESCE(excluded.landed_slot,landed_slot),transaction_index=COALESCE(excluded.transaction_index,transaction_index),compute_units=COALESCE(excluded.compute_units,compute_units),fee_lamports=COALESCE(excluded.fee_lamports,fee_lamports),burst_send_index=COALESCE(excluded.burst_send_index,burst_send_index),burst_elapsed_ms=COALESCE(excluded.burst_elapsed_ms,burst_elapsed_ms),gross_wsol_delta_lamports=COALESCE(excluded.gross_wsol_delta_lamports,gross_wsol_delta_lamports),net_wsol_delta_after_tx_fee_lamports=COALESCE(excluded.net_wsol_delta_after_tx_fee_lamports,net_wsol_delta_after_tx_fee_lamports),error_class=COALESCE(excluded.error_class,error_class),normalized_error=COALESCE(excluded.normalized_error,normalized_error),terminal=MAX(terminal,excluded.terminal)",
         params![
             attempt_key,
             trigger_id,
@@ -329,6 +393,10 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
             payload.transaction_index,
             payload.compute_units_consumed,
             payload.total_fee_lamports,
+            payload.burst_send_index,
+            payload.elapsed_since_burst_start_ms,
+            payload.gross_wsol_delta_lamports,
+            payload.net_wsol_delta_after_tx_fee_lamports,
             payload.error_class.map(arb_contracts::MonitorErrorClass::as_str),
             payload.normalized_error,
             i64::from(payload.stage.is_terminal()),
@@ -352,24 +420,84 @@ fn producer_name(producer: MonitorProducer) -> &'static str {
     }
 }
 
+fn upsert_burst(
+    transaction: &Transaction<'_>,
+    event: &MonitorEvent,
+    trigger_id: Option<&str>,
+    candidate_id: Option<&str>,
+) -> Result<()> {
+    let Some(trigger_id) = trigger_id else {
+        return Ok(());
+    };
+    let payload = &event.payload;
+    let is_started = payload.stage == arb_contracts::MonitorStage::BurstStarted;
+    let is_ended = matches!(
+        payload.stage,
+        arb_contracts::MonitorStage::BurstEnded | arb_contracts::MonitorStage::BurstPreempted
+    );
+    let scheduled = u64::from(payload.stage == arb_contracts::MonitorStage::BurstAttemptScheduled);
+    let submitted = u64::from(payload.stage == arb_contracts::MonitorStage::BroadcastSubmitted);
+    let landed = u64::from(payload.stage == arb_contracts::MonitorStage::TransactionLanded);
+    let no_profit = u64::from(
+        payload.stage == arb_contracts::MonitorStage::TransactionReverted
+            && payload
+                .normalized_error
+                .as_deref()
+                .is_some_and(|label| label.ends_with("-no-profitable-direction")),
+    );
+    let other_failure = u64::from(
+        matches!(
+            payload.stage,
+            arb_contracts::MonitorStage::TransactionReverted
+                | arb_contracts::MonitorStage::TransactionExpired
+        ) && no_profit == 0,
+    );
+    transaction.execute(
+        "INSERT INTO bursts(trigger_id,candidate_id,target_mint,pump_pool,meteora_pool,trigger_venue,trigger_trade_quote_lamports,trigger_price_move_bps,started_at_ms,last_observed_at_ms,ended_at_ms,end_reason,scheduled_count,submitted_count,landed_success_count,no_profit_reject_count,other_failure_count,realized_gross_wsol_lamports,realized_net_wsol_lamports) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19) ON CONFLICT(trigger_id) DO UPDATE SET candidate_id=COALESCE(excluded.candidate_id,candidate_id),target_mint=COALESCE(excluded.target_mint,target_mint),pump_pool=COALESCE(excluded.pump_pool,pump_pool),meteora_pool=COALESCE(excluded.meteora_pool,meteora_pool),trigger_venue=COALESCE(excluded.trigger_venue,trigger_venue),trigger_trade_quote_lamports=COALESCE(excluded.trigger_trade_quote_lamports,trigger_trade_quote_lamports),trigger_price_move_bps=COALESCE(excluded.trigger_price_move_bps,trigger_price_move_bps),started_at_ms=COALESCE(started_at_ms,excluded.started_at_ms),last_observed_at_ms=MAX(last_observed_at_ms,excluded.last_observed_at_ms),ended_at_ms=COALESCE(excluded.ended_at_ms,ended_at_ms),end_reason=COALESCE(excluded.end_reason,end_reason),scheduled_count=scheduled_count+excluded.scheduled_count,submitted_count=submitted_count+excluded.submitted_count,landed_success_count=landed_success_count+excluded.landed_success_count,no_profit_reject_count=no_profit_reject_count+excluded.no_profit_reject_count,other_failure_count=other_failure_count+excluded.other_failure_count,realized_gross_wsol_lamports=realized_gross_wsol_lamports+excluded.realized_gross_wsol_lamports,realized_net_wsol_lamports=realized_net_wsol_lamports+excluded.realized_net_wsol_lamports",
+        params![
+            trigger_id,
+            candidate_id,
+            payload.target_mint.map(|value| value.to_string()),
+            payload.pump_pool.map(|value| value.to_string()),
+            payload.meteora_pool.map(|value| value.to_string()),
+            payload.trigger_venue.map(trigger_venue_name),
+            payload.trigger_trade_quote_lamports,
+            payload.trigger_price_move_bps,
+            is_started.then_some(to_i64(event.observed_at_unix_ms)?),
+            to_i64(event.observed_at_unix_ms)?,
+            is_ended.then_some(to_i64(event.observed_at_unix_ms)?),
+            payload.burst_end_reason.map(arb_contracts::MonitorBurstEndReason::as_str),
+            scheduled,
+            submitted,
+            landed,
+            no_profit,
+            other_failure,
+            payload.gross_wsol_delta_lamports.unwrap_or_default(),
+            payload.net_wsol_delta_after_tx_fee_lamports.unwrap_or_default(),
+        ],
+    )?;
+    Ok(())
+}
+
 fn attempt_key(event: &MonitorEvent, trigger_id: Option<&str>) -> Option<String> {
     if event.payload.stage.is_pre_execution_telemetry() {
         return None;
     }
-    if let Some(trigger_id) = trigger_id {
-        return Some(format!("trigger:{trigger_id}"));
+    if let (Some(trigger_id), Some(send_index)) = (trigger_id, event.payload.burst_send_index) {
+        return Some(format!("burst:{trigger_id}:{send_index}"));
     }
     if let Some(signature) = event.payload.signature.as_deref() {
         return Some(format!("signature:{signature}"));
     }
-    event.payload.attempt_id.map(|attempt_id| {
-        format!(
+    if let Some(attempt_id) = event.payload.attempt_id {
+        return Some(format!(
             "{}:{}:{}",
             producer_name(event.producer),
             hex(&event.boot_id),
             attempt_id.0
-        )
-    })
+        ));
+    }
+    trigger_id.map(|trigger_id| format!("trigger:{trigger_id}:{}", event.sequence,))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -553,8 +681,8 @@ mod tests {
         connection
             .execute("CREATE TABLE events (id INTEGER PRIMARY KEY)", [])
             .unwrap();
-        ensure_event_columns(&connection).unwrap();
-        ensure_event_columns(&connection).unwrap();
+        ensure_columns(&connection, "events", &event_column_definitions()).unwrap();
+        ensure_columns(&connection, "events", &event_column_definitions()).unwrap();
         let mut statement = connection.prepare("PRAGMA table_info(events)").unwrap();
         let columns = statement
             .query_map([], |row| row.get::<_, String>(1))
@@ -563,8 +691,55 @@ mod tests {
             .unwrap();
         assert!(columns.contains("trigger_pool"));
         assert!(columns.contains("route_rejection_reason"));
+        assert!(columns.contains("burst_send_index"));
         drop(statement);
         drop(connection);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn one_trigger_keeps_multiple_burst_attempts_distinct() {
+        let path = std::env::temp_dir().join(format!(
+            "sol-arb-monitor-burst-attempts-{}-{}.sqlite3",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        initialize(&path, 14).unwrap();
+        let mut connection = open(&path).unwrap();
+        let mut first = event(1, MonitorStage::BurstAttemptScheduled);
+        first.payload.attempt_id = Some(arb_contracts::AttemptId(101));
+        first.payload.burst_send_index = Some(1);
+        let mut second = event(2, MonitorStage::BurstAttemptScheduled);
+        second.payload.attempt_id = Some(arb_contracts::AttemptId(102));
+        second.payload.burst_send_index = Some(2);
+        let requests = [
+            WriteRequest {
+                event: first,
+                acknowledgement: oneshot::channel().0,
+            },
+            WriteRequest {
+                event: second,
+                acknowledgement: oneshot::channel().0,
+            },
+        ];
+        write_batch(&mut connection, &requests).unwrap();
+        let (attempts, bursts, scheduled): (u64, u64, u64) = (
+            connection
+                .query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0))
+                .unwrap(),
+            connection
+                .query_row("SELECT COUNT(*) FROM bursts", [], |row| row.get(0))
+                .unwrap(),
+            connection
+                .query_row("SELECT scheduled_count FROM bursts", [], |row| row.get(0))
+                .unwrap(),
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(bursts, 1);
+        assert_eq!(scheduled, 2);
+        drop(connection);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
     }
 }

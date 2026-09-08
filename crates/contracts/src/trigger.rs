@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::{CandidateUpdate, ContractError, ExecutionProfileId};
 
-pub const CURRENT_TRIGGER_SCHEMA_VERSION: u16 = 1;
+pub const CURRENT_TRIGGER_SCHEMA_VERSION: u16 = 2;
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct TriggerId(pub [u8; 32]);
@@ -45,7 +45,10 @@ pub struct ObservedRouteTelemetry {
     pub required_gap_bps: u32,
 }
 
-/// One short-lived permission to build at most one unique transaction.
+/// One short-lived activation for a bounded Executor-managed burst.
+///
+/// Each transaction built from this activation must still receive a distinct
+/// attempt identity, submission nonce, message, and signature.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionTrigger {
     pub trigger_id: TriggerId,

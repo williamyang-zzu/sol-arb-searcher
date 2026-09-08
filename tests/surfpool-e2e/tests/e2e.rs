@@ -27,6 +27,8 @@ use serde_json::{json, Value};
 use sol_arb_executor_client::{
     account_preparer::{self, AccountPreparer, AtaBackend, AtaSpec, RpcAtaBackend},
     broadcaster::RpcTransport,
+    burst_controller::{BurstAction, BurstController, OfferOutcome},
+    config::BurstPolicy,
     intake::CandidateIntake,
     signer::SigningKey,
     transaction_builder::{build_and_sign, EnvelopeConfig, SubmissionNonce},
@@ -195,7 +197,7 @@ async fn missing_ata_preparation_to_simulation() -> Result<()> {
     }
     let ready = prepare_candidate(&fixture, candidate.clone(), &signer, backend).await?;
     validate_prepared_target(&transport, &signer, &accounts).await?;
-    let consumed = simulate_ready_candidate(&fixture, ready, &signer, &transport).await?;
+    let consumed = simulate_ready_candidate(&fixture, ready, &signer, &transport, 2).await?;
     println!("surfpool_ata_preparation_result ready=true simulation=true cu_consumed={consumed}");
     Ok(())
 }
@@ -214,8 +216,6 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
     let policy = MaterialEventPolicy {
         minimum_quote_lamports: 50_000_000,
         minimum_price_move_bps: 700,
-        maximum_baseline_age: Duration::from_secs(30),
-        maximum_notional_ratio_bps: 20_000,
     };
     let pump_baseline = deterministic_pump_observation(
         pump_pool,
@@ -279,10 +279,37 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
     .await?;
     let signer = SigningKey::from_file(Path::new(&fixture.wallet_path))?;
     let transport = RpcTransport::new(fixture.rpc_url.clone(), Duration::from_secs(30))?;
-    let consumed =
-        simulate_ready_candidate(&fixture, accepted.candidate, &signer, &transport).await?;
+    let burst_now = tokio::time::Instant::now();
+    let burst_policy = BurstPolicy {
+        duration: Duration::from_secs(20),
+        max_transactions: 20,
+        activation_max_age: Duration::from_secs(2),
+        preempt_price_move_margin_bps: 200,
+    };
+    let mut controller = BurstController::new(burst_policy, Duration::from_secs(1));
+    if controller.offer_ready(accepted, burst_now, 2, observed_slot) != OfferOutcome::Started {
+        bail!("deterministic Material Event did not activate a burst");
+    }
+    let BurstAction::Send { trigger: first, .. } = controller.poll(burst_now, 2, observed_slot)
+    else {
+        bail!("deterministic burst did not schedule its immediate attempt");
+    };
+    let trigger_id = first.trigger_id;
+    let first_consumed =
+        simulate_ready_candidate(&fixture, first.candidate, &signer, &transport, 2).await?;
+    controller.mark_submitted(trigger_id);
+    let BurstAction::Send {
+        trigger: second,
+        send_index: 2,
+        ..
+    } = controller.poll(burst_now + Duration::from_secs(1), 1_002, observed_slot)
+    else {
+        bail!("deterministic burst did not schedule the second absolute tick");
+    };
+    let second_consumed =
+        simulate_ready_candidate(&fixture, second.candidate, &signer, &transport, 3).await?;
     println!(
-        "surfpool_material_event_result signal=true route=true trigger_feed=true exactly_once=true simulation=true cu_consumed={consumed}"
+        "surfpool_material_event_result signal=true route=true trigger_feed=true burst=true simulations=2 first_cu={first_consumed} second_cu={second_consumed}"
     );
     Ok(())
 }
@@ -292,7 +319,7 @@ fn deterministic_pump_observation(
     slot: u64,
     observed_at: Instant,
     signature: &str,
-    quote_reserves: u64,
+    trade_base_amount: u64,
 ) -> SwapObservation {
     SwapObservation::Pump {
         slot,
@@ -304,10 +331,10 @@ fn deterministic_pump_observation(
         },
         pool,
         kind: pump::PumpSwapKind::Buy,
-        base_amount: 1_000_000,
+        base_amount: trade_base_amount,
         quote_amount: 100_000_000,
         pool_base_token_reserves: 1_000_000,
-        pool_quote_token_reserves: quote_reserves,
+        pool_quote_token_reserves: 1_000_000,
     }
 }
 
@@ -435,6 +462,7 @@ async fn simulate_ready_candidate(
     ready: CandidateUpdate,
     signer: &SigningKey,
     transport: &RpcTransport,
+    submission_nonce: u64,
 ) -> Result<u64> {
     let lookup_table = transport
         .load_lookup_table(Pubkey::from_str(&fixture.lookup_table)?)
@@ -450,7 +478,7 @@ async fn simulate_ready_candidate(
         EnvelopeConfig {
             compute_unit_limit: CU_LIMIT,
             compute_unit_price_micro_lamports: 300,
-            submission_nonce: SubmissionNonce::new(2),
+            submission_nonce: SubmissionNonce::new(u128::from(submission_nonce)),
         },
         &lookup_table,
         &blockhash,

@@ -22,11 +22,11 @@ modified or executed by the harness; it may supply only a previously built
    `arb-protocol-adapters`, build the candidate through the Searcher
    registry/ranker, and build/sign/broadcast through the Rust Executor Client.
 10. Feed deterministic, universe-mapped successful-Swap observations through
-    the production `MaterialEventDetector`, cross-venue fee/freshness gate,
-    Trigger Feed, and Executor freshness queue, then simulate the accepted
-    trigger exactly once. Yellowstone transport is tested separately against
-    its read-only source; this scenario begins at the normalized
-    `SwapObservation` boundary.
+    the production `MaterialEventDetector`, structural route evaluation,
+    Trigger Feed, and Executor Burst controller. Verify immediate activation,
+    absolute-cadence scheduling, and two independently built/signed simulated
+    attempts. Yellowstone transport is tested separately against its read-only
+    source; this scenario begins at the normalized `SwapObservation` boundary.
 11. Assert both CPIs and their order, minimum gross WSOL profit, no residual
     target-token balance change, and consumption at or below 300,000 CU.
 
@@ -45,7 +45,9 @@ transaction construction.
 
 Each invocation runs exactly one atomic transaction and then stops. Run all
 four values to cover both fixed paths and both outcomes of on-chain direction
-selection.
+selection. Every scenario supplies the same bounded bidirectional BinArray
+coverage superset to the direction-neutral candidate; fixed scenarios still
+execute only their explicitly selected direction.
 
 For the best-direction scenarios, `SURFPOOL_ACTIVE_ID_DRIFT_BINS` may be set
 from `-32` through `32`. The harness first captures the Searcher's T0 fixture,

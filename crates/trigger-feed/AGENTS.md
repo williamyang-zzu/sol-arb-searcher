@@ -2,10 +2,9 @@
 
 ## Scope
 
-This crate transports short-lived, at-most-once execution triggers from the
-Searcher to the Executor Client. It is intentionally separate from the
-latest-state candidate feed: intermediate trigger events must never be
-coalesced into a replacement value.
+This crate transports short-lived burst activations from the Searcher to the
+Executor Client. It is intentionally separate from the latest-state candidate
+feed: distinct material events must not be silently coalesced by the transport.
 
 ## Rules
 

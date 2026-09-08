@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::{Address, AttemptId, CandidateId, TriggerId, TriggerVenue};
 
 pub const MIN_SUPPORTED_MONITOR_SCHEMA_VERSION: u16 = 1;
-pub const CURRENT_MONITOR_SCHEMA_VERSION: u16 = 2;
+pub const CURRENT_MONITOR_SCHEMA_VERSION: u16 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -26,6 +26,12 @@ pub enum MonitorStage {
     TriggerReceived,
     TriggerExpired,
     AccountReadinessFailed,
+    BurstStarted,
+    BurstPendingReplaced,
+    BurstPreempted,
+    BurstEnded,
+    BurstTickSkipped,
+    BurstAttemptScheduled,
     BuildSucceeded,
     BuildFailed,
     SimulationSucceeded,
@@ -50,6 +56,12 @@ impl MonitorStage {
             Self::TriggerReceived => "trigger-received",
             Self::TriggerExpired => "trigger-expired",
             Self::AccountReadinessFailed => "account-readiness-failed",
+            Self::BurstStarted => "burst-started",
+            Self::BurstPendingReplaced => "burst-pending-replaced",
+            Self::BurstPreempted => "burst-preempted",
+            Self::BurstEnded => "burst-ended",
+            Self::BurstTickSkipped => "burst-tick-skipped",
+            Self::BurstAttemptScheduled => "burst-attempt-scheduled",
             Self::BuildSucceeded => "build-succeeded",
             Self::BuildFailed => "build-failed",
             Self::SimulationSucceeded => "simulation-succeeded",
@@ -84,7 +96,64 @@ impl MonitorStage {
             Self::MaterialEventDetected
                 | Self::CrossVenueRouteRejected
                 | Self::CrossVenueRouteSelected
+                | Self::TriggerPublished
+                | Self::TriggerReceived
+                | Self::TriggerExpired
+                | Self::AccountReadinessFailed
+                | Self::BurstStarted
+                | Self::BurstPendingReplaced
+                | Self::BurstPreempted
+                | Self::BurstEnded
+                | Self::BurstTickSkipped
         )
+    }
+
+    #[must_use]
+    pub const fn requires_material_event_identity(self) -> bool {
+        matches!(
+            self,
+            Self::MaterialEventDetected
+                | Self::CrossVenueRouteRejected
+                | Self::CrossVenueRouteSelected
+        )
+    }
+
+    #[must_use]
+    pub const fn requires_schema_version_three(self) -> bool {
+        matches!(
+            self,
+            Self::BurstStarted
+                | Self::BurstPendingReplaced
+                | Self::BurstPreempted
+                | Self::BurstEnded
+                | Self::BurstTickSkipped
+                | Self::BurstAttemptScheduled
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MonitorBurstEndReason {
+    Timeout,
+    MaxTransactions,
+    Preempted,
+    ContextExpired,
+    ExecutionContextFailure,
+    Shutdown,
+}
+
+impl MonitorBurstEndReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::MaxTransactions => "max-transactions",
+            Self::Preempted => "preempted",
+            Self::ContextExpired => "context-expired",
+            Self::ExecutionContextFailure => "execution-context-failure",
+            Self::Shutdown => "shutdown",
+        }
     }
 }
 
@@ -205,6 +274,16 @@ pub struct MonitorEventPayload {
     pub transaction_index: Option<u32>,
     pub compute_units_consumed: Option<u64>,
     pub total_fee_lamports: Option<u64>,
+    #[serde(default)]
+    pub burst_send_index: Option<u32>,
+    #[serde(default)]
+    pub elapsed_since_burst_start_ms: Option<u64>,
+    #[serde(default)]
+    pub burst_end_reason: Option<MonitorBurstEndReason>,
+    #[serde(default)]
+    pub gross_wsol_delta_lamports: Option<i64>,
+    #[serde(default)]
+    pub net_wsol_delta_after_tx_fee_lamports: Option<i64>,
     pub error_class: Option<MonitorErrorClass>,
     /// Bounded, sanitized operational label; never a raw RPC or Program log.
     pub normalized_error: Option<String>,
@@ -238,6 +317,11 @@ impl MonitorEventPayload {
             transaction_index: None,
             compute_units_consumed: None,
             total_fee_lamports: None,
+            burst_send_index: None,
+            elapsed_since_burst_start_ms: None,
+            burst_end_reason: None,
+            gross_wsol_delta_lamports: None,
+            net_wsol_delta_after_tx_fee_lamports: None,
             error_class: None,
             normalized_error: None,
         }
@@ -272,6 +356,9 @@ impl MonitorEvent {
         if self.schema_version < 2 && self.payload.stage.is_pre_execution_telemetry() {
             return Err(MonitorContractError::StageRequiresSchemaVersionTwo);
         }
+        if self.schema_version < 3 && self.payload.stage.requires_schema_version_three() {
+            return Err(MonitorContractError::StageRequiresSchemaVersionThree);
+        }
         if self.boot_id == [0; 16] || self.sequence == 0 || self.observed_at_unix_ms == 0 {
             return Err(MonitorContractError::ZeroEnvelopeIdentity);
         }
@@ -297,7 +384,7 @@ impl MonitorEvent {
         {
             return Err(MonitorContractError::MissingTerminalSignature);
         }
-        if self.payload.stage.is_pre_execution_telemetry()
+        if self.payload.stage.requires_material_event_identity()
             && (self.payload.trigger_id.is_none()
                 || self.payload.target_mint.is_none()
                 || self.payload.trigger_venue.is_none()
@@ -328,6 +415,12 @@ impl MonitorEvent {
         {
             return Err(MonitorContractError::IncompleteSelectedRoute);
         }
+        if (self.payload.stage == MonitorStage::BurstEnded
+            || self.payload.stage == MonitorStage::BurstPreempted)
+            != self.payload.burst_end_reason.is_some()
+        {
+            return Err(MonitorContractError::InvalidBurstEndReason);
+        }
         Ok(())
     }
 }
@@ -338,6 +431,8 @@ pub enum MonitorContractError {
     UnsupportedSchemaVersion(u16),
     #[error("pre-execution monitor telemetry requires schema version 2")]
     StageRequiresSchemaVersionTwo,
+    #[error("burst monitor telemetry requires schema version 3")]
+    StageRequiresSchemaVersionThree,
     #[error("monitor boot id, sequence and timestamp must be non-zero")]
     ZeroEnvelopeIdentity,
     #[error("monitor signature must not be empty")]
@@ -356,6 +451,8 @@ pub enum MonitorContractError {
     UnexpectedRouteRejectionReason,
     #[error("selected cross-venue route is missing a Pump or Meteora pool")]
     IncompleteSelectedRoute,
+    #[error("burst end reason is missing or present on the wrong stage")]
+    InvalidBurstEndReason,
 }
 
 #[cfg(test)]
@@ -441,6 +538,27 @@ mod tests {
     fn schema_one_execution_events_remain_valid() {
         let mut event = event();
         event.schema_version = MIN_SUPPORTED_MONITOR_SCHEMA_VERSION;
+        assert_eq!(event.validate(), Ok(()));
+    }
+
+    #[test]
+    fn burst_lifecycle_requires_schema_three_and_end_reason() {
+        let mut event = event();
+        event.payload = MonitorEventPayload::new(MonitorStage::BurstStarted);
+        event.payload.trigger_id = Some(TriggerId([8; 32]));
+        assert_eq!(event.validate(), Ok(()));
+        event.schema_version = 2;
+        assert_eq!(
+            event.validate(),
+            Err(MonitorContractError::StageRequiresSchemaVersionThree)
+        );
+        event.schema_version = CURRENT_MONITOR_SCHEMA_VERSION;
+        event.payload.stage = MonitorStage::BurstEnded;
+        assert_eq!(
+            event.validate(),
+            Err(MonitorContractError::InvalidBurstEndReason)
+        );
+        event.payload.burst_end_reason = Some(MonitorBurstEndReason::Timeout);
         assert_eq!(event.validate(), Ok(()));
     }
 }

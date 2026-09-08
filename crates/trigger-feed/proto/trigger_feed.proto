@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package arb.trigger.v1;
+package arb.trigger.v2;
 
 service TriggerFeed {
   rpc Subscribe(SubscribeRequest) returns (stream TriggerEnvelope);

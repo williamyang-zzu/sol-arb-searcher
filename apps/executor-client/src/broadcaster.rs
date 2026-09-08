@@ -46,6 +46,8 @@ pub struct LandedTransaction {
     pub succeeded: bool,
     pub units_consumed: Option<u64>,
     pub fee_lamports: Option<u64>,
+    pub gross_wsol_delta_lamports: Option<i64>,
+    pub net_wsol_delta_after_tx_fee_lamports: Option<i64>,
     pub program_error: Option<String>,
 }
 
@@ -449,6 +451,15 @@ fn parse_landed_transaction(result: &Value) -> Result<Option<LandedTransaction>>
     let error = meta
         .get("err")
         .ok_or_else(|| anyhow!("getTransaction metadata is missing execution status"))?;
+    let fee_lamports = meta.get("fee").and_then(Value::as_u64);
+    let gross_wsol_delta_lamports = trader_wsol_delta(result, meta);
+    let net_wsol_delta_after_tx_fee_lamports = gross_wsol_delta_lamports.map(|gross| {
+        gross.saturating_sub(
+            fee_lamports
+                .and_then(|fee| i64::try_from(fee).ok())
+                .unwrap_or_default(),
+        )
+    });
     Ok(Some(LandedTransaction {
         landed_slot: result
             .get("slot")
@@ -456,9 +467,41 @@ fn parse_landed_transaction(result: &Value) -> Result<Option<LandedTransaction>>
             .ok_or_else(|| anyhow!("getTransaction slot is missing"))?,
         succeeded: error.is_null(),
         units_consumed: meta.get("computeUnitsConsumed").and_then(Value::as_u64),
-        fee_lamports: meta.get("fee").and_then(Value::as_u64),
+        fee_lamports,
+        gross_wsol_delta_lamports,
+        net_wsol_delta_after_tx_fee_lamports,
         program_error: (!error.is_null()).then(|| error.to_string()),
     }))
+}
+
+fn trader_wsol_delta(result: &Value, meta: &Value) -> Option<i64> {
+    const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+    let fee_payer = result
+        .pointer("/transaction/message/accountKeys/0")
+        .and_then(|key| {
+            key.as_str()
+                .or_else(|| key.get("pubkey").and_then(Value::as_str))
+        })?;
+    let sum = |field: &str| -> Option<i128> {
+        let balances = meta.get(field)?.as_array()?;
+        Some(
+            balances
+                .iter()
+                .filter(|balance| {
+                    balance.get("mint").and_then(Value::as_str) == Some(WSOL_MINT)
+                        && balance.get("owner").and_then(Value::as_str) == Some(fee_payer)
+                })
+                .filter_map(|balance| {
+                    balance
+                        .pointer("/uiTokenAmount/amount")
+                        .and_then(Value::as_str)
+                        .and_then(|amount| amount.parse::<i128>().ok())
+                })
+                .sum(),
+        )
+    };
+    let delta = sum("postTokenBalances")?.checked_sub(sum("preTokenBalances")?)?;
+    i64::try_from(delta).ok()
 }
 
 #[cfg(test)]
@@ -576,9 +619,49 @@ mod tests {
                 succeeded: true,
                 units_consumed: Some(217_595),
                 fee_lamports: Some(5_900),
+                gross_wsol_delta_lamports: None,
+                net_wsol_delta_after_tx_fee_lamports: None,
                 program_error: None,
             })
         );
+    }
+
+    #[test]
+    fn derives_trader_wsol_profit_without_retaining_wallet_identity() {
+        let owner = Pubkey::new_unique().to_string();
+        let result = json!({
+            "slot": 11,
+            "meta": {
+                "err": null,
+                "fee": 6_000,
+                "preTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": "So11111111111111111111111111111111111111112",
+                    "owner": owner,
+                    "uiTokenAmount": {"amount": "5000000"}
+                }, {
+                    "accountIndex": 2,
+                    "mint": "So11111111111111111111111111111111111111112",
+                    "owner": Pubkey::new_unique().to_string(),
+                    "uiTokenAmount": {"amount": "9000000"}
+                }],
+                "postTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": "So11111111111111111111111111111111111111112",
+                    "owner": owner,
+                    "uiTokenAmount": {"amount": "5020000"}
+                }, {
+                    "accountIndex": 2,
+                    "mint": "So11111111111111111111111111111111111111112",
+                    "owner": Pubkey::new_unique().to_string(),
+                    "uiTokenAmount": {"amount": "8000000"}
+                }]
+            },
+            "transaction": {"message": {"accountKeys": [owner]}}
+        });
+        let landed = parse_landed_transaction(&result).unwrap().unwrap();
+        assert_eq!(landed.gross_wsol_delta_lamports, Some(20_000));
+        assert_eq!(landed.net_wsol_delta_after_tx_fee_lamports, Some(14_000));
     }
 
     #[test]

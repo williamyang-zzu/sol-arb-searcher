@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use arb_contracts::TriggerId;
 use solana_signature::Signature;
 use tokio::sync::mpsc;
 
@@ -18,25 +19,37 @@ const STATUS_BATCH_SIZE: usize = 256;
 #[derive(Clone)]
 pub struct MonitoredAttempt {
     pub quote_key: CandidateQuoteKey,
+    pub trigger_id: Option<TriggerId>,
     pub signature: Signature,
     pub last_valid_block_height: u64,
 }
 
 impl MonitoredAttempt {
     #[must_use]
-    pub fn from_prepared(quote_key: CandidateQuoteKey, prepared: &PreparedTransaction) -> Self {
+    pub fn from_prepared(
+        quote_key: CandidateQuoteKey,
+        trigger_id: Option<TriggerId>,
+        prepared: &PreparedTransaction,
+    ) -> Self {
         Self {
             quote_key,
+            trigger_id,
             signature: prepared.signature,
             last_valid_block_height: prepared.last_valid_block_height,
         }
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuoteIncompleteFeedback {
+    pub quote_key: CandidateQuoteKey,
+    pub trigger_id: Option<TriggerId>,
+}
+
 pub async fn run(
     transport: RpcTransport,
     mut attempts: mpsc::Receiver<MonitoredAttempt>,
-    rejections: mpsc::Sender<CandidateQuoteKey>,
+    rejections: mpsc::Sender<QuoteIncompleteFeedback>,
 ) {
     let mut pending = Vec::new();
     let mut source_closed = false;
@@ -64,7 +77,7 @@ pub async fn run(
 async fn poll_pending(
     transport: &RpcTransport,
     pending: Vec<MonitoredAttempt>,
-    rejections: &mpsc::Sender<CandidateQuoteKey>,
+    rejections: &mpsc::Sender<QuoteIncompleteFeedback>,
 ) -> Vec<MonitoredAttempt> {
     let current_block_height = transport.current_block_height().await.ok();
     let mut next = Vec::with_capacity(pending.len());
@@ -97,10 +110,13 @@ async fn poll_pending(
 fn quote_rejection(
     attempt: &MonitoredAttempt,
     outcome: &SignatureOutcome,
-) -> Option<CandidateQuoteKey> {
+) -> Option<QuoteIncompleteFeedback> {
     match outcome {
         SignatureOutcome::Failed(error) if is_best_direction_quote_incomplete(error) => {
-            Some(attempt.quote_key.clone())
+            Some(QuoteIncompleteFeedback {
+                quote_key: attempt.quote_key.clone(),
+                trigger_id: attempt.trigger_id,
+            })
         }
         SignatureOutcome::Pending | SignatureOutcome::Confirmed | SignatureOutcome::Failed(_) => {
             None
@@ -131,13 +147,17 @@ mod tests {
         };
         let attempt = MonitoredAttempt {
             quote_key: quote_key.clone(),
+            trigger_id: Some(TriggerId([9; 32])),
             signature: Signature::default(),
             last_valid_block_height: 10,
         };
         assert_eq!(attempt.quote_key, quote_key);
         assert_eq!(
             quote_rejection(&attempt, &SignatureOutcome::Failed(error.to_owned())),
-            Some(quote_key)
+            Some(QuoteIncompleteFeedback {
+                quote_key,
+                trigger_id: Some(TriggerId([9; 32])),
+            })
         );
         let no_profit_error = r#"{"InstructionError":[2,{"Custom":6017}]}"#;
         assert_eq!(

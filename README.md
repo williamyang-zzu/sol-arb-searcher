@@ -2,11 +2,12 @@
 
 An off-chain Rust system for maintaining supported Solana market state,
 constructing calls to the separately deployed `sol-arb-executor` Program,
-broadcasting signed transactions, and monitoring their outcomes.
+broadcasting bounded event-triggered bursts of signed transactions, and
+monitoring their outcomes.
 
 The first runnable Rust implementation covers public-chain ingestion,
 cold-start/gap reconciliation, supported-pool state, a versioned bounded
-one-shot trigger feed, a retained latest-state compatibility feed, pinned
+activation trigger feed, a retained latest-state compatibility feed, pinned
 executor instruction construction, reusable-ALT v0 transactions, signing,
 bounded event scheduling, and RPC broadcasting. Real sends remain disabled by
 default and fail closed.
@@ -66,27 +67,27 @@ deferred choices, and minimum verification requirements.
    opposite-venue trade or use a cross-venue observed-price gap as admission.
 3. A passing event pins one exact route for bounded on-demand preparation.
    Searcher resolves the token Program, reserves, zero-TVL pool validity,
-   public fee state, bitmap and drift-aware BinArray coverage only then. Event
-   age does not cancel preparation; a newer event for the exact route replaces
-   the pending event metadata while reusing the same work. A structurally ready
-   route with a current account snapshot becomes one snapshot-bounded Trigger
-   Feed event; the Program remains authoritative for executable quotes,
-   direction, complete fill and profit. The same market event cannot authorize
-   a second transaction, while a later independent event can.
+   public fee state, bitmap and drift-aware BinArray coverage only then. A
+   structurally ready route with a current account snapshot becomes one
+   snapshot-bounded Trigger Feed activation; the Program remains authoritative
+   for executable quotes, direction, complete fill and profit.
 4. `sol-arb-executor-client` consumes Trigger Feed through a tiny FIFO. Overflow
    drops the oldest pending event, disconnect clears pending events, and
-   snapshot validity is checked before and after account readiness. Rate
-   limiting controls send capacity without turning an event into a persistent
-   target. The prior
-   rolling Top-10/fixed-cadence scheduler remains available only when both
-   processes explicitly select `historical-spam`.
-5. Each attempt uses a fresh cached blockhash, the pre-created reusable ALT,
+   snapshot/event validity is checked before and after account readiness. One
+   accepted activation starts an immediate, fixed-cadence bounded burst.
+   Globally there is at most one active burst and one short-lived pending
+   candidate; preemption compares only the new and active trigger price moves.
+   The prior rolling Top-10/fixed-cadence scheduler remains available only when
+   both processes explicitly select `historical-spam`.
+5. Each burst attempt uses a fresh cached blockhash, a distinct submission
+   nonce/signature, the pre-created reusable ALT,
    compute-budget instructions, and the pinned executor ABI. Broadcast runs in
    a bounded background task and never waits for the preceding confirmation.
 6. When explicitly enabled, Searcher and Executor copy only bounded public
    lifecycle events into an in-process `try_send` queue. A background delivery
    worker retries the local Unix socket until SQLite commit acknowledgement.
-   The Monitor journal supports deterministic replay and post-run queries while
+   The Monitor journal projects burst lifecycles and distinct attempts for
+   deterministic replay and post-run queries while
    never selecting, signing, broadcasting, or retrying a transaction.
 
 For a systemd Linux server, the documented deployment scripts build and install
@@ -168,8 +169,8 @@ must start the isolated Surfnet first.
 
 The gated harness also covers the default Material Event boundary from
 deterministic, universe-mapped `SwapObservation` values through the production
-detector, cross-venue route validation, Trigger Feed, Executor freshness queue,
-and `simulateTransaction`. Live Yellowstone transport remains a separate
+detector, cross-venue route validation, Trigger Feed, two absolute burst ticks
+with distinct transactions, and `simulateTransaction`. Live Yellowstone transport remains a separate
 read-only acceptance test rather than being replaced by a local mock.
 
 ## Repository boundary

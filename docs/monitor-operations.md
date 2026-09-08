@@ -87,6 +87,7 @@ The query commands read only the local SQLite journal. Their default window is
 ```bash
 sol-arb-monitor summary --since 12h
 sol-arb-monitor material-events --since 12h --limit 20
+sol-arb-monitor bursts --since 12h
 sol-arb-monitor attempts --since 12h
 sol-arb-monitor successful --since 7d
 sol-arb-monitor failures --since 12h
@@ -95,7 +96,11 @@ sol-arb-monitor show PUBLIC_SIGNATURE_OR_TRIGGER_ID
 
 `material-events` lists recent detected events and their selected or rejected
 PumpSwap/Meteora route records. It reports public chain identifiers and observed
-values but never runtime policy thresholds. `show` reconstructs the ordered
+values but never runtime policy thresholds. `bursts` reports each activation,
+its public route, end reason, scheduled/submitted/landed counts, rejection
+counts, and realized WSOL deltas when transaction metadata exposes them. Each
+transaction inside one burst remains a distinct attempt keyed by Trigger ID and
+burst send index. `show` reconstructs the ordered
 Searcher/Executor/Monitor event timeline. The
 database intentionally stores public route addresses and signatures so an
 operator can investigate a specific attempt. It never stores raw RPC responses,

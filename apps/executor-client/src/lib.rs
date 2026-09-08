@@ -2,6 +2,7 @@
 
 pub mod account_preparer;
 pub mod broadcaster;
+pub mod burst_controller;
 pub mod candidate_readiness;
 pub mod candidate_selector;
 pub mod config;
