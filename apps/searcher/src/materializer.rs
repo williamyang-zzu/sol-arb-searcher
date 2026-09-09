@@ -21,10 +21,53 @@ pub struct PairMaterializationRef {
     pub swap_count_1m: u64,
 }
 
+/// Identifies the bounded pool set that may satisfy one materialization.
+///
+/// Pump-triggered events keep their Pump pool fixed while allowing the
+/// materializer to reject zero-TVL Meteora pools before selecting one route.
+/// Meteora-triggered and historical routes remain exact.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum MaterializationScope {
+    Exact(CandidateKey),
+    PumpAnchored {
+        target_mint: Address,
+        pump_pool: Address,
+    },
+}
+
+impl MaterializationScope {
+    #[must_use]
+    pub fn target_mint(self) -> Address {
+        match self {
+            Self::Exact(key) => key.target_mint,
+            Self::PumpAnchored { target_mint, .. } => target_mint,
+        }
+    }
+
+    #[must_use]
+    pub fn pump_pool(self) -> Address {
+        match self {
+            Self::Exact(key) => key.pump_pool,
+            Self::PumpAnchored { pump_pool, .. } => pump_pool,
+        }
+    }
+
+    #[must_use]
+    pub fn accepts(self, key: CandidateKey) -> bool {
+        match self {
+            Self::Exact(expected) => key == expected,
+            Self::PumpAnchored {
+                target_mint,
+                pump_pool,
+            } => key.target_mint == target_mint && key.pump_pool == pump_pool,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaterializationRequest {
-    pub key: CandidateKey,
-    pub meteora_pair: PairMaterializationRef,
+    pub scope: MaterializationScope,
+    pub meteora_pairs: Vec<PairMaterializationRef>,
     pub min_context_slot: u64,
 }
 
@@ -141,34 +184,19 @@ pub async fn materialize(
     request: &MaterializationRequest,
     policy: CoveragePolicy,
 ) -> Result<MaterializationOutcome> {
-    let mut context_slot = request.min_context_slot;
-    let (slot, pump_accounts) = rpc
-        .accounts(
-            vec![request.key.pump_pool],
-            Some(pump::POOL_PREFIX_LEN),
-            Some(request.min_context_slot),
-        )
-        .await?;
-    context_slot = context_slot.max(slot);
-    let pump = pump_accounts
-        .first()
-        .context("warm Pump pool account is missing")
-        .and_then(|account| pump::parse_pool(account).context("warm Pump pool is incompatible"))?;
-    if pump.address != request.key.pump_pool
-        || pump.base_mint != request.key.target_mint
-        || pump.quote_mint != wsol_address()
-    {
-        return Err(anyhow!("warm Pump relationship changed"));
+    if request.meteora_pairs.is_empty() {
+        return Err(anyhow!("warm route has no Meteora pair reference"));
     }
-
-    let target_token_program = rpc
-        .account_owner(request.key.target_mint)
-        .await?
-        .context("warm target mint account is missing")?;
-    token::classify_owner(target_token_program)
-        .context("warm target mint uses an unsupported token program")?;
-
-    let pair_addresses = vec![request.meteora_pair.address];
+    let mut context_slot = request.min_context_slot;
+    // Liquidity preflight deliberately comes before Pump, mint-owner and
+    // support-account hydration. Dead Meteora pools are excluded before the
+    // more expensive BinArray/bitmap path, while the compact universe remains
+    // free of dynamic reserve state.
+    let pair_addresses = request
+        .meteora_pairs
+        .iter()
+        .map(|pair| pair.address)
+        .collect();
     let (slot, pair_accounts) = rpc
         .accounts(
             pair_addresses,
@@ -178,20 +206,21 @@ pub async fn materialize(
         .await?;
     context_slot = context_slot.max(slot);
     let mut diagnostics = MaterializationDiagnostics {
-        pair_references: 1,
+        pair_references: request.meteora_pairs.len(),
         ..MaterializationDiagnostics::default()
     };
-    let activity = HashMap::from([(
-        request.meteora_pair.address,
-        request.meteora_pair.swap_count_1m,
-    )]);
+    let activity: HashMap<_, _> = request
+        .meteora_pairs
+        .iter()
+        .map(|pair| (pair.address, pair.swap_count_1m))
+        .collect();
     let mut pairs = Vec::new();
     for account in &pair_accounts {
         let Ok(pair) = meteora::parse_pair(account) else {
             diagnostics.incompatible_pairs = diagnostics.incompatible_pairs.saturating_add(1);
             continue;
         };
-        if target_mint_for_pair(&pair) != Some(request.key.target_mint)
+        if target_mint_for_pair(&pair) != Some(request.scope.target_mint())
             || !activity.contains_key(&pair.address)
         {
             diagnostics.incompatible_pairs = diagnostics.incompatible_pairs.saturating_add(1);
@@ -265,6 +294,32 @@ pub async fn materialize(
     let selected = select_best_pair(selectable)
         .context("no non-zero-TVL compatible Meteora pool could be materialized")?;
 
+    let (slot, pump_accounts) = rpc
+        .accounts(
+            vec![request.scope.pump_pool()],
+            Some(pump::POOL_PREFIX_LEN),
+            Some(request.min_context_slot),
+        )
+        .await?;
+    context_slot = context_slot.max(slot);
+    let pump = pump_accounts
+        .first()
+        .context("warm Pump pool account is missing")
+        .and_then(|account| pump::parse_pool(account).context("warm Pump pool is incompatible"))?;
+    if pump.address != request.scope.pump_pool()
+        || pump.base_mint != request.scope.target_mint()
+        || pump.quote_mint != wsol_address()
+    {
+        return Err(anyhow!("warm Pump relationship changed"));
+    }
+
+    let target_token_program = rpc
+        .account_owner(request.scope.target_mint())
+        .await?
+        .context("warm target mint account is missing")?;
+    token::classify_owner(target_token_program)
+        .context("warm target mint uses an unsupported token program")?;
+
     let support_addresses = support_addresses(&selected.pair, policy);
     let (slot, support_accounts) = rpc
         .accounts(
@@ -293,7 +348,7 @@ pub async fn materialize(
 
     Ok(MaterializationOutcome {
         route: MaterializedRoute {
-            target_mint: request.key.target_mint,
+            target_mint: request.scope.target_mint(),
             target_token_program,
             pump,
             meteora_pair: selected.pair,
@@ -392,6 +447,27 @@ mod tests {
                 volatility_accumulator: 0,
             },
         }
+    }
+
+    #[test]
+    fn pump_anchored_scope_accepts_pool_fallback_but_exact_scope_does_not() {
+        let first = CandidateKey {
+            target_mint: address(1),
+            pump_pool: address(2),
+            meteora_pool: address(3),
+        };
+        let fallback = CandidateKey {
+            meteora_pool: address(4),
+            ..first
+        };
+        let anchored = MaterializationScope::PumpAnchored {
+            target_mint: first.target_mint,
+            pump_pool: first.pump_pool,
+        };
+        assert!(anchored.accepts(first));
+        assert!(anchored.accepts(fallback));
+        assert!(MaterializationScope::Exact(first).accepts(first));
+        assert!(!MaterializationScope::Exact(first).accepts(fallback));
     }
 
     #[test]

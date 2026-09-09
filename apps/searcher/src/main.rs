@@ -27,7 +27,10 @@ use sol_arb_searcher::{
         ChainEvent, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan, WssRealtimeSource,
     },
     material_event::{MaterialEventDetector, MaterialSignal, MaterialTradeSide, SelectionMode},
-    materializer::{self, MaterializationFailureClass, MaterializationOutcome, MaterializedRoute},
+    materializer::{
+        self, MaterializationFailureClass, MaterializationOutcome, MaterializationScope,
+        MaterializedRoute,
+    },
     pool_registry::{
         MaterialRouteEvaluation, MaterialRouteRejectionReason as SearcherRouteRejectionReason,
         MaterialRouteSelection, PoolRegistry, RegistryHealth, SwapObservationResult,
@@ -145,7 +148,7 @@ impl MaterialRuntime {
         if let Some(existing) = self
             .pending
             .iter_mut()
-            .find(|pending| pending.selection.key == selection.key)
+            .find(|pending| pending.selection.scope == selection.scope)
         {
             let incoming_order = (signal.trigger_slot, signal.observed_at_unix_ms);
             let existing_order = (
@@ -192,8 +195,11 @@ impl MaterialRuntime {
         self.diagnostics.enqueued = self.diagnostics.enqueued.saturating_add(1);
     }
 
-    fn pinned_routes(&self) -> BTreeSet<CandidateKey> {
-        self.pending.iter().map(|item| item.selection.key).collect()
+    fn pinned_scopes(&self) -> BTreeSet<MaterializationScope> {
+        self.pending
+            .iter()
+            .map(|item| item.selection.scope)
+            .collect()
     }
 
     fn clear_market_state(&mut self) {
@@ -371,7 +377,7 @@ impl DirtyCandidates {
 }
 
 type MaterializationMessage = (
-    CandidateKey,
+    MaterializationScope,
     u64,
     u64,
     Result<MaterializationOutcome, MaterializationFailureClass>,
@@ -410,27 +416,27 @@ struct CachedRoute {
 
 #[derive(Default)]
 struct MaterializationState {
-    desired: BTreeSet<CandidateKey>,
-    generations: HashMap<CandidateKey, u64>,
-    in_flight: BTreeSet<CandidateKey>,
-    materialized_at: HashMap<CandidateKey, Instant>,
-    retry_after: HashMap<CandidateKey, Instant>,
-    cache: HashMap<CandidateKey, CachedRoute>,
+    desired: BTreeSet<MaterializationScope>,
+    generations: HashMap<MaterializationScope, u64>,
+    in_flight: BTreeSet<MaterializationScope>,
+    materialized_at: HashMap<MaterializationScope, Instant>,
+    retry_after: HashMap<MaterializationScope, Instant>,
+    cache: HashMap<MaterializationScope, CachedRoute>,
 }
 
 impl MaterializationState {
-    fn next_generation(&mut self, key: CandidateKey) -> u64 {
-        let generation = self.generations.entry(key).or_default();
+    fn next_generation(&mut self, scope: MaterializationScope) -> u64 {
+        let generation = self.generations.entry(scope).or_default();
         *generation = generation.saturating_add(1);
         *generation
     }
 
-    fn invalidate_removed(&mut self, desired: &BTreeSet<CandidateKey>) {
+    fn invalidate_removed(&mut self, desired: &BTreeSet<MaterializationScope>) {
         let removed: Vec<_> = self.desired.difference(desired).copied().collect();
-        for key in removed {
-            self.next_generation(key);
-            self.in_flight.remove(&key);
-            self.materialized_at.remove(&key);
+        for scope in removed {
+            self.next_generation(scope);
+            self.in_flight.remove(&scope);
+            self.materialized_at.remove(&scope);
         }
         self.desired.clone_from(desired);
     }
@@ -445,15 +451,15 @@ impl MaterializationState {
             .generations
             .keys()
             .chain(self.desired.iter())
-            .filter(|key| key.target_mint == target)
+            .filter(|scope| scope.target_mint() == target)
             .copied()
             .collect();
-        for key in keys {
-            self.next_generation(key);
-            self.in_flight.remove(&key);
-            self.materialized_at.remove(&key);
-            self.retry_after.remove(&key);
-            self.cache.remove(&key);
+        for scope in keys {
+            self.next_generation(scope);
+            self.in_flight.remove(&scope);
+            self.materialized_at.remove(&scope);
+            self.retry_after.remove(&scope);
+            self.cache.remove(&scope);
         }
     }
 }
@@ -712,11 +718,6 @@ async fn main() -> Result<()> {
                                         &route_evaluation,
                                     );
                                     if let Some(selection) = route_evaluation.selection {
-                                        emit_material_route_selected(
-                                            &material_runtime.monitor,
-                                            &signal,
-                                            selection,
-                                        );
                                         material_runtime.enqueue(selection, signal);
                                     } else {
                                         material_runtime.diagnostics.cross_venue_rejected =
@@ -824,12 +825,12 @@ async fn main() -> Result<()> {
                 }
             }
             materialization = materialization_receiver.recv() => {
-                let Some((key, generation, latency_ms, result)) = materialization else {
+                let Some((scope, generation, latency_ms, result)) = materialization else {
                     break;
                 };
-                materialization_state.in_flight.remove(&key);
-                if !materialization_state.desired.contains(&key)
-                    || materialization_state.generations.get(&key).copied() != Some(generation)
+                materialization_state.in_flight.remove(&scope);
+                if !materialization_state.desired.contains(&scope)
+                    || materialization_state.generations.get(&scope).copied() != Some(generation)
                 {
                     continue;
                 }
@@ -854,9 +855,9 @@ async fn main() -> Result<()> {
                         let now = Instant::now();
                         let cached_route = outcome.route.clone();
                         if registry.apply_materialized_route(outcome.route) {
-                            materialization_state.materialized_at.insert(key, now);
-                            materialization_state.retry_after.remove(&key);
-                            materialization_state.cache.insert(key, CachedRoute {
+                            materialization_state.materialized_at.insert(scope, now);
+                            materialization_state.retry_after.remove(&scope);
+                            materialization_state.cache.insert(scope, CachedRoute {
                                 route: cached_route,
                                 cached_at: now,
                             });
@@ -865,7 +866,7 @@ async fn main() -> Result<()> {
                                 recovery_generation,
                                 support_accounts,
                             ));
-                            dirty_candidates.merge(DirtyImpact::Target(key.target_mint));
+                            dirty_candidates.merge(DirtyImpact::Target(scope.target_mint()));
                             tracing::info!(
                                 zero_tvl_pools_filtered = outcome.diagnostics.zero_tvl_pairs,
                                 incompatible_pools = outcome.diagnostics.incompatible_pairs,
@@ -881,12 +882,12 @@ async fn main() -> Result<()> {
                             .entry(class)
                             .or_default();
                         *class_count = class_count.saturating_add(1);
-                        registry.evict_materialized_target(key.target_mint);
+                        registry.evict_materialized_target(scope.target_mint());
                         materialization_state.retry_after.insert(
-                            key,
+                            scope,
                             Instant::now() + Duration::from_secs(1),
                         );
-                        dirty_candidates.merge(DirtyImpact::Target(key.target_mint));
+                        dirty_candidates.merge(DirtyImpact::Target(scope.target_mint()));
                         if *class_count == 1 {
                             tracing::warn!(
                                 failure_class = ?class,
@@ -1341,7 +1342,7 @@ async fn main() -> Result<()> {
                 &materialization_sender,
                 &materialization_semaphore,
                 &mut materialization_state,
-                &material_runtime.pinned_routes(),
+                &material_runtime.pinned_scopes(),
             );
         }
         if config.selection_mode == SelectionMode::MaterialEvent {
@@ -1398,8 +1399,8 @@ async fn main() -> Result<()> {
                 .expect("diagnostics emission always performs a full candidate evaluation");
             let ranking_diagnostics = ranking_diagnostics
                 .expect("diagnostics emission always performs a full ranking evaluation");
-            let retry_excluded: BTreeSet<_> =
-                materialization_state.retry_after.keys().copied().collect();
+            let retry_excluded =
+                exact_materialization_keys(materialization_state.retry_after.keys());
             let warm_diagnostics = registry
                 .evaluate_warm_routes(Instant::now(), &retry_excluded, config.warm_set_size)
                 .diagnostics;
@@ -1537,6 +1538,17 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn exact_materialization_keys<'a>(
+    scopes: impl Iterator<Item = &'a MaterializationScope>,
+) -> BTreeSet<CandidateKey> {
+    scopes
+        .filter_map(|scope| match scope {
+            MaterializationScope::Exact(key) => Some(*key),
+            MaterializationScope::PumpAnchored { .. } => None,
+        })
+        .collect()
+}
+
 fn reconcile_materializations(
     registry: &mut PoolRegistry,
     config: &SearcherConfig,
@@ -1544,7 +1556,7 @@ fn reconcile_materializations(
     sender: &mpsc::Sender<MaterializationMessage>,
     semaphore: &Arc<Semaphore>,
     state: &mut MaterializationState,
-    pinned_routes: &BTreeSet<CandidateKey>,
+    pinned_scopes: &BTreeSet<MaterializationScope>,
 ) {
     const HARD_WARM_SET_CAP: usize = 64;
     let now = Instant::now();
@@ -1554,17 +1566,17 @@ fn reconcile_materializations(
         .retain(|_, retry_after| *retry_after > now);
     let excluded: BTreeSet<_> = state.retry_after.keys().copied().collect();
     let (desired_limit, ranked_routes) = match config.selection_mode {
-        SelectionMode::MaterialEvent => (pinned_routes.len().min(HARD_WARM_SET_CAP), Vec::new()),
+        SelectionMode::MaterialEvent => (pinned_scopes.len().min(HARD_WARM_SET_CAP), Vec::new()),
         SelectionMode::HistoricalSpam => {
             let backfill = excluded.len();
             let desired_limit = config
                 .warm_set_size
                 .saturating_add(backfill)
-                .saturating_add(pinned_routes.len())
+                .saturating_add(pinned_scopes.len())
                 .min(HARD_WARM_SET_CAP);
             let ranked_routes = registry.warm_routes(
                 now,
-                &excluded,
+                &exact_materialization_keys(excluded.iter()),
                 desired_limit.saturating_add(4).min(HARD_WARM_SET_CAP),
             );
             (desired_limit, ranked_routes)
@@ -1572,8 +1584,12 @@ fn reconcile_materializations(
     };
     // A small rank buffer retains an already-warm route through boundary
     // jitter, then fills remaining capacity in current rank order.
-    let hysteresis_window: BTreeSet<_> = ranked_routes.iter().copied().collect();
-    let mut desired: BTreeSet<_> = pinned_routes.iter().copied().take(desired_limit).collect();
+    let ranked_scopes: Vec<_> = ranked_routes
+        .into_iter()
+        .map(MaterializationScope::Exact)
+        .collect();
+    let hysteresis_window: BTreeSet<_> = ranked_scopes.iter().copied().collect();
+    let mut desired: BTreeSet<_> = pinned_scopes.iter().copied().take(desired_limit).collect();
     desired.extend(
         state
             .desired
@@ -1581,52 +1597,54 @@ fn reconcile_materializations(
             .copied()
             .take(desired_limit.saturating_sub(desired.len())),
     );
-    for key in ranked_routes {
+    for scope in ranked_scopes {
         if desired.len() >= desired_limit {
             break;
         }
-        desired.insert(key);
+        desired.insert(scope);
     }
     state.invalidate_removed(&desired);
-    registry.retain_materialized_routes(&desired);
+    registry.retain_materialized_scopes(&desired);
 
-    for key in desired {
-        if state.in_flight.contains(&key)
+    for scope in desired {
+        if state.in_flight.contains(&scope)
             || state
                 .retry_after
-                .get(&key)
+                .get(&scope)
                 .is_some_and(|retry_after| *retry_after > now)
         {
             continue;
         }
         let refresh_due = state
             .materialized_at
-            .get(&key)
+            .get(&scope)
             .is_none_or(|materialized_at| {
                 now.duration_since(*materialized_at) >= config.materialization_refresh_interval
             });
         if !refresh_due {
             continue;
         }
-        if !registry.is_materialized(key) {
-            if let Some(cached) = state.cache.get(&key) {
+        if !registry.is_materialized_scope(scope) {
+            if let Some(cached) = state.cache.get(&scope) {
                 let slot_is_fresh = cached
                     .route
                     .context_slot
                     .saturating_add(config.candidate_ttl_slots)
                     >= registry.latest_slot();
                 if slot_is_fresh && registry.apply_materialized_route(cached.route.clone()) {
-                    state.materialized_at.insert(key, now);
+                    state.materialized_at.insert(scope, now);
                     continue;
                 }
             }
         }
-        let Some(request) = registry.materialization_request(key) else {
-            state.retry_after.insert(key, now + Duration::from_secs(1));
+        let Some(request) = registry.materialization_request(scope) else {
+            state
+                .retry_after
+                .insert(scope, now + Duration::from_secs(1));
             continue;
         };
-        let generation = state.next_generation(key);
-        state.in_flight.insert(key);
+        let generation = state.next_generation(scope);
+        state.in_flight.insert(scope);
         let reconciler = reconciler.clone();
         let sender = sender.clone();
         let semaphore = Arc::clone(semaphore);
@@ -1640,7 +1658,7 @@ fn reconcile_materializations(
                 .await
                 .map_err(|error| materializer::classify_failure(&error));
             let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-            let _ = sender.send((key, generation, latency_ms, result)).await;
+            let _ = sender.send((scope, generation, latency_ms, result)).await;
         });
     }
 }
@@ -1665,12 +1683,11 @@ fn publish_ready_material_triggers(
                 runtime.diagnostics.cross_venue_rejected.saturating_add(1);
             continue;
         };
-        if current_selection.key != pending.selection.key {
+        if current_selection.scope != pending.selection.scope {
             runtime.diagnostics.route_changed = runtime.diagnostics.route_changed.saturating_add(1);
-            emit_material_route_selected(&runtime.monitor, &pending.signal, current_selection);
         }
         pending.selection = current_selection;
-        let Some(context) = registry.candidate_for_key(pending.selection.key) else {
+        let Some(context) = registry.candidate_for_scope(pending.selection.scope) else {
             retained.push_back(pending);
             continue;
         };
@@ -1681,6 +1698,14 @@ fn publish_ready_material_triggers(
             retained.push_back(pending);
             continue;
         }
+        emit_material_route_selected(
+            &runtime.monitor,
+            &pending.signal,
+            MaterialRouteSelection {
+                key: context.key,
+                scope: pending.selection.scope,
+            },
+        );
         let candidate_version = runtime.next_candidate_version;
         runtime.next_candidate_version = runtime.next_candidate_version.saturating_add(1);
         let candidate = CandidateUpdate {
@@ -2045,14 +2070,15 @@ mod tests {
             pump_pool: Address::new([5; 32]),
             meteora_pool: Address::new([6; 32]),
         };
+        let scope = MaterializationScope::Exact(key);
         let mut state = MaterializationState::default();
-        state.desired.insert(key);
-        state.in_flight.insert(key);
-        let issued_generation = state.next_generation(key);
+        state.desired.insert(scope);
+        state.in_flight.insert(scope);
+        let issued_generation = state.next_generation(scope);
         state.invalidate_removed(&BTreeSet::new());
-        assert!(!state.in_flight.contains(&key));
+        assert!(!state.in_flight.contains(&scope));
         assert_ne!(
-            state.generations.get(&key).copied(),
+            state.generations.get(&scope).copied(),
             Some(issued_generation)
         );
     }
@@ -2069,14 +2095,16 @@ mod tests {
             pump_pool: Address::new([5; 32]),
             meteora_pool: Address::new([6; 32]),
         };
+        let first_scope = MaterializationScope::Exact(first);
+        let second_scope = MaterializationScope::Exact(second);
         let mut state = MaterializationState::default();
-        state.desired.extend([first, second]);
-        state.in_flight.extend([first, second]);
-        state.next_generation(first);
-        state.next_generation(second);
+        state.desired.extend([first_scope, second_scope]);
+        state.in_flight.extend([first_scope, second_scope]);
+        state.next_generation(first_scope);
+        state.next_generation(second_scope);
         state.invalidate_target(first.target_mint);
-        assert!(!state.in_flight.contains(&first));
-        assert!(state.in_flight.contains(&second));
+        assert!(!state.in_flight.contains(&first_scope));
+        assert!(state.in_flight.contains(&second_scope));
     }
 
     #[test]
@@ -2135,12 +2163,16 @@ mod tests {
             pump_pool: Address::new([2; 32]),
             meteora_pool: Address::new([3; 32]),
         };
-        let selection = |byte| MaterialRouteSelection {
-            key: CandidateKey {
+        let selection = |byte| {
+            let key = CandidateKey {
                 target_mint: Address::new([byte; 32]),
                 pump_pool: Address::new([byte.saturating_add(1); 32]),
                 meteora_pool: Address::new([byte.saturating_add(2); 32]),
-            },
+            };
+            MaterialRouteSelection {
+                key,
+                scope: MaterializationScope::Exact(key),
+            }
         };
         let signal = |byte, key: CandidateKey| MaterialSignal {
             trigger_id: TriggerId([byte; 32]),
@@ -2156,7 +2188,10 @@ mod tests {
             price_move_bps: 700,
         };
 
-        let first_route = MaterialRouteSelection { key };
+        let first_route = MaterialRouteSelection {
+            key,
+            scope: MaterializationScope::Exact(key),
+        };
         runtime.enqueue(first_route, signal(1, key));
         runtime.enqueue(first_route, signal(1, key));
         assert_eq!(runtime.pending.len(), 1);

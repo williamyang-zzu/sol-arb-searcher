@@ -27,10 +27,10 @@ compact Pump/WSOL intersection Meteora/WSOL universe
 deduplicated successful Swap -> Material Event detector
                     |
                     v
-event-anchored structural route selection (not a swap quote)
+event-anchored structural route scope (not a swap quote)
                     |
                     v
-bounded on-demand route/account-coverage materialization
+on-demand reserve preflight -> one route/account-coverage materialization
                     |
                     v
 versioned non-durable Trigger Feed
@@ -73,9 +73,13 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
   observed-gap estimate. Material detection compares each successful trade to
   the immediately preceding successful trade in the same pool, independent of
   trade side; the minimum amount remains a separate admission gate.
-- Searcher chooses one deterministic route from the compact universe, then the
-  bounded materializer validates current account relationships, non-zero TVL,
-  fee state and complete BinArray coverage before a Trigger can be published.
+- A Pump-triggered event fixes its Pump pool and gives the bounded materializer
+  the Token's compatible Meteora pool set. Pair and reserve accounts are read
+  first, zero-TVL pools are excluded at pool scope, and only the selected live
+  pool proceeds to Pump/mint and BinArray/bitmap hydration. A Meteora-triggered
+  event remains restricted to its exact triggering pair. Current account
+  relationships, fee state and complete coverage must all pass before a Trigger
+  can be published.
 - Executor owns exactly one active burst and one short-lived pending activation.
   The first attempt is scheduled immediately and later attempts use an absolute
   interval without waiting for prior confirmation. A pending activation can
@@ -126,8 +130,10 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - The complete cross-DEX universe is cheap directory state. Expensive token
   owner, reserve, pair, bitmap, and BinArray state is loaded only for bounded
   currently relevant routes.
-- Zero TVL is a Meteora pool-level exclusion. It must not remove another viable
-  Meteora pool for the same target mint.
+- Zero TVL is a Meteora pool-level exclusion. Reserve preflight occurs only for
+  the bounded event-relevant pool set, before expensive support-account
+  hydration; it must not remove another viable pool for the same target mint or
+  turn dynamic liquidity into cold-start universe state.
 - Searcher plans BinArray **account coverage**, not an off-chain DLMM quote. It
   supplies a conservative bidirectional/drift-aware superset so the Program can
   use current execution-time state.

@@ -1129,6 +1129,37 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   unique attempt projection, and WSOL profit derivation. The existing Surfpool
   suite remains the deterministic real-protocol boundary.
 
+## ADR-053: Preflight event-relevant Meteora liquidity before route hydration
+
+- Status: accepted
+- Decision: a Pump-triggered Material Event fixes its Pump pool but carries a
+  bounded materialization scope containing every compatible Meteora pool for
+  that Token. The materializer fetches the scoped Pair and reserve accounts
+  first, excludes pools whose two reserve balances are zero, and selects one
+  remaining pool by valid fee, observed activity and stable address ordering.
+  Only that selected pool proceeds to Pump/mint-owner and BinArray/bitmap
+  hydration. A Meteora-triggered event remains an exact scope and cannot switch
+  away from its triggering Meteora pool.
+- Decision: reserve balances remain dynamic on-demand state. They are not added
+  to the cold-start universe or checkpoint, and zero liquidity excludes only
+  the affected pool rather than its Token or sibling pools. Complete-route
+  caching and the existing bounded retry interval prevent repeated hot-path
+  hydration without turning a zero-liquidity observation into a permanent
+  exclusion.
+- Rationale: exact structural route selection introduced by ADR-050 could pick
+  a zero-TVL Meteora pool before reserve state was known and then repeatedly
+  fail even when another compatible pool was live. Restoring pool-scoped
+  liquidity choice at the materialization boundary preserves event anchoring,
+  avoids an all-market reserve preload, and rejects dead pools before expensive
+  support-account reads.
+- Consequence: one Pump event may read several lightweight Pair/reserve records
+  but still materializes and publishes at most one route. RPC work remains
+  bounded to event-relevant Tokens; the Executor contract and on-chain Program
+  ABI do not change.
+- Verification: unit tests cover Pump-scoped multi-pool requests, exact
+  Meteora-trigger anchoring, pool-scoped zero-TVL fallback, fee-first selection,
+  and scope acceptance. Workspace lint and tests remain release gates.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

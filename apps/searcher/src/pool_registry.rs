@@ -16,7 +16,9 @@ use arb_protocol_adapters::{
 use crate::{
     coverage::{self, CoverageError, CoveragePolicy, SUPPORT_ACCOUNT_ARRAY_RADIUS},
     material_event::SelectionMode,
-    materializer::{MaterializationRequest, MaterializedRoute, PairMaterializationRef},
+    materializer::{
+        MaterializationRequest, MaterializationScope, MaterializedRoute, PairMaterializationRef,
+    },
     opportunity::{
         evaluate_direction_neutral_gap, DirectionNeutralGapEvaluation, OpportunitySelectionPolicy,
         OpportunitySummary, OpportunityWindow, VenuePrices,
@@ -51,6 +53,7 @@ pub struct CandidateContext {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MaterialRouteSelection {
     pub key: CandidateKey,
+    pub scope: MaterializationScope,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -441,24 +444,33 @@ impl PoolRegistry {
         }
         // Material Event admission deliberately does not inspect recent trades,
         // derive an off-chain gap, or require already-materialized execution
-        // state. The exact anchored route is selected deterministically from the
-        // compact universe, then the existing bounded materializer validates
-        // current accounts, TVL, fees and complete BinArray coverage.
-        let selection = pump_pools
+        // state. The triggering pool is anchored here; Pump-triggered scopes
+        // defer the final Meteora choice until current reserves can exclude
+        // zero-TVL pools. The bounded materializer then validates current
+        // accounts, fees and complete BinArray coverage.
+        let key = pump_pools
             .into_iter()
             .flat_map(|pump_pool| {
                 meteora_pools
                     .iter()
                     .copied()
-                    .map(move |meteora_pool| MaterialRouteSelection {
-                        key: CandidateKey {
-                            target_mint: target,
-                            pump_pool,
-                            meteora_pool,
-                        },
+                    .map(move |meteora_pool| CandidateKey {
+                        target_mint: target,
+                        pump_pool,
+                        meteora_pool,
                     })
             })
             .min();
+        let selection = key.map(|key| MaterialRouteSelection {
+            key,
+            scope: match trigger_venue {
+                TriggerVenue::Pump => MaterializationScope::PumpAnchored {
+                    target_mint: target,
+                    pump_pool: key.pump_pool,
+                },
+                TriggerVenue::Meteora => MaterializationScope::Exact(key),
+            },
+        });
         MaterialRouteEvaluation {
             selection,
             rejections: Vec::new(),
@@ -560,12 +572,14 @@ impl PoolRegistry {
                 });
                 continue;
             }
+            let key = CandidateKey {
+                target_mint: target,
+                pump_pool,
+                meteora_pool: *meteora_pool,
+            };
             let selection = MaterialRouteSelection {
-                key: CandidateKey {
-                    target_mint: target,
-                    pump_pool,
-                    meteora_pool: *meteora_pool,
-                },
+                key,
+                scope: MaterializationScope::Exact(key),
             };
             eligible.push((
                 observed_gap_bps,
@@ -876,19 +890,34 @@ impl PoolRegistry {
     }
 
     #[must_use]
-    pub fn materialization_request(&self, key: CandidateKey) -> Option<MaterializationRequest> {
-        let entry = self.universe.entry(key.target_mint)?;
-        if !entry.pump_pools.contains(&key.pump_pool)
-            || !entry.meteora_pairs.contains(&key.meteora_pool)
-        {
+    pub fn materialization_request(
+        &self,
+        scope: MaterializationScope,
+    ) -> Option<MaterializationRequest> {
+        let target_mint = scope.target_mint();
+        let pump_pool = scope.pump_pool();
+        let entry = self.universe.entry(target_mint)?;
+        if !entry.pump_pools.contains(&pump_pool) {
             return None;
         }
+        let meteora_pairs: Vec<_> = match scope {
+            MaterializationScope::Exact(key) => {
+                if !entry.meteora_pairs.contains(&key.meteora_pool) {
+                    return None;
+                }
+                vec![key.meteora_pool]
+            }
+            MaterializationScope::PumpAnchored { .. } => entry.meteora_pairs.clone(),
+        };
         Some(MaterializationRequest {
-            key,
-            meteora_pair: PairMaterializationRef {
-                address: key.meteora_pool,
-                swap_count_1m: self.rolling_meteora_swap_count(key.meteora_pool),
-            },
+            scope,
+            meteora_pairs: meteora_pairs
+                .into_iter()
+                .map(|address| PairMaterializationRef {
+                    address,
+                    swap_count_1m: self.rolling_meteora_swap_count(address),
+                })
+                .collect(),
             min_context_slot: self.latest_slot,
         })
     }
@@ -935,6 +964,23 @@ impl PoolRegistry {
     }
 
     #[must_use]
+    pub fn candidate_for_scope(&self, scope: MaterializationScope) -> Option<CandidateContext> {
+        let key = self.materialized_keys.get(&scope.target_mint()).copied()?;
+        if !scope.accepts(key) {
+            return None;
+        }
+        self.candidate_for_key(key)
+    }
+
+    #[must_use]
+    pub fn is_materialized_scope(&self, scope: MaterializationScope) -> bool {
+        self.materialized_keys
+            .get(&scope.target_mint())
+            .copied()
+            .is_some_and(|key| scope.accepts(key) && self.is_materialized(key))
+    }
+
+    #[must_use]
     pub fn is_materialized_pair(&self, pair: Address) -> bool {
         self.meteora_pairs.contains_key(&pair)
     }
@@ -944,6 +990,19 @@ impl PoolRegistry {
             .materialized_keys
             .iter()
             .filter_map(|(target, key)| (!routes.contains(key)).then_some(*target))
+            .collect();
+        for target in removed {
+            self.evict_materialized_target(target);
+        }
+    }
+
+    pub fn retain_materialized_scopes(&mut self, scopes: &BTreeSet<MaterializationScope>) {
+        let removed: Vec<_> = self
+            .materialized_keys
+            .iter()
+            .filter_map(|(target, key)| {
+                (!scopes.iter().any(|scope| scope.accepts(*key))).then_some(*target)
+            })
             .collect();
         for target in removed {
             self.evict_materialized_target(target);
@@ -1995,7 +2054,10 @@ mod tests {
 
     #[test]
     fn material_event_mode_selects_an_anchored_route_without_trade_history_or_warmup() {
-        let registry = normalized_replay_fixture_for_mode(false, SelectionMode::MaterialEvent);
+        let mut registry = normalized_replay_fixture_for_mode(false, SelectionMode::MaterialEvent);
+        registry
+            .universe
+            .insert_meteora_with_side(address(10), address(1), true);
         let now = Instant::now();
         assert!(registry.rolling_metrics.is_none());
         assert_eq!(
@@ -2013,11 +2075,31 @@ mod tests {
             .expect("structural route must not require either venue's trade history");
         assert_eq!(selected.key.pump_pool, address(5));
         assert_eq!(selected.key.meteora_pool, address(9));
+        assert_eq!(
+            selected.scope,
+            MaterializationScope::PumpAnchored {
+                target_mint: address(1),
+                pump_pool: address(5),
+            }
+        );
+        let pump_request = registry
+            .materialization_request(selected.scope)
+            .expect("Pump event must preflight every compatible Meteora pool");
+        assert_eq!(pump_request.meteora_pairs.len(), 2);
         let meteora_triggered = registry
             .evaluate_material_route_for_event(address(1), TriggerVenue::Meteora, address(9))
             .selection
             .expect("Meteora-triggered structural route must remain anchored");
         assert_eq!(meteora_triggered.key.meteora_pool, address(9));
+        assert_eq!(
+            meteora_triggered.scope,
+            MaterializationScope::Exact(meteora_triggered.key)
+        );
+        let meteora_request = registry
+            .materialization_request(meteora_triggered.scope)
+            .expect("Meteora event must retain its exact triggering pool");
+        assert_eq!(meteora_request.meteora_pairs.len(), 1);
+        assert_eq!(meteora_request.meteora_pairs[0].address, address(9));
         let invalid_trigger =
             registry.evaluate_material_route_for_event(address(1), TriggerVenue::Pump, address(99));
         assert_eq!(invalid_trigger.selection, None);
@@ -2025,17 +2107,13 @@ mod tests {
             invalid_trigger.rejections[0].reason,
             MaterialRouteRejectionReason::MissingPumpPool
         );
-        assert_eq!(
-            registry.evaluate_material_route(address(1), Some(address(5)), 0, 0, now),
-            MaterialRouteEvaluation {
-                selection: None,
-                rejections: vec![MaterialRouteRejection {
-                    pump_pool: Some(address(5)),
-                    meteora_pool: Some(address(9)),
-                    reason: MaterialRouteRejectionReason::MissingBothTrades,
-                }],
-            }
-        );
+        let historical = registry.evaluate_material_route(address(1), Some(address(5)), 0, 0, now);
+        assert_eq!(historical.selection, None);
+        assert_eq!(historical.rejections.len(), 2);
+        assert!(historical.rejections.iter().all(|rejection| {
+            rejection.pump_pool == Some(address(5))
+                && rejection.reason == MaterialRouteRejectionReason::MissingBothTrades
+        }));
         assert!(registry.opportunities.is_empty());
     }
 

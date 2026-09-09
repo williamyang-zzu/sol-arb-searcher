@@ -246,10 +246,12 @@ but does not require an opposite-venue trade or use cross-venue trade freshness,
 notional or observed-gap admission. It also does not allocate the
 10-second/60-second activity and Opportunity windows, wait for rolling warm-up,
 rank a Warm Set, or evaluate the legacy Candidate Feed. The event's triggering
-venue pool remains fixed while the Searcher deterministically selects one
-structurally eligible opposite-venue pool. The bounded materializer then checks
-current account relationships, non-zero TVL, fee state and complete account
-coverage before a Trigger may be published.
+venue pool remains fixed. For a Pump-triggered event, the bounded materializer
+first checks the compatible Meteora Pair and reserve accounts, excludes only
+zero-TVL pools, then selects one live pool before loading its execution support
+accounts. A Meteora-triggered event remains fixed to its exact pair. Current
+account relationships, fee state and complete account coverage must pass before
+a Trigger may be published.
 Executor rejects stale activations, owns one active burst plus one pending
 candidate, schedules the first attempt immediately, and uses absolute intervals
 without waiting for confirmation. Pending replacement and preemption use only
