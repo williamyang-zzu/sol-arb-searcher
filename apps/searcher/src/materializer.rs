@@ -24,7 +24,7 @@ pub struct PairMaterializationRef {
 /// Identifies the bounded pool set that may satisfy one materialization.
 ///
 /// Pump-triggered events keep their Pump pool fixed while allowing the
-/// materializer to reject zero-TVL Meteora pools before selecting one route.
+/// materializer to reject reserve-ineligible Meteora pools before selecting one route.
 /// Meteora-triggered and historical routes remain exact.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum MaterializationScope {
@@ -90,7 +90,7 @@ pub struct MaterializationDiagnostics {
     pub pair_references: usize,
     pub incompatible_pairs: usize,
     pub missing_reserve_accounts: usize,
-    pub zero_tvl_pairs: usize,
+    pub empty_reserve_pairs: usize,
     pub invalid_fee_pairs: usize,
 }
 
@@ -115,7 +115,7 @@ pub enum MaterializationFailureClass {
     TargetMint,
     UnsupportedTokenProgram,
     NoMeteoraPair,
-    AllMeteoraPoolsZeroTvl,
+    AllMeteoraPoolsHaveEmptyReserve,
     NoUsableMeteoraPool,
     BitmapExtensionUnavailable,
     MissingRequiredBinArray,
@@ -152,9 +152,9 @@ pub fn classify_failure(error: &anyhow::Error) -> MaterializationFailureClass {
         MaterializationFailureClass::UnsupportedTokenProgram
     } else if message.contains("no Meteora pair reference") {
         MaterializationFailureClass::NoMeteoraPair
-    } else if message.contains("all compatible Meteora pools have zero TVL") {
-        MaterializationFailureClass::AllMeteoraPoolsZeroTvl
-    } else if message.contains("no non-zero-TVL compatible Meteora pool") {
+    } else if message.contains("all compatible Meteora pools have an empty reserve") {
+        MaterializationFailureClass::AllMeteoraPoolsHaveEmptyReserve
+    } else if message.contains("no reserve-eligible compatible Meteora pool") {
         MaterializationFailureClass::NoUsableMeteoraPool
     } else if message.contains("BitmapExtensionUnavailable") {
         MaterializationFailureClass::BitmapExtensionUnavailable
@@ -176,7 +176,7 @@ pub fn classify_failure(error: &anyhow::Error) -> MaterializationFailureClass {
 /// # Errors
 ///
 /// Fails closed when relationships changed, public accounts are incomplete,
-/// all Meteora pools are unusable/zero-TVL, or complete bounded `BinArray`
+/// all Meteora pools are unusable/reserve-ineligible, or complete bounded `BinArray`
 /// coverage cannot be assembled.
 #[allow(clippy::similar_names, clippy::too_many_lines)] // Keep the fail-closed staged fetch visible.
 pub async fn materialize(
@@ -267,10 +267,10 @@ pub async fn materialize(
                 diagnostics.missing_reserve_accounts.saturating_add(1);
             continue;
         };
-        // Zero TVL is a property of this pool, not of the Token. Keep trying
+        // Reserve eligibility is a property of this pool, not of the Token. Keep trying
         // the mint's remaining Meteora pools.
-        if pool_has_zero_tvl(reserve_x_amount, reserve_y_amount) {
-            diagnostics.zero_tvl_pairs = diagnostics.zero_tvl_pairs.saturating_add(1);
+        if pool_has_empty_reserve(reserve_x_amount, reserve_y_amount) {
+            diagnostics.empty_reserve_pairs = diagnostics.empty_reserve_pairs.saturating_add(1);
             continue;
         }
         let Ok(fee_rate) = pair.fee_parameters.total_rate() else {
@@ -287,12 +287,14 @@ pub async fn materialize(
     }
     if selectable.is_empty()
         && compatible_pair_count > 0
-        && diagnostics.zero_tvl_pairs == compatible_pair_count
+        && diagnostics.empty_reserve_pairs == compatible_pair_count
     {
-        return Err(anyhow!("all compatible Meteora pools have zero TVL"));
+        return Err(anyhow!(
+            "all compatible Meteora pools have an empty reserve"
+        ));
     }
     let selected = select_best_pair(selectable)
-        .context("no non-zero-TVL compatible Meteora pool could be materialized")?;
+        .context("no reserve-eligible compatible Meteora pool could be materialized")?;
 
     let (slot, pump_accounts) = rpc
         .accounts(
@@ -371,8 +373,9 @@ struct SelectablePair {
     swap_count_1m: u64,
 }
 
-fn pool_has_zero_tvl(first_reserve_amount: u64, second_reserve_amount: u64) -> bool {
-    first_reserve_amount == 0 && second_reserve_amount == 0
+fn pool_has_empty_reserve(first_reserve_amount: u64, second_reserve_amount: u64) -> bool {
+    // Reserve eligibility only: this does not prove executable Bin liquidity.
+    first_reserve_amount == 0 || second_reserve_amount == 0
 }
 
 fn select_best_pair(pairs: Vec<SelectablePair>) -> Option<SelectablePair> {
@@ -471,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_tvl_is_pool_scoped_and_nonzero_alternative_wins() {
+    fn reserve_filter_is_pool_scoped_and_eligible_alternative_wins() {
         let zero = SelectablePair {
             pair: pair(1, 1),
             reserve_x_amount: 0,
@@ -482,19 +485,51 @@ mod tests {
         let live = SelectablePair {
             pair: pair(2, 2),
             reserve_x_amount: 1,
-            reserve_y_amount: 0,
+            reserve_y_amount: 1,
             fee_rate: 2,
             swap_count_1m: 1,
         };
-        let selectable: Vec<_> = [zero, live]
+        let single_x = SelectablePair {
+            pair: pair(3, 1),
+            reserve_x_amount: 1,
+            reserve_y_amount: 0,
+            fee_rate: 1,
+            swap_count_1m: 100,
+        };
+        let single_y = SelectablePair {
+            pair: pair(4, 1),
+            reserve_x_amount: 0,
+            reserve_y_amount: 1,
+            fee_rate: 1,
+            swap_count_1m: 100,
+        };
+        let selectable: Vec<_> = [zero, single_x, single_y, live]
             .into_iter()
-            .filter(|pair| !pool_has_zero_tvl(pair.reserve_x_amount, pair.reserve_y_amount))
+            .filter(|pair| !pool_has_empty_reserve(pair.reserve_x_amount, pair.reserve_y_amount))
             .collect();
         let selected = select_best_pair(selectable).unwrap();
         assert_eq!(selected.pair.address, address(2));
-        assert!(pool_has_zero_tvl(0, 0));
-        assert!(!pool_has_zero_tvl(1, 0));
-        assert!(!pool_has_zero_tvl(0, 1));
+        assert!(pool_has_empty_reserve(0, 0));
+        assert!(pool_has_empty_reserve(1, 0));
+        assert!(pool_has_empty_reserve(0, 1));
+        assert!(!pool_has_empty_reserve(1, 1));
+        assert!(!pool_has_empty_reserve(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn all_empty_reserve_states_leave_no_selectable_pool() {
+        let selectable = [(0, 0), (1, 0), (0, 1)]
+            .into_iter()
+            .filter(|(x, y)| !pool_has_empty_reserve(*x, *y))
+            .map(|(x, y)| SelectablePair {
+                pair: pair(1, 1),
+                reserve_x_amount: x,
+                reserve_y_amount: y,
+                fee_rate: 1,
+                swap_count_1m: 1,
+            })
+            .collect();
+        assert!(select_best_pair(selectable).is_none());
     }
 
     #[test]
@@ -538,7 +573,7 @@ mod tests {
         );
         assert_eq!(
             classify_failure(&anyhow!(
-                "no non-zero-TVL compatible Meteora pool could be materialized"
+                "no reserve-eligible compatible Meteora pool could be materialized"
             )),
             MaterializationFailureClass::NoUsableMeteoraPool
         );
@@ -555,8 +590,10 @@ mod tests {
             MaterializationFailureClass::RpcRateLimited
         );
         assert_eq!(
-            classify_failure(&anyhow!("all compatible Meteora pools have zero TVL")),
-            MaterializationFailureClass::AllMeteoraPoolsZeroTvl
+            classify_failure(&anyhow!(
+                "all compatible Meteora pools have an empty reserve"
+            )),
+            MaterializationFailureClass::AllMeteoraPoolsHaveEmptyReserve
         );
     }
 }

@@ -388,8 +388,8 @@ struct MaterializationRunDiagnostics {
     attempts: u64,
     successes: u64,
     failures: u64,
-    zero_tvl_filter_events: u64,
-    zero_tvl_pools_filtered: u64,
+    empty_reserve_filter_events: u64,
+    empty_reserve_pools_filtered: u64,
     total_latency_ms: u64,
     max_latency_ms: u64,
     failures_by_class: BTreeMap<MaterializationFailureClass, u64>,
@@ -839,16 +839,16 @@ async fn main() -> Result<()> {
                     Ok(outcome) => {
                         materialization_diagnostics.successes =
                             materialization_diagnostics.successes.saturating_add(1);
-                        if outcome.diagnostics.zero_tvl_pairs > 0 {
-                            materialization_diagnostics.zero_tvl_filter_events =
+                        if outcome.diagnostics.empty_reserve_pairs > 0 {
+                            materialization_diagnostics.empty_reserve_filter_events =
                                 materialization_diagnostics
-                                    .zero_tvl_filter_events
+                                    .empty_reserve_filter_events
                                     .saturating_add(1);
-                            materialization_diagnostics.zero_tvl_pools_filtered =
+                            materialization_diagnostics.empty_reserve_pools_filtered =
                                 materialization_diagnostics
-                                    .zero_tvl_pools_filtered
+                                    .empty_reserve_pools_filtered
                                     .saturating_add(
-                                        u64::try_from(outcome.diagnostics.zero_tvl_pairs)
+                                        u64::try_from(outcome.diagnostics.empty_reserve_pairs)
                                             .unwrap_or(u64::MAX),
                                     );
                         }
@@ -868,7 +868,7 @@ async fn main() -> Result<()> {
                             ));
                             dirty_candidates.merge(DirtyImpact::Target(scope.target_mint()));
                             tracing::info!(
-                                zero_tvl_pools_filtered = outcome.diagnostics.zero_tvl_pairs,
+                                empty_reserve_pools_filtered = outcome.diagnostics.empty_reserve_pairs,
                                 incompatible_pools = outcome.diagnostics.incompatible_pairs,
                                 "warm route materialized"
                             );
@@ -1464,8 +1464,8 @@ async fn main() -> Result<()> {
                     materialization_failures = materialization_diagnostics.failures,
                     materialization_average_latency_ms = materialization_diagnostics.average_latency_ms(),
                     materialization_max_latency_ms = materialization_diagnostics.max_latency_ms,
-                    zero_tvl_filter_events = materialization_diagnostics.zero_tvl_filter_events,
-                    zero_tvl_pools_filtered = materialization_diagnostics.zero_tvl_pools_filtered,
+                    empty_reserve_filter_events = materialization_diagnostics.empty_reserve_filter_events,
+                    empty_reserve_pools_filtered = materialization_diagnostics.empty_reserve_pools_filtered,
                     materialization_failures_by_class = ?materialization_diagnostics.failures_by_class,
                     material_amount_pass = material_runtime.diagnostics.amount_pass,
                     material_price_move_pass = material_runtime.diagnostics.price_move_pass,
@@ -1505,8 +1505,8 @@ async fn main() -> Result<()> {
                     materialization_failures = materialization_diagnostics.failures,
                     materialization_average_latency_ms = materialization_diagnostics.average_latency_ms(),
                     materialization_max_latency_ms = materialization_diagnostics.max_latency_ms,
-                    zero_tvl_filter_events = materialization_diagnostics.zero_tvl_filter_events,
-                    zero_tvl_pools_filtered = materialization_diagnostics.zero_tvl_pools_filtered,
+                    empty_reserve_filter_events = materialization_diagnostics.empty_reserve_filter_events,
+                    empty_reserve_pools_filtered = materialization_diagnostics.empty_reserve_pools_filtered,
                     materialization_failures_by_class = ?materialization_diagnostics.failures_by_class,
                     monitor_dropped_events = material_runtime.monitor.dropped_events(),
                     "searcher candidate pipeline ready"

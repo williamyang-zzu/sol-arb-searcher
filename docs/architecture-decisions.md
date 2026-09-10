@@ -1160,6 +1160,22 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   Meteora-trigger anchoring, pool-scoped zero-TVL fallback, fee-first selection,
   and scope acceptance. Workspace lint and tests remain release gates.
 
+## Reserve-preflight clarification — 2026-09-10
+
+- Supersedes the earlier reserve admission predicate in the pool-preflight
+  decision; event anchoring, sibling-pool fallback, bounded hydration and the
+  on-chain ABI remain unchanged.
+- Reserve eligibility is an off-chain admission policy, not a measurement of
+  USD TVL or proof that a Bin can fill a swap. Diagnostics now use
+  `AllMeteoraPoolsHaveEmptyReserve` and `empty_reserve_*` instead of zero-TVL
+  labels. Historical records retain their original labels.
+- Deterministic regression coverage includes rejected reserve states, an
+  eligible sibling pool, and unchanged fee-first selection. No mainnet action
+  is required for this change.
+- Verification: all 120 Searcher unit tests passed; Searcher all-targets
+  Clippy with warnings denied, workspace formatting and diff checks passed.
+  No live observation, simulation or transaction was performed in this change.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

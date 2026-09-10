@@ -66,7 +66,7 @@ deferred choices, and minimum verification requirements.
    one structural route from the compact universe. It does not require an
    opposite-venue trade or use a cross-venue observed-price gap as admission.
 3. A passing event pins one exact route for bounded on-demand preparation.
-   Searcher resolves the token Program, reserves, zero-TVL pool validity,
+   Searcher resolves the token Program, reserves, pool reserve eligibility,
    public fee state, bitmap and drift-aware BinArray coverage only then. A
    structurally ready route with a current account snapshot becomes one
    snapshot-bounded Trigger Feed activation; the Program remains authoritative

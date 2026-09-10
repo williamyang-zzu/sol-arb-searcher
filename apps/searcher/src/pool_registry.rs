@@ -446,7 +446,7 @@ impl PoolRegistry {
         // derive an off-chain gap, or require already-materialized execution
         // state. The triggering pool is anchored here; Pump-triggered scopes
         // defer the final Meteora choice until current reserves can exclude
-        // zero-TVL pools. The bounded materializer then validates current
+        // reserve-ineligible pools. The bounded materializer then validates current
         // accounts, fees and complete BinArray coverage.
         let key = pump_pools
             .into_iter()

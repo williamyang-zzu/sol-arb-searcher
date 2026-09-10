@@ -75,7 +75,7 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
   trade side; the minimum amount remains a separate admission gate.
 - A Pump-triggered event fixes its Pump pool and gives the bounded materializer
   the Token's compatible Meteora pool set. Pair and reserve accounts are read
-  first, zero-TVL pools are excluded at pool scope, and only the selected live
+  first, reserve-ineligible pools are excluded at pool scope, and only the selected
   pool proceeds to Pump/mint and BinArray/bitmap hydration. A Meteora-triggered
   event remains restricted to its exact triggering pair. Current account
   relationships, fee state and complete coverage must all pass before a Trigger
@@ -130,7 +130,8 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - The complete cross-DEX universe is cheap directory state. Expensive token
   owner, reserve, pair, bitmap, and BinArray state is loaded only for bounded
   currently relevant routes.
-- Zero TVL is a Meteora pool-level exclusion. Reserve preflight occurs only for
+- Reserve eligibility is a Meteora pool-level exclusion, not a USD TVL or
+  executable Bin-liquidity guarantee. Reserve preflight occurs only for
   the bounded event-relevant pool set, before expensive support-account
   hydration; it must not remove another viable pool for the same target mint or
   turn dynamic liquidity into cold-start universe state.
