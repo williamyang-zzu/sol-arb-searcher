@@ -85,6 +85,12 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
   interval without waiting for prior confirmation. A pending activation can
   preempt only when its price move clears the configured margin; V1 does not use
   amount ratios or a composite score for preemption.
+- Trader-side account readiness is control-plane state. Within one Executor
+  process, an ATA or cashback prerequisite that has been validated or created
+  is reused from a bounded in-memory readiness cache. Persisted entries receive
+  one live validation after restart. Missing ATA creation does not extend an
+  event deadline: a stale first event is dropped and a later independent event
+  benefits from the prepared account.
 - Every attempt receives a distinct attempt identity, submission nonce, message
   and signature. Already submitted transactions are never cancelled by a
   preemption.

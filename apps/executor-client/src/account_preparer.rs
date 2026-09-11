@@ -157,7 +157,14 @@ pub struct AccountPreparer<B> {
     max_target_atas: usize,
     min_idle_ms: u64,
     targets: HashMap<Pubkey, CacheEntry>,
+    /// Target ATAs validated or created during this process lifetime. Restored
+    /// catalog entries deliberately do not enter this set until one live RPC
+    /// validation succeeds.
+    session_ready_targets: HashSet<Pubkey>,
     shared_ready: HashSet<Pubkey>,
+    /// Non-ATA prerequisites, such as cashback accumulator PDAs, that were
+    /// observed during this process lifetime.
+    shared_prerequisites_ready: HashSet<Pubkey>,
     state_path: Option<PathBuf>,
     last_state_flush_ms: u64,
     new_target_creation_limit: Option<usize>,
@@ -186,7 +193,9 @@ impl<B: AtaBackend> AccountPreparer<B> {
             max_target_atas,
             min_idle_ms: min_idle.as_millis().try_into().unwrap_or(u64::MAX),
             targets: HashMap::new(),
+            session_ready_targets: HashSet::new(),
             shared_ready: HashSet::new(),
+            shared_prerequisites_ready: HashSet::new(),
             state_path: None,
             last_state_flush_ms: 0,
             new_target_creation_limit: None,
@@ -244,11 +253,18 @@ impl<B: AtaBackend> AccountPreparer<B> {
 
         if candidate.market.pump_is_cashback_coin {
             if !self
-                .backend
-                .account_exists(accounts.pump_user_volume_accumulator)
-                .await?
+                .shared_prerequisites_ready
+                .contains(&accounts.pump_user_volume_accumulator)
             {
-                return Ok(false);
+                if !self
+                    .backend
+                    .account_exists(accounts.pump_user_volume_accumulator)
+                    .await?
+                {
+                    return Ok(false);
+                }
+                self.shared_prerequisites_ready
+                    .insert(accounts.pump_user_volume_accumulator);
             }
             let cashback = AtaSpec {
                 address: accounts.pump_user_volume_accumulator_wsol_ata,
@@ -266,9 +282,15 @@ impl<B: AtaBackend> AccountPreparer<B> {
             token_program: accounts.target_token_program,
         };
         validate_persisted_spec(target, &self.ids)?;
+        if self.session_ready_targets.contains(&target.address) {
+            self.touch_target(target.address, now_ms)?;
+            self.persist_if_due(now_ms, false).await?;
+            return Ok(true);
+        }
         if let Some(entry) = self.targets.get(&target.address).copied() {
             if let Some(snapshot) = self.backend.token_account(target.address).await? {
                 validate_token_account(snapshot, target)?;
+                self.session_ready_targets.insert(target.address);
                 self.touch_target(target.address, now_ms)?;
                 self.persist_if_due(now_ms, false).await?;
                 return Ok(true);
@@ -286,6 +308,7 @@ impl<B: AtaBackend> AccountPreparer<B> {
                         anyhow!("target ATA is still missing after confirmed creation")
                     })?;
                 validate_token_account(snapshot, target)?;
+                self.session_ready_targets.insert(target.address);
                 return Ok(true);
             }
             self.targets.remove(&target.address);
@@ -301,6 +324,7 @@ impl<B: AtaBackend> AccountPreparer<B> {
                         managed: false,
                     },
                 );
+                self.session_ready_targets.insert(target.address);
             }
             return Ok(true);
         }
@@ -326,6 +350,7 @@ impl<B: AtaBackend> AccountPreparer<B> {
             .await?
             .ok_or_else(|| anyhow!("target ATA is still missing after confirmed creation"))?;
         validate_token_account(snapshot, target)?;
+        self.session_ready_targets.insert(target.address);
         Ok(true)
     }
 
@@ -350,11 +375,7 @@ impl<B: AtaBackend> AccountPreparer<B> {
 
     async fn ensure_shared(&mut self, spec: AtaSpec) -> Result<()> {
         if self.shared_ready.contains(&spec.address) {
-            if let Some(snapshot) = self.backend.token_account(spec.address).await? {
-                validate_token_account(snapshot, spec)?;
-                return Ok(());
-            }
-            self.shared_ready.remove(&spec.address);
+            return Ok(());
         }
         if let Some(snapshot) = self.backend.token_account(spec.address).await? {
             validate_token_account(snapshot, spec)?;
@@ -392,10 +413,12 @@ impl<B: AtaBackend> AccountPreparer<B> {
             }
             if !entry.managed {
                 self.targets.remove(&entry.spec.address);
+                self.session_ready_targets.remove(&entry.spec.address);
                 return Ok(());
             }
             let Some(snapshot) = self.backend.token_account(entry.spec.address).await? else {
                 self.targets.remove(&entry.spec.address);
+                self.session_ready_targets.remove(&entry.spec.address);
                 self.persist_if_due(now_ms, true).await?;
                 return Ok(());
             };
@@ -413,6 +436,7 @@ impl<B: AtaBackend> AccountPreparer<B> {
                 bail!("target ATA still exists after confirmed close");
             }
             self.targets.remove(&entry.spec.address);
+            self.session_ready_targets.remove(&entry.spec.address);
             self.persist_if_due(now_ms, true).await?;
             return Ok(());
         }
@@ -679,6 +703,7 @@ mod tests {
         created: Vec<Pubkey>,
         closed: Vec<Pubkey>,
         token_account_reads: usize,
+        generic_account_reads: usize,
     }
 
     #[derive(Clone, Default)]
@@ -687,7 +712,9 @@ mod tests {
     #[async_trait]
     impl AtaBackend for FakeBackend {
         async fn account_exists(&self, address: Pubkey) -> Result<bool> {
-            Ok(self.0.lock().unwrap().generic_accounts.contains(&address))
+            let mut state = self.0.lock().unwrap();
+            state.generic_account_reads = state.generic_account_reads.saturating_add(1);
+            Ok(state.generic_accounts.contains(&address))
         }
 
         async fn token_account(&self, address: Pubkey) -> Result<Option<TokenAccountSnapshot>> {
@@ -811,9 +838,15 @@ mod tests {
         let candidate = candidate(1, false);
 
         assert!(preparer.prepare(&candidate, 1).await.unwrap());
+        let reads_after_first = backend.0.lock().unwrap().token_account_reads;
         assert!(preparer.prepare(&candidate, 2).await.unwrap());
         assert_eq!(preparer.target_count(), 1);
         assert_eq!(backend.0.lock().unwrap().created.len(), 2);
+        assert_eq!(
+            backend.0.lock().unwrap().token_account_reads,
+            reads_after_first,
+            "a process-local ready target must not repeat RPC reads"
+        );
     }
 
     #[tokio::test]
@@ -859,7 +892,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn feed_clear_invalidates_the_fast_readiness_path() {
+    async fn feed_clear_preserves_process_local_account_readiness() {
         let backend = FakeBackend::default();
         let trader = Pubkey::new_unique();
         let preparer = AccountPreparer::new(backend.clone(), trader, 50, Duration::ZERO).unwrap();
@@ -883,8 +916,51 @@ mod tests {
             ready_receiver.changed().await.unwrap();
         }
 
-        assert!(backend.0.lock().unwrap().token_account_reads > first_reads);
+        assert_eq!(backend.0.lock().unwrap().token_account_reads, first_reads);
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn restored_target_is_validated_once_before_using_the_session_fast_path() {
+        let backend = FakeBackend::default();
+        let trader = Pubkey::new_unique();
+        let state_path = std::env::temp_dir().join(format!(
+            "sol-arb-ata-session-cache-{}-{}.json",
+            std::process::id(),
+            Pubkey::new_unique()
+        ));
+        let candidate = candidate(1, false);
+        let mut first = AccountPreparer::load(
+            backend.clone(),
+            trader,
+            MAX_MANAGED_TARGET_ATAS,
+            Duration::ZERO,
+            state_path.clone(),
+        )
+        .await
+        .unwrap();
+        first.prepare(&candidate, 1).await.unwrap();
+        drop(first);
+
+        let mut restored = AccountPreparer::load(
+            backend.clone(),
+            trader,
+            MAX_MANAGED_TARGET_ATAS,
+            Duration::ZERO,
+            state_path.clone(),
+        )
+        .await
+        .unwrap();
+        let before = backend.0.lock().unwrap().token_account_reads;
+        restored.prepare(&candidate, 2).await.unwrap();
+        let after_validation = backend.0.lock().unwrap().token_account_reads;
+        assert_eq!(after_validation, before + 2);
+        restored.prepare(&candidate, 3).await.unwrap();
+        assert_eq!(
+            backend.0.lock().unwrap().token_account_reads,
+            after_validation
+        );
+        tokio::fs::remove_file(state_path).await.unwrap();
     }
 
     #[test]
@@ -998,8 +1074,14 @@ mod tests {
             AccountPreparer::new(backend.clone(), trader, 1, Duration::ZERO).unwrap();
 
         assert!(preparer.prepare(&candidate, 1).await.unwrap());
+        let reads_after_first = backend.0.lock().unwrap().generic_account_reads;
+        assert!(preparer.prepare(&candidate, 2).await.unwrap());
         assert_eq!(preparer.target_count(), 1);
         assert_eq!(backend.0.lock().unwrap().created.len(), 3);
+        assert_eq!(
+            backend.0.lock().unwrap().generic_account_reads,
+            reads_after_first
+        );
     }
 
     #[tokio::test]

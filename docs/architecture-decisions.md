@@ -1176,6 +1176,33 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   Clippy with warnings denied, workspace formatting and diff checks passed.
   No live observation, simulation or transaction was performed in this change.
 
+## ADR-054: Keep confirmed trader-account readiness off the repeated trigger path
+
+- Status: accepted
+- Decision: Executor Client validates or creates shared and target token
+  accounts on first use in a process, then serves later triggers for the same
+  prerequisites from a bounded process-local readiness cache. Entries restored
+  from disk are never trusted blindly: the first use after restart performs a
+  live validation before entering the process-local fast path.
+- Decision: a first event may be consumed preparing a missing ATA. The original
+  event is still subject to the unchanged age and slot deadlines after
+  preparation; account creation never grants a stale event permission to send.
+  A later independent event can reuse the prepared account without repeated
+  RPC reads. LRU removal invalidates the matching readiness entry.
+- Rationale: ATA creation includes blockhash acquisition, submission,
+  confirmation and post-confirmation validation, which cannot reliably fit a
+  short Material Event activation lifetime. Revalidating immutable-in-session
+  prerequisites on every event also spent avoidable RPC round trips.
+- Consequence: externally closing a cached ATA during an Executor process may
+  cause the next attempted transaction to fail; restart or LRU invalidation
+  restores live validation. Operators must not mutate managed ATAs concurrently
+  with the running Executor. Expiry telemetry distinguishes age versus slot and
+  before- versus after-readiness rejection without storing raw RPC errors.
+- Verification: deterministic tests cover first-use preparation, repeated
+  zero-RPC reuse, restart revalidation, feed-clear reuse, cashback prerequisite
+  reuse, LRU invalidation and sanitized failure classification. Mainnet behavior
+  still requires the normal simulate-only and separately authorized smoke gates.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

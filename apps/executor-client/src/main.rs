@@ -324,10 +324,6 @@ impl MonitorAttemptContext {
         payload
     }
 
-    fn emit(&self, monitor: &MonitorClient, stage: MonitorStage) {
-        let _ = monitor.try_emit(self.payload(stage));
-    }
-
     fn emit_prepared(
         &self,
         monitor: &MonitorClient,
@@ -457,6 +453,81 @@ fn material_trigger_age_exceeds(
     Duration::from_millis(now_unix_ms.saturating_sub(trigger.observed_at_unix_ms)) > maximum_age
 }
 
+#[derive(Clone, Copy)]
+enum ReadinessExpiryPhase {
+    Before,
+    After,
+}
+
+fn material_trigger_expiry_label(
+    trigger: &ExecutionTrigger,
+    observed_slot: u64,
+    now_unix_ms: u64,
+    maximum_age: Duration,
+    phase: ReadinessExpiryPhase,
+) -> Option<&'static str> {
+    let slot_expired = observed_slot > trigger.valid_until_slot
+        || observed_slot > trigger.candidate.valid_until_slot;
+    let age_expired = material_trigger_age_exceeds(trigger, now_unix_ms, maximum_age);
+    match (phase, slot_expired, age_expired) {
+        (ReadinessExpiryPhase::Before, true, true) => {
+            Some("trigger-slot-and-age-expired-before-readiness")
+        }
+        (ReadinessExpiryPhase::Before, true, false) => {
+            Some("trigger-slot-expired-before-readiness")
+        }
+        (ReadinessExpiryPhase::Before, false, true) => Some("trigger-age-expired-before-readiness"),
+        (ReadinessExpiryPhase::After, true, true) => {
+            Some("trigger-slot-and-age-expired-after-readiness")
+        }
+        (ReadinessExpiryPhase::After, true, false) => Some("trigger-slot-expired-after-readiness"),
+        (ReadinessExpiryPhase::After, false, true) => Some("trigger-age-expired-after-readiness"),
+        (_, false, false) if material_trigger_is_expired(trigger, observed_slot) => {
+            Some("trigger-contract-invalid")
+        }
+        (_, false, false) => None,
+    }
+}
+
+fn emit_trigger_expired(
+    context: &MonitorAttemptContext,
+    monitor: &MonitorClient,
+    label: &'static str,
+) {
+    let mut payload = context.payload(MonitorStage::TriggerExpired);
+    payload.normalized_error = Some(label.to_owned());
+    let _ = monitor.try_emit(payload);
+}
+
+fn classify_readiness_error(error: &anyhow::Error) -> (MonitorErrorClass, &'static str) {
+    let message = format!("{error:#}");
+    if message.contains("creation limit reached") {
+        (
+            MonitorErrorClass::AccountReadiness,
+            "account-readiness-creation-limit",
+        )
+    } else if message.contains("429") {
+        (MonitorErrorClass::RpcRateLimited, "rpc-rate-limited")
+    } else if message.contains("transport failed") || message.contains("timed out") {
+        (MonitorErrorClass::RpcTransport, "rpc-transport")
+    } else if message.contains("missing") {
+        (
+            MonitorErrorClass::AccountReadiness,
+            "account-readiness-account-missing",
+        )
+    } else if message.contains("incompatible") || message.contains("unsupported") {
+        (
+            MonitorErrorClass::AccountReadiness,
+            "account-readiness-invalid-account",
+        )
+    } else {
+        (
+            MonitorErrorClass::AccountReadiness,
+            "account-readiness-other",
+        )
+    }
+}
+
 fn spawn_material_readiness_worker(
     mut readiness: MaterialAccountReadiness,
     transport: RpcTransport,
@@ -488,29 +559,66 @@ fn spawn_material_readiness_worker(
                 burst_send_index: None,
                 elapsed_since_burst_start_ms: None,
             };
-            if material_trigger_is_expired(&trigger, current_slot)
-                || material_trigger_age_exceeds(&trigger, now_unix_ms, maximum_age)
-            {
-                context.emit(&monitor, MonitorStage::TriggerExpired);
+            if let Some(label) = material_trigger_expiry_label(
+                &trigger,
+                current_slot,
+                now_unix_ms,
+                maximum_age,
+                ReadinessExpiryPhase::Before,
+            ) {
+                emit_trigger_expired(&context, &monitor, label);
                 continue;
             }
-            if !readiness
+            let readiness_started = Instant::now();
+            let readiness_result = readiness
                 .ensure(&transport, signer.pubkey(), &trigger.candidate)
-                .await
-                .unwrap_or(false)
-            {
-                let mut payload = context.payload(MonitorStage::AccountReadinessFailed);
-                payload.error_class = Some(MonitorErrorClass::AccountReadiness);
-                payload.normalized_error = Some("account-readiness".to_owned());
-                let _ = monitor.try_emit(payload);
-                continue;
+                .await;
+            let readiness_elapsed_ms = readiness_started
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX);
+            match readiness_result {
+                Ok(true) => {
+                    tracing::debug!(
+                        trigger_id = ?trigger.trigger_id,
+                        readiness_elapsed_ms,
+                        "material account readiness completed"
+                    );
+                }
+                Ok(false) => {
+                    let mut payload = context.payload(MonitorStage::AccountReadinessFailed);
+                    payload.error_class = Some(MonitorErrorClass::AccountReadiness);
+                    payload.normalized_error =
+                        Some("account-readiness-prerequisite-missing".to_owned());
+                    let _ = monitor.try_emit(payload);
+                    continue;
+                }
+                Err(error) => {
+                    let (class, label) = classify_readiness_error(&error);
+                    let mut payload = context.payload(MonitorStage::AccountReadinessFailed);
+                    payload.error_class = Some(class);
+                    payload.normalized_error = Some(label.to_owned());
+                    let _ = monitor.try_emit(payload);
+                    tracing::warn!(
+                        trigger_id = ?trigger.trigger_id,
+                        readiness_elapsed_ms,
+                        normalized_error = label,
+                        "material account readiness failed"
+                    );
+                    continue;
+                }
             }
             let current_slot = blockhash_receiver.borrow().context_slot;
             let now_unix_ms = unix_ms().unwrap_or(u64::MAX);
-            if material_trigger_is_expired(&trigger, current_slot)
-                || material_trigger_age_exceeds(&trigger, now_unix_ms, maximum_age)
-            {
-                context.emit(&monitor, MonitorStage::TriggerExpired);
+            if let Some(label) = material_trigger_expiry_label(
+                &trigger,
+                current_slot,
+                now_unix_ms,
+                maximum_age,
+                ReadinessExpiryPhase::After,
+            ) {
+                emit_trigger_expired(&context, &monitor, label);
                 continue;
             }
             if ready_sender.send(trigger).await.is_err() {
@@ -1827,9 +1935,102 @@ fn log_build_failure(
 
 #[cfg(test)]
 mod tests {
+    use arb_contracts::{
+        Address, CandidateKey, CandidateUpdate, ExecutionProfileId, MarketExecutionContext,
+        SnapshotRef, TriggerVenue,
+    };
     use serde_json::Value;
 
     use super::*;
+
+    fn trigger(observed_at_unix_ms: u64, valid_until_slot: u64) -> ExecutionTrigger {
+        let key = CandidateKey {
+            target_mint: Address::new([1; 32]),
+            pump_pool: Address::new([2; 32]),
+            meteora_pool: Address::new([3; 32]),
+        };
+        ExecutionTrigger {
+            trigger_id: TriggerId([4; 32]),
+            execution_profile_id: ExecutionProfileId(1),
+            trigger_venue: TriggerVenue::Pump,
+            trigger_slot: 100,
+            observed_at_unix_ms,
+            trigger_signature: "public-signature".to_owned(),
+            trigger_trade_quote_lamports: 1,
+            trigger_price_move_bps: 1,
+            observed_route: None,
+            valid_until_slot,
+            candidate: CandidateUpdate {
+                candidate_id: key.id(),
+                candidate_version: 1,
+                execution_profile_id: ExecutionProfileId(1),
+                key,
+                snapshot: SnapshotRef {
+                    source_slot: 100,
+                    version: 1,
+                    observed_at_unix_ms,
+                },
+                valid_until_slot,
+                market: MarketExecutionContext {
+                    target_token_program: Address::new([5; 32]),
+                    pump_is_cashback_coin: false,
+                    pump_global_config: Address::new([6; 32]),
+                    pump_base_vault: Address::new([7; 32]),
+                    pump_quote_vault: Address::new([8; 32]),
+                    pump_protocol_fee_recipient: Address::new([9; 32]),
+                    pump_buyback_fee_recipient: Address::new([10; 32]),
+                    pump_coin_creator: Address::new([11; 32]),
+                    meteora_bitmap_extension: None,
+                    meteora_reserve_x: Address::new([12; 32]),
+                    meteora_reserve_y: Address::new([13; 32]),
+                    meteora_oracle: Address::new([14; 32]),
+                    meteora_bin_arrays: vec![Address::new([15; 32])],
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn expiry_labels_distinguish_phase_and_cause() {
+        let trigger = trigger(1_000, 132);
+        assert_eq!(
+            material_trigger_expiry_label(
+                &trigger,
+                110,
+                3_001,
+                Duration::from_secs(2),
+                ReadinessExpiryPhase::After,
+            ),
+            Some("trigger-age-expired-after-readiness")
+        );
+        assert_eq!(
+            material_trigger_expiry_label(
+                &trigger,
+                133,
+                1_500,
+                Duration::from_secs(2),
+                ReadinessExpiryPhase::Before,
+            ),
+            Some("trigger-slot-expired-before-readiness")
+        );
+    }
+
+    #[test]
+    fn readiness_errors_are_reduced_to_sanitized_categories() {
+        assert_eq!(
+            classify_readiness_error(&anyhow::anyhow!(
+                "smoke-run target ATA creation limit reached"
+            )),
+            (
+                MonitorErrorClass::AccountReadiness,
+                "account-readiness-creation-limit"
+            )
+        );
+        assert_eq!(
+            classify_readiness_error(&anyhow::anyhow!("HTTP 429 endpoint-secret")),
+            (MonitorErrorClass::RpcRateLimited, "rpc-rate-limited")
+        );
+    }
 
     #[test]
     fn submission_nonces_are_monotonic_within_one_sender_session() {
