@@ -251,28 +251,10 @@ impl<B: AtaBackend> AccountPreparer<B> {
         };
         self.ensure_shared(wsol).await?;
 
-        if candidate.market.pump_is_cashback_coin {
-            if !self
-                .shared_prerequisites_ready
-                .contains(&accounts.pump_user_volume_accumulator)
-            {
-                if !self
-                    .backend
-                    .account_exists(accounts.pump_user_volume_accumulator)
-                    .await?
-                {
-                    return Ok(false);
-                }
-                self.shared_prerequisites_ready
-                    .insert(accounts.pump_user_volume_accumulator);
-            }
-            let cashback = AtaSpec {
-                address: accounts.pump_user_volume_accumulator_wsol_ata,
-                authority: accounts.pump_user_volume_accumulator,
-                mint: self.ids.wsol_mint,
-                token_program: self.ids.token_program,
-            };
-            self.ensure_shared(cashback).await?;
+        if candidate.market.pump_is_cashback_coin
+            && !self.ensure_cashback_accounts(&accounts).await?
+        {
+            return Ok(false);
         }
 
         let target = AtaSpec {
@@ -281,6 +263,35 @@ impl<B: AtaBackend> AccountPreparer<B> {
             mint: accounts.target_mint,
             token_program: accounts.target_token_program,
         };
+        self.prepare_target(target, now_ms).await
+    }
+
+    async fn ensure_cashback_accounts(&mut self, accounts: &ExecutorAccounts) -> Result<bool> {
+        if !self
+            .shared_prerequisites_ready
+            .contains(&accounts.pump_user_volume_accumulator)
+        {
+            if !self
+                .backend
+                .account_exists(accounts.pump_user_volume_accumulator)
+                .await?
+            {
+                return Ok(false);
+            }
+            self.shared_prerequisites_ready
+                .insert(accounts.pump_user_volume_accumulator);
+        }
+        let cashback = AtaSpec {
+            address: accounts.pump_user_volume_accumulator_wsol_ata,
+            authority: accounts.pump_user_volume_accumulator,
+            mint: self.ids.wsol_mint,
+            token_program: self.ids.token_program,
+        };
+        self.ensure_shared(cashback).await?;
+        Ok(true)
+    }
+
+    async fn prepare_target(&mut self, target: AtaSpec, now_ms: u64) -> Result<bool> {
         validate_persisted_spec(target, &self.ids)?;
         if self.session_ready_targets.contains(&target.address) {
             self.touch_target(target.address, now_ms)?;

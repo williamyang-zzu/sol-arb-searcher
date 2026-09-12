@@ -245,7 +245,9 @@ deduplication and the immediately preceding same-pool trade baseline for detecti
 but does not require an opposite-venue trade or use cross-venue trade freshness,
 notional or observed-gap admission. It also does not allocate the
 10-second/60-second activity and Opportunity windows, wait for rolling warm-up,
-rank a Warm Set, or evaluate the legacy Candidate Feed. The event's triggering
+rank a Warm Set, or use Candidate Feed state to activate a burst. Candidate
+Feed is reused only as a bounded latest-state execution-context revision plane
+for recently triggered routes. The event's triggering
 venue pool remains fixed. For a Pump-triggered event, the bounded materializer
 first checks the compatible Meteora Pair and reserve accounts, excludes only
 reserve-ineligible pools, then selects one eligible pool before loading its execution support
@@ -257,6 +259,11 @@ candidate, schedules the first attempt immediately, and uses absolute intervals
 without waiting for confirmation. Pending replacement and preemption use only
 price movement plus a configured margin; every attempted send has a distinct
 nonce, message, signature, and Monitor identity.
+Searcher keeps recently triggered route contexts warm for a bounded lease and
+publishes newer complete snapshots without fabricating another Material Event.
+Executor atomically applies only newer revisions for its active Token; this does
+not restart the burst or alter already built transactions. Known-expired or
+quote-incomplete context pauses individual send ticks until refreshed.
 
 ## Active handoff milestone: physical-server acceptance
 

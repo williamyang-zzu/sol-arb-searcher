@@ -1203,6 +1203,43 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   reuse, LRU invalidation and sanitized failure classification. Mainnet behavior
   still requires the normal simulate-only and separately authorized smoke gates.
 
+## ADR-055: Refresh active-burst execution context without renewing its event
+
+- Status: accepted
+- Supersedes: ADR-052 only where it ignored every later same-target context,
+  and earlier text that described Candidate Feed as compatibility-only.
+- Decision: Trigger Feed remains the sole authority for starting, pending, or
+  preempting a Material Event burst. Searcher keeps a bounded lease for recently
+  triggered routes, re-materializes their public execution accounts at the
+  existing bounded cadence, and publishes complete newer `CandidateUpdate`
+  snapshots through Candidate Feed. Candidate Feed revisions cannot activate a
+  burst by themselves.
+- Decision: Executor applies a revision only when it is valid, belongs to the
+  active Token, and is strictly newer by source slot/version. Replacement is
+  atomic in the single-owner burst state machine and changes only the context
+  cloned by future transaction builds. Original trigger identity, event
+  strength, deadline, cadence and submitted count remain unchanged; already
+  built or submitted transactions remain immutable.
+- Decision: a Material Event for an already warm route is held until its
+  materialization is fenced at or after the event slot. Stale, unrelated and
+  out-of-order revisions are ignored. If known context expires or produces the
+  quote-incomplete class before replacement arrives, the corresponding send
+  ticks are skipped rather than using stale accounts or extending the burst.
+- Rationale: a time-bounded burst can outlive one snapshot's BinArray coverage.
+  Extending only the slot TTL hides staleness; rebuilding every transaction
+  wastes RPC and latency. A latest-state revision plane keeps the Trigger/Event
+  contract intact while refreshing only routes already authorized by a recent
+  event.
+- Consequence: Searcher and Executor deployments must run compatible Candidate
+  Feed behavior even in Material Event mode. The on-chain Program ABI and
+  Trigger wire schema do not change. Refresh improves bounded coverage but is
+  not a guarantee against movement beyond the account cap or refresh latency.
+- Verification: deterministic tests cover same-target atomic replacement,
+  preservation of burst identity/cadence/deadline/count, stale-context tick
+  skipping and resumption, unrelated/stale revision rejection, event-slot
+  materialization fencing, and bounded lease expiry. External simulation and
+  live smoke remain separately authorized gates.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

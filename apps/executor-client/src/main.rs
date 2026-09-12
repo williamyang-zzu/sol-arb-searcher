@@ -18,7 +18,9 @@ use serde::Serialize;
 use sol_arb_executor_client::{
     account_preparer::{self, AccountPreparer, RpcAtaBackend, MAX_MANAGED_TARGET_ATAS},
     broadcaster::{LandedTransaction, RpcTransport, SignatureOutcome},
-    burst_controller::{BurstAction, BurstController, BurstEndReason, OfferOutcome},
+    burst_controller::{
+        BurstAction, BurstController, BurstEndReason, ContextRefreshOutcome, OfferOutcome,
+    },
     candidate_selector::{self, CandidateQuoteKey},
     config::{ExecutorConfig, SchedulingMode, SmokeLimits, SubmissionMode},
     failure::{classify_transaction_failure, is_best_direction_quote_incomplete},
@@ -54,6 +56,14 @@ struct ExecutionRuntime {
     blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
     candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
     rejection_sender: mpsc::Sender<QuoteIncompleteFeedback>,
+}
+
+struct MaterialExecutionRuntime {
+    lookup_table: Arc<AddressLookupTableAccount>,
+    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
+    trigger_queue: TriggerQueue,
+    context_receiver: watch::Receiver<Vec<arb_contracts::CandidateUpdate>>,
+    monitor: MonitorClient,
 }
 
 fn candidate_validity(candidate: &arb_contracts::CandidateUpdate) -> (u64, u64) {
@@ -125,42 +135,12 @@ async fn run() -> Result<()> {
     let (lookup_table, blockhash_receiver) = initialize_runtime(&config, &transport).await?;
 
     if config.scheduling_mode == SchedulingMode::MaterialEvent {
-        let trigger_queue = TriggerQueue::new(config.trigger_queue_capacity);
-        let trigger_intake = TriggerIntake::new(config.trigger_feed_url.clone(), config.profile_id);
-        tokio::spawn(trigger_intake.run(trigger_queue.clone()));
-        if let Some(limits) = config.smoke_limits.clone() {
-            tracing::info!(
-                network = "mainnet",
-                scheduling_mode = "material-event",
-                max_duration_secs = limits.duration.as_secs(),
-                max_broadcasts = limits.max_broadcasts,
-                max_new_target_atas = limits.max_new_target_atas,
-                wsol_amount_in = config.wsol_amount_in,
-                execution_mode = ?config.mode,
-                compute_unit_limit = config.compute_unit_limit,
-                compute_unit_price_micro_lamports = config.compute_unit_price_micro_lamports,
-                signer_public_key = %signer.pubkey(),
-                "authorized material-event smoke-run boundary"
-            );
-            return run_material_smoke(
-                config,
-                limits,
-                transport,
-                signer,
-                lookup_table,
-                blockhash_receiver,
-                trigger_queue,
-                monitor,
-            )
-            .await;
-        }
-        return run_material_continuous(
+        return run_material_mode(
             config,
             transport,
             signer,
             lookup_table,
             blockhash_receiver,
-            trigger_queue,
             monitor,
         )
         .await;
@@ -215,6 +195,46 @@ async fn run() -> Result<()> {
         return run_smoke(config, limits, transport, signer, runtime).await;
     }
     run_continuous(config, transport, signer, runtime).await
+}
+
+async fn run_material_mode(
+    config: ExecutorConfig,
+    transport: RpcTransport,
+    signer: Arc<SigningKey>,
+    lookup_table: Arc<AddressLookupTableAccount>,
+    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
+    monitor: MonitorClient,
+) -> Result<()> {
+    let trigger_queue = TriggerQueue::new(config.trigger_queue_capacity);
+    let trigger_intake = TriggerIntake::new(config.trigger_feed_url.clone(), config.profile_id);
+    tokio::spawn(trigger_intake.run(trigger_queue.clone()));
+    let (context_sender, context_receiver) = watch::channel(Vec::new());
+    let context_intake = CandidateIntake::new(config.candidate_feed_url.clone(), config.profile_id);
+    tokio::spawn(context_intake.run(context_sender));
+    let runtime = MaterialExecutionRuntime {
+        lookup_table,
+        blockhash_receiver,
+        trigger_queue,
+        context_receiver,
+        monitor,
+    };
+    if let Some(limits) = config.smoke_limits.clone() {
+        tracing::info!(
+            network = "mainnet",
+            scheduling_mode = "material-event",
+            max_duration_secs = limits.duration.as_secs(),
+            max_broadcasts = limits.max_broadcasts,
+            max_new_target_atas = limits.max_new_target_atas,
+            wsol_amount_in = config.wsol_amount_in,
+            execution_mode = ?config.mode,
+            compute_unit_limit = config.compute_unit_limit,
+            compute_unit_price_micro_lamports = config.compute_unit_price_micro_lamports,
+            signer_public_key = %signer.pubkey(),
+            "authorized material-event smoke-run boundary"
+        );
+        return run_material_smoke(config, limits, transport, signer, runtime).await;
+    }
+    run_material_continuous(config, transport, signer, runtime).await
 }
 
 fn initialize_tracing() {
@@ -683,22 +703,9 @@ async fn run_material_continuous(
     config: ExecutorConfig,
     transport: RpcTransport,
     signer: Arc<SigningKey>,
-    lookup_table: Arc<AddressLookupTableAccount>,
-    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
-    trigger_queue: TriggerQueue,
-    monitor: MonitorClient,
+    runtime: MaterialExecutionRuntime,
 ) -> Result<()> {
-    let result = run_material_burst_loop(
-        config,
-        transport,
-        signer,
-        lookup_table,
-        blockhash_receiver,
-        trigger_queue,
-        monitor,
-        None,
-    )
-    .await?;
+    let result = run_material_burst_loop(config, transport, signer, runtime, None).await?;
     drop(result.outcome_sender);
     result.outcome_task.abort();
     Ok(())
@@ -710,19 +717,13 @@ async fn run_material_smoke(
     limits: SmokeLimits,
     transport: RpcTransport,
     signer: Arc<SigningKey>,
-    lookup_table: Arc<AddressLookupTableAccount>,
-    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
-    trigger_queue: TriggerQueue,
-    monitor: MonitorClient,
+    runtime: MaterialExecutionRuntime,
 ) -> Result<()> {
     let result = run_material_burst_loop(
         config,
         transport.clone(),
         signer,
-        lookup_table,
-        blockhash_receiver,
-        trigger_queue,
-        monitor,
+        runtime,
         Some(limits.clone()),
     )
     .await?;
@@ -749,12 +750,16 @@ async fn run_material_burst_loop(
     config: ExecutorConfig,
     transport: RpcTransport,
     signer: Arc<SigningKey>,
-    lookup_table: Arc<AddressLookupTableAccount>,
-    blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
-    trigger_queue: TriggerQueue,
-    monitor: MonitorClient,
+    runtime: MaterialExecutionRuntime,
     smoke_limits: Option<SmokeLimits>,
 ) -> Result<MaterialBurstLoopResult> {
+    let MaterialExecutionRuntime {
+        lookup_table,
+        blockhash_receiver,
+        trigger_queue,
+        mut context_receiver,
+        monitor,
+    } = runtime;
     let readiness = material_account_readiness(
         &config,
         transport.clone(),
@@ -839,13 +844,76 @@ async fn run_material_burst_loop(
                     }
                     OfferOutcome::Duplicate => tracing::info!("duplicate material activation ignored"),
                     OfferOutcome::Expired => tracing::info!("expired material activation ignored"),
+                    OfferOutcome::SameTargetContextRefreshed => {
+                        tracing::info!(
+                            burst_id = ?controller.active_id(),
+                            source_slot = offered_trigger.candidate.snapshot.source_slot,
+                            valid_until_slot = offered_trigger.valid_until_slot,
+                            "same-target material execution context refreshed without restarting burst"
+                        );
+                    }
                     OfferOutcome::SameTargetIgnored => tracing::info!("same-target material activation recorded without restarting burst"),
                     OfferOutcome::WeakerPendingIgnored => tracing::info!("weaker material pending candidate ignored"),
                 }
             }
+            changed = context_receiver.changed() => {
+                if changed.is_ok() {
+                    let blockhash = blockhash_receiver.borrow().clone();
+                    let active_target = controller
+                        .active_trigger()
+                        .map(|active| active.candidate.key.target_mint);
+                    let newest = active_target.and_then(|target| {
+                        context_receiver
+                            .borrow_and_update()
+                            .iter()
+                            .filter(|candidate| candidate.key.target_mint == target)
+                            .max_by_key(|candidate| {
+                                (candidate.snapshot.source_slot, candidate.candidate_version)
+                            })
+                            .cloned()
+                    });
+                    if let Some(candidate) = newest {
+                        let source_slot = candidate.snapshot.source_slot;
+                        let valid_until_slot = candidate.valid_until_slot;
+                        match controller.refresh_context(candidate, blockhash.context_slot) {
+                            ContextRefreshOutcome::Refreshed => tracing::info!(
+                                burst_id = ?controller.active_id(),
+                                source_slot,
+                                valid_until_slot,
+                                "active material burst execution context atomically refreshed"
+                            ),
+                            ContextRefreshOutcome::Invalid => tracing::debug!(
+                                source_slot,
+                                valid_until_slot,
+                                "invalid or expired material context refresh ignored"
+                            ),
+                            ContextRefreshOutcome::NoActiveBurst
+                            | ContextRefreshOutcome::DifferentTarget
+                            | ContextRefreshOutcome::NotNewer => {}
+                        }
+                    }
+                }
+            }
             feedback = feedback_receiver.recv() => {
-                if let Some(trigger_id) = feedback.and_then(|feedback| feedback.trigger_id) {
-                    controller.mark_execution_context_failure(trigger_id);
+                if let Some(feedback) = feedback {
+                    if let Some(trigger_id) = feedback.trigger_id {
+                        let applies_to_active_context = controller.active_trigger().is_some_and(|active| {
+                            active.trigger_id == trigger_id
+                                && CandidateQuoteKey::from(&active.candidate) == feedback.quote_key
+                                && active.candidate.snapshot.source_slot
+                                    == feedback.candidate_source_slot
+                                && active.candidate.candidate_version
+                                    == feedback.candidate_version
+                        });
+                        if applies_to_active_context {
+                            controller.mark_execution_context_failure(trigger_id);
+                        } else {
+                            tracing::debug!(
+                                ?trigger_id,
+                                "stale quote-incomplete feedback ignored after execution-context refresh"
+                            );
+                        }
+                    }
                 }
             }
             () = tokio::time::sleep_until(wake_at) => {}
@@ -891,6 +959,23 @@ async fn run_material_burst_loop(
                         "material burst switched"
                     );
                 }
+                BurstAction::ContextUnavailable {
+                    trigger,
+                    send_index,
+                    elapsed_ms,
+                } => {
+                    let mut payload =
+                        trigger_monitor_payload(&trigger, MonitorStage::BurstTickSkipped);
+                    payload.burst_send_index = Some(send_index);
+                    payload.elapsed_since_burst_start_ms = Some(elapsed_ms);
+                    let _ = monitor.try_emit(payload);
+                    tracing::info!(
+                        burst_id = ?trigger.trigger_id,
+                        send_index,
+                        elapsed_ms,
+                        "material burst tick skipped while waiting for a refreshed execution context"
+                    );
+                }
                 BurstAction::Send {
                     trigger,
                     send_index,
@@ -917,6 +1002,8 @@ async fn run_material_burst_loop(
                         &monitor, &trigger, attempt_id, send_index, elapsed_ms,
                     );
                     let candidate_quote_key = CandidateQuoteKey::from(&trigger.candidate);
+                    let candidate_source_slot = trigger.candidate.snapshot.source_slot;
+                    let candidate_version = trigger.candidate.candidate_version;
                     let trigger_id_value = trigger.trigger_id;
                     let trigger_id = format!("{trigger_id_value:?}");
                     log_material_trigger_ready(&trigger);
@@ -989,6 +1076,8 @@ async fn run_material_burst_loop(
                                         .send(QuoteIncompleteFeedback {
                                             quote_key: candidate_quote_key,
                                             trigger_id: Some(trigger_id_value),
+                                            candidate_source_slot,
+                                            candidate_version,
                                         })
                                         .await;
                                 }
@@ -1065,6 +1154,8 @@ async fn run_material_burst_loop(
                                     .send(MonitoredAttempt::from_prepared(
                                         candidate_quote_key,
                                         Some(trigger_id_value),
+                                        candidate_source_slot,
+                                        candidate_version,
                                         &prepared,
                                     ))
                                     .await;
@@ -1129,6 +1220,7 @@ async fn run_continuous(
             continue;
         }
         let (candidate_source_slot, candidate_valid_until_slot) = candidate_validity(&candidate);
+        let candidate_version = candidate.candidate_version;
         let candidate_quote_key = CandidateQuoteKey::from(&candidate);
         let prepared = match build_and_sign(
             candidate,
@@ -1195,6 +1287,8 @@ async fn run_continuous(
                 .send(MonitoredAttempt::from_prepared(
                     candidate_quote_key,
                     None,
+                    candidate_source_slot,
+                    candidate_version,
                     &prepared,
                 ))
                 .await;
@@ -1308,6 +1402,7 @@ async fn run_smoke(
             continue;
         }
         let (candidate_source_slot, candidate_valid_until_slot) = candidate_validity(&candidate);
+        let candidate_version = candidate.candidate_version;
         let candidate_quote_key = CandidateQuoteKey::from(&candidate);
         let prepared = match build_and_sign(
             candidate,
@@ -1360,6 +1455,8 @@ async fn run_smoke(
                 .send(MonitoredAttempt::from_prepared(
                     candidate_quote_key,
                     None,
+                    candidate_source_slot,
+                    candidate_version,
                     &prepared,
                 ))
                 .await;

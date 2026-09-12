@@ -20,6 +20,8 @@ const STATUS_BATCH_SIZE: usize = 256;
 pub struct MonitoredAttempt {
     pub quote_key: CandidateQuoteKey,
     pub trigger_id: Option<TriggerId>,
+    pub candidate_source_slot: u64,
+    pub candidate_version: u64,
     pub signature: Signature,
     pub last_valid_block_height: u64,
 }
@@ -29,11 +31,15 @@ impl MonitoredAttempt {
     pub fn from_prepared(
         quote_key: CandidateQuoteKey,
         trigger_id: Option<TriggerId>,
+        candidate_source_slot: u64,
+        candidate_version: u64,
         prepared: &PreparedTransaction,
     ) -> Self {
         Self {
             quote_key,
             trigger_id,
+            candidate_source_slot,
+            candidate_version,
             signature: prepared.signature,
             last_valid_block_height: prepared.last_valid_block_height,
         }
@@ -44,6 +50,8 @@ impl MonitoredAttempt {
 pub struct QuoteIncompleteFeedback {
     pub quote_key: CandidateQuoteKey,
     pub trigger_id: Option<TriggerId>,
+    pub candidate_source_slot: u64,
+    pub candidate_version: u64,
 }
 
 pub async fn run(
@@ -116,6 +124,8 @@ fn quote_rejection(
             Some(QuoteIncompleteFeedback {
                 quote_key: attempt.quote_key.clone(),
                 trigger_id: attempt.trigger_id,
+                candidate_source_slot: attempt.candidate_source_slot,
+                candidate_version: attempt.candidate_version,
             })
         }
         SignatureOutcome::Pending | SignatureOutcome::Confirmed | SignatureOutcome::Failed(_) => {
@@ -148,6 +158,8 @@ mod tests {
         let attempt = MonitoredAttempt {
             quote_key: quote_key.clone(),
             trigger_id: Some(TriggerId([9; 32])),
+            candidate_source_slot: 8,
+            candidate_version: 7,
             signature: Signature::default(),
             last_valid_block_height: 10,
         };
@@ -157,6 +169,8 @@ mod tests {
             Some(QuoteIncompleteFeedback {
                 quote_key,
                 trigger_id: Some(TriggerId([9; 32])),
+                candidate_source_slot: 8,
+                candidate_version: 7,
             })
         );
         let no_profit_error = r#"{"InstructionError":[2,{"Custom":6017}]}"#;

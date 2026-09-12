@@ -52,6 +52,7 @@ use tonic::transport::Server;
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_DIRTY_TARGETS: usize = 1_024;
 const MAX_PUBLISHED_CANDIDATES: usize = arb_contracts::MAX_CANDIDATES_PER_UPDATE;
+const MAX_MATERIALIZED_SCOPES: usize = 64;
 const SUPPORT_FILTER_SETTLE_SLOTS: u64 = 2;
 
 #[derive(Default)]
@@ -98,9 +99,18 @@ struct PendingMaterialEvent {
     signal: MaterialSignal,
 }
 
+struct MaterialContextLease {
+    scope: MaterializationScope,
+    candidate: CandidateUpdate,
+    expires_at_unix_ms: u64,
+    strongest_price_move_bps: u32,
+    latest_event_observed_at_unix_ms: u64,
+}
+
 struct MaterialRuntime {
     detector: MaterialEventDetector,
     pending: VecDeque<PendingMaterialEvent>,
+    context_leases: BTreeMap<Address, MaterialContextLease>,
     seen: HashSet<TriggerId>,
     seen_order: VecDeque<TriggerId>,
     sender: broadcast::Sender<TriggerEnvelope>,
@@ -117,6 +127,7 @@ impl MaterialRuntime {
         Self {
             detector: MaterialEventDetector::default(),
             pending: VecDeque::with_capacity(capacity),
+            context_leases: BTreeMap::new(),
             seen: HashSet::with_capacity(capacity.saturating_mul(2)),
             seen_order: VecDeque::with_capacity(capacity.saturating_mul(2)),
             sender,
@@ -196,15 +207,89 @@ impl MaterialRuntime {
     }
 
     fn pinned_scopes(&self) -> BTreeSet<MaterializationScope> {
-        self.pending
-            .iter()
-            .map(|item| item.selection.scope)
-            .collect()
+        // Pending activations have priority over background context leases.
+        // This preserves prompt first materialization while keeping total
+        // execution-grade state bounded.
+        let mut scopes = BTreeSet::new();
+        for item in &self.pending {
+            if scopes.len() >= MAX_MATERIALIZED_SCOPES {
+                break;
+            }
+            scopes.insert(item.selection.scope);
+        }
+        for lease in self.context_leases.values() {
+            if scopes.len() >= MAX_MATERIALIZED_SCOPES {
+                break;
+            }
+            scopes.insert(lease.scope);
+        }
+        scopes
+    }
+
+    fn minimum_context_slots(&self) -> BTreeMap<MaterializationScope, u64> {
+        let mut minimums = BTreeMap::new();
+        for item in &self.pending {
+            minimums
+                .entry(item.selection.scope)
+                .and_modify(|slot: &mut u64| *slot = (*slot).max(item.signal.trigger_slot))
+                .or_insert(item.signal.trigger_slot);
+        }
+        minimums
+    }
+
+    fn retain_context_lease(
+        &mut self,
+        selection: MaterialRouteSelection,
+        candidate: CandidateUpdate,
+        signal: &MaterialSignal,
+        duration: Duration,
+    ) {
+        let duration_ms = duration.as_millis().try_into().unwrap_or(u64::MAX);
+        let expires_at_unix_ms = signal.observed_at_unix_ms.saturating_add(duration_ms);
+        self.context_leases
+            .entry(signal.target_mint)
+            .and_modify(|lease| {
+                lease.scope = selection.scope;
+                lease.candidate = candidate.clone();
+                lease.expires_at_unix_ms = expires_at_unix_ms;
+                lease.strongest_price_move_bps =
+                    lease.strongest_price_move_bps.max(signal.price_move_bps);
+                lease.latest_event_observed_at_unix_ms = signal.observed_at_unix_ms;
+            })
+            .or_insert(MaterialContextLease {
+                scope: selection.scope,
+                candidate,
+                expires_at_unix_ms,
+                strongest_price_move_bps: signal.price_move_bps,
+                latest_event_observed_at_unix_ms: signal.observed_at_unix_ms,
+            });
+
+        if self.context_leases.len() > MAX_PUBLISHED_CANDIDATES {
+            let weakest = self
+                .context_leases
+                .iter()
+                .min_by_key(|(_, lease)| {
+                    (
+                        lease.strongest_price_move_bps,
+                        lease.latest_event_observed_at_unix_ms,
+                    )
+                })
+                .map(|(target, _)| *target);
+            if let Some(target) = weakest {
+                self.context_leases.remove(&target);
+            }
+        }
+    }
+
+    fn prune_context_leases(&mut self, now_unix_ms: u64) {
+        self.context_leases
+            .retain(|_, lease| lease.expires_at_unix_ms >= now_unix_ms);
     }
 
     fn clear_market_state(&mut self) {
         self.detector.clear();
         self.pending.clear();
+        self.context_leases.clear();
         self.seen.clear();
         self.seen_order.clear();
     }
@@ -1327,26 +1412,43 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        if config.selection_mode == SelectionMode::MaterialEvent {
+            material_runtime.prune_context_leases(unix_ms()?);
+        }
         let material_preparation_due = config.selection_mode == SelectionMode::MaterialEvent
-            && !material_runtime.pending.is_empty();
+            && (!material_runtime.pending.is_empty()
+                || !material_runtime.context_leases.is_empty());
         if evaluation_due
             && (dirty_candidates.is_dirty() || material_preparation_due)
             && registry.health() == RegistryHealth::Synced
             && (config.selection_mode == SelectionMode::MaterialEvent
                 || registry.rolling_metrics_are_warm(Instant::now()))
         {
+            let pinned_scopes = material_runtime.pinned_scopes();
+            let minimum_context_slots = material_runtime.minimum_context_slots();
             reconcile_materializations(
                 &mut registry,
-                &config,
-                &reconciler,
-                &materialization_sender,
-                &materialization_semaphore,
                 &mut materialization_state,
-                &material_runtime.pinned_scopes(),
+                &MaterializationReconcileContext {
+                    config: &config,
+                    reconciler: &reconciler,
+                    sender: &materialization_sender,
+                    semaphore: &materialization_semaphore,
+                    pinned_scopes: &pinned_scopes,
+                    minimum_context_slots: &minimum_context_slots,
+                },
             );
         }
         if config.selection_mode == SelectionMode::MaterialEvent {
-            publish_ready_material_triggers(&registry, &config, &mut material_runtime, unix_ms()?);
+            let now_unix_ms = unix_ms()?;
+            publish_ready_material_triggers(&registry, &config, &mut material_runtime, now_unix_ms);
+            publish_material_contexts(
+                &registry,
+                &config,
+                &mut material_runtime,
+                &mut publisher,
+                now_unix_ms,
+            );
             if emit_diagnostics {
                 tracing::info!(
                     registry_health = ?registry.health(),
@@ -1515,10 +1617,9 @@ async fn main() -> Result<()> {
         }
         let metrics_are_warm = registry.rolling_metrics_are_warm(Instant::now());
         if config.selection_mode == SelectionMode::MaterialEvent {
-            // The legacy latest-state Candidate Feed remains available for an
-            // explicit historical-spam deployment, but is never a scheduling
-            // source in the default one-event/one-send mode.
-            publisher.clear();
+            // Trigger Feed remains the sole activation/preemption source.
+            // Candidate Feed carries only latest execution-context revisions
+            // for already triggered routes in Material Event mode.
         } else if !metrics_are_warm {
             if emit_diagnostics {
                 tracing::info!(
@@ -1549,35 +1650,43 @@ fn exact_materialization_keys<'a>(
         .collect()
 }
 
+struct MaterializationReconcileContext<'a> {
+    config: &'a SearcherConfig,
+    reconciler: &'a RpcReconciler,
+    sender: &'a mpsc::Sender<MaterializationMessage>,
+    semaphore: &'a Arc<Semaphore>,
+    pinned_scopes: &'a BTreeSet<MaterializationScope>,
+    minimum_context_slots: &'a BTreeMap<MaterializationScope, u64>,
+}
+
 fn reconcile_materializations(
     registry: &mut PoolRegistry,
-    config: &SearcherConfig,
-    reconciler: &RpcReconciler,
-    sender: &mpsc::Sender<MaterializationMessage>,
-    semaphore: &Arc<Semaphore>,
     state: &mut MaterializationState,
-    pinned_scopes: &BTreeSet<MaterializationScope>,
+    context: &MaterializationReconcileContext<'_>,
 ) {
-    const HARD_WARM_SET_CAP: usize = 64;
     let now = Instant::now();
-    state.prune_cache(now, config.route_cache_ttl);
+    state.prune_cache(now, context.config.route_cache_ttl);
     state
         .retry_after
         .retain(|_, retry_after| *retry_after > now);
     let excluded: BTreeSet<_> = state.retry_after.keys().copied().collect();
-    let (desired_limit, ranked_routes) = match config.selection_mode {
-        SelectionMode::MaterialEvent => (pinned_scopes.len().min(HARD_WARM_SET_CAP), Vec::new()),
+    let (desired_limit, ranked_routes) = match context.config.selection_mode {
+        SelectionMode::MaterialEvent => (
+            context.pinned_scopes.len().min(MAX_MATERIALIZED_SCOPES),
+            Vec::new(),
+        ),
         SelectionMode::HistoricalSpam => {
             let backfill = excluded.len();
-            let desired_limit = config
+            let desired_limit = context
+                .config
                 .warm_set_size
                 .saturating_add(backfill)
-                .saturating_add(pinned_scopes.len())
-                .min(HARD_WARM_SET_CAP);
+                .saturating_add(context.pinned_scopes.len())
+                .min(MAX_MATERIALIZED_SCOPES);
             let ranked_routes = registry.warm_routes(
                 now,
                 &exact_materialization_keys(excluded.iter()),
-                desired_limit.saturating_add(4).min(HARD_WARM_SET_CAP),
+                desired_limit.saturating_add(4).min(MAX_MATERIALIZED_SCOPES),
             );
             (desired_limit, ranked_routes)
         }
@@ -1589,7 +1698,12 @@ fn reconcile_materializations(
         .map(MaterializationScope::Exact)
         .collect();
     let hysteresis_window: BTreeSet<_> = ranked_scopes.iter().copied().collect();
-    let mut desired: BTreeSet<_> = pinned_scopes.iter().copied().take(desired_limit).collect();
+    let mut desired: BTreeSet<_> = context
+        .pinned_scopes
+        .iter()
+        .copied()
+        .take(desired_limit)
+        .collect();
     desired.extend(
         state
             .desired
@@ -1607,60 +1721,85 @@ fn reconcile_materializations(
     registry.retain_materialized_scopes(&desired);
 
     for scope in desired {
-        if state.in_flight.contains(&scope)
-            || state
-                .retry_after
-                .get(&scope)
-                .is_some_and(|retry_after| *retry_after > now)
-        {
-            continue;
-        }
-        let refresh_due = state
+        reconcile_materialization_scope(registry, state, context, now, scope);
+    }
+}
+
+fn reconcile_materialization_scope(
+    registry: &mut PoolRegistry,
+    state: &mut MaterializationState,
+    context: &MaterializationReconcileContext<'_>,
+    now: Instant,
+    scope: MaterializationScope,
+) {
+    if state.in_flight.contains(&scope)
+        || state
+            .retry_after
+            .get(&scope)
+            .is_some_and(|retry_after| *retry_after > now)
+    {
+        return;
+    }
+    let context_is_too_old =
+        context
+            .minimum_context_slots
+            .get(&scope)
+            .is_some_and(|minimum_slot| {
+                registry
+                    .candidate_for_scope(scope)
+                    .is_none_or(|context| context.source_slot < *minimum_slot)
+            });
+    let refresh_due = context_is_too_old
+        || state
             .materialized_at
             .get(&scope)
             .is_none_or(|materialized_at| {
-                now.duration_since(*materialized_at) >= config.materialization_refresh_interval
+                now.duration_since(*materialized_at)
+                    >= context.config.materialization_refresh_interval
             });
-        if !refresh_due {
-            continue;
-        }
-        if !registry.is_materialized_scope(scope) {
-            if let Some(cached) = state.cache.get(&scope) {
-                let slot_is_fresh = cached
-                    .route
-                    .context_slot
-                    .saturating_add(config.candidate_ttl_slots)
-                    >= registry.latest_slot();
-                if slot_is_fresh && registry.apply_materialized_route(cached.route.clone()) {
-                    state.materialized_at.insert(scope, now);
-                    continue;
-                }
+    if !refresh_due {
+        return;
+    }
+    if !registry.is_materialized_scope(scope) {
+        if let Some(cached) = state.cache.get(&scope) {
+            let slot_is_fresh = cached
+                .route
+                .context_slot
+                .saturating_add(context.config.candidate_ttl_slots)
+                >= registry.latest_slot()
+                && context
+                    .minimum_context_slots
+                    .get(&scope)
+                    .is_none_or(|minimum_slot| cached.route.context_slot >= *minimum_slot);
+            if slot_is_fresh && registry.apply_materialized_route(cached.route.clone()) {
+                state.materialized_at.insert(scope, now);
+                return;
             }
         }
-        let Some(request) = registry.materialization_request(scope) else {
-            state
-                .retry_after
-                .insert(scope, now + Duration::from_secs(1));
-            continue;
-        };
-        let generation = state.next_generation(scope);
-        state.in_flight.insert(scope);
-        let reconciler = reconciler.clone();
-        let sender = sender.clone();
-        let semaphore = Arc::clone(semaphore);
-        let policy = config.coverage_policy();
-        tokio::spawn(async move {
-            let Ok(_permit) = semaphore.acquire_owned().await else {
-                return;
-            };
-            let started = Instant::now();
-            let result = materializer::materialize(&reconciler, &request, policy)
-                .await
-                .map_err(|error| materializer::classify_failure(&error));
-            let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-            let _ = sender.send((scope, generation, latency_ms, result)).await;
-        });
     }
+    let Some(request) = registry.materialization_request(scope) else {
+        state
+            .retry_after
+            .insert(scope, now + Duration::from_secs(1));
+        return;
+    };
+    let generation = state.next_generation(scope);
+    state.in_flight.insert(scope);
+    let reconciler = context.reconciler.clone();
+    let sender = context.sender.clone();
+    let semaphore = Arc::clone(context.semaphore);
+    let policy = context.config.coverage_policy();
+    tokio::spawn(async move {
+        let Ok(_permit) = semaphore.acquire_owned().await else {
+            return;
+        };
+        let started = Instant::now();
+        let result = materializer::materialize(&reconciler, &request, policy)
+            .await
+            .map_err(|error| materializer::classify_failure(&error));
+        let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        let _ = sender.send((scope, generation, latency_ms, result)).await;
+    });
 }
 
 fn publish_ready_material_triggers(
@@ -1691,6 +1830,13 @@ fn publish_ready_material_triggers(
             retained.push_back(pending);
             continue;
         };
+        // A Material Event may arrive while the same route is already warm.
+        // Never publish that event with the older cached coverage: retain it
+        // until the forced materialization is fenced at or after the event.
+        if context.source_slot < pending.signal.trigger_slot {
+            retained.push_back(pending);
+            continue;
+        }
         let valid_until_slot = context
             .source_slot
             .saturating_add(config.candidate_ttl_slots);
@@ -1722,19 +1868,20 @@ fn publish_ready_material_triggers(
             market: context.market,
         };
         runtime.sequence = runtime.sequence.saturating_add(1);
+        let signal = pending.signal.clone();
         let envelope = TriggerEnvelope {
             schema_version: CURRENT_TRIGGER_SCHEMA_VERSION,
             stream_epoch: runtime.epoch,
             sequence: runtime.sequence,
             trigger: ExecutionTrigger {
-                trigger_id: pending.signal.trigger_id,
+                trigger_id: signal.trigger_id,
                 execution_profile_id: config.profile_id,
-                trigger_venue: pending.signal.trigger_venue,
-                trigger_slot: pending.signal.trigger_slot,
-                observed_at_unix_ms: pending.signal.observed_at_unix_ms,
-                trigger_signature: pending.signal.trigger_signature,
-                trigger_trade_quote_lamports: pending.signal.trigger_trade_quote_lamports,
-                trigger_price_move_bps: pending.signal.price_move_bps,
+                trigger_venue: signal.trigger_venue,
+                trigger_slot: signal.trigger_slot,
+                observed_at_unix_ms: signal.observed_at_unix_ms,
+                trigger_signature: signal.trigger_signature.clone(),
+                trigger_trade_quote_lamports: signal.trigger_trade_quote_lamports,
+                trigger_price_move_bps: signal.price_move_bps,
                 observed_route: None,
                 valid_until_slot,
                 candidate,
@@ -1748,14 +1895,70 @@ fn publish_ready_material_triggers(
         monitor_payload.meteora_pool = Some(envelope.trigger.candidate.key.meteora_pool);
         monitor_payload.source_slot = Some(envelope.trigger.candidate.snapshot.source_slot);
         monitor_payload.valid_until_slot = Some(envelope.trigger.valid_until_slot);
+        let lease_candidate = envelope.trigger.candidate.clone();
         if runtime.sender.send(envelope).is_ok() {
             runtime.diagnostics.published = runtime.diagnostics.published.saturating_add(1);
             let _ = runtime.monitor.try_emit(monitor_payload);
+            runtime.retain_context_lease(
+                pending.selection,
+                lease_candidate,
+                &signal,
+                config.material_context_refresh_duration,
+            );
         } else {
             runtime.diagnostics.no_subscriber = runtime.diagnostics.no_subscriber.saturating_add(1);
         }
     }
     runtime.pending = retained;
+}
+
+fn publish_material_contexts(
+    registry: &PoolRegistry,
+    config: &SearcherConfig,
+    runtime: &mut MaterialRuntime,
+    publisher: &mut CandidatePublisher,
+    now_unix_ms: u64,
+) {
+    runtime.prune_context_leases(now_unix_ms);
+    let current_slot = registry.latest_slot();
+    let mut next_candidate_version = runtime.next_candidate_version;
+    let mut candidates = Vec::with_capacity(runtime.context_leases.len());
+    for lease in runtime.context_leases.values_mut() {
+        if let Some(context) = registry.candidate_for_scope(lease.scope) {
+            let context_changed = context.source_slot > lease.candidate.snapshot.source_slot
+                || context.key != lease.candidate.key
+                || context.market != lease.candidate.market;
+            if context_changed {
+                let candidate_version = next_candidate_version;
+                next_candidate_version = next_candidate_version.saturating_add(1);
+                let valid_until_slot = context
+                    .source_slot
+                    .saturating_add(config.candidate_ttl_slots);
+                lease.candidate = CandidateUpdate {
+                    candidate_id: context.key.id(),
+                    candidate_version,
+                    execution_profile_id: config.profile_id,
+                    key: context.key,
+                    snapshot: SnapshotRef {
+                        source_slot: context.source_slot,
+                        version: candidate_version,
+                        observed_at_unix_ms: now_unix_ms,
+                    },
+                    valid_until_slot,
+                    market: context.market,
+                };
+            }
+        }
+        if lease.candidate.validate(current_slot).is_ok() {
+            candidates.push(lease.candidate.clone());
+        }
+    }
+    runtime.next_candidate_version = next_candidate_version;
+    if candidates.is_empty() {
+        publisher.clear();
+    } else {
+        publisher.set(candidates);
+    }
 }
 
 fn restart_rolling_warmup_after_reconciliation(
@@ -2198,6 +2401,10 @@ mod tests {
         runtime.enqueue(first_route, signal(2, key));
         assert_eq!(runtime.pending.len(), 1);
         assert_eq!(runtime.pending[0].signal.trigger_id, TriggerId([2; 32]));
+        assert_eq!(
+            runtime.minimum_context_slots().get(&first_route.scope),
+            Some(&2)
+        );
         assert_eq!(runtime.diagnostics.coalesced, 1);
 
         let second_route = selection(10);
@@ -2209,5 +2416,67 @@ mod tests {
         assert_eq!(runtime.diagnostics.queue_evicted, 1);
         assert_eq!(runtime.pending[0].selection, third_route);
         assert_eq!(runtime.pending[1].selection, second_route);
+    }
+
+    #[test]
+    fn material_context_lease_pins_then_expires_a_triggered_route() {
+        let (sender, _) = broadcast::channel(4);
+        let mut runtime = MaterialRuntime::new(sender, 1, 2);
+        let key = CandidateKey {
+            target_mint: Address::new([1; 32]),
+            pump_pool: Address::new([2; 32]),
+            meteora_pool: Address::new([3; 32]),
+        };
+        let selection = MaterialRouteSelection {
+            key,
+            scope: MaterializationScope::Exact(key),
+        };
+        let signal = MaterialSignal {
+            trigger_id: TriggerId([4; 32]),
+            trigger_venue: TriggerVenue::Pump,
+            target_mint: key.target_mint,
+            trigger_pool: key.pump_pool,
+            trigger_slot: 100,
+            observed_at: Instant::now(),
+            observed_at_unix_ms: 1_000,
+            trigger_signature: "signature".to_owned(),
+            trigger_trade_quote_lamports: 50_000_000,
+            trigger_trade_side: MaterialTradeSide::Buy,
+            price_move_bps: 700,
+        };
+        let candidate = CandidateUpdate {
+            candidate_id: key.id(),
+            candidate_version: 1,
+            execution_profile_id: arb_contracts::ExecutionProfileId(1),
+            key,
+            snapshot: SnapshotRef {
+                source_slot: 100,
+                version: 1,
+                observed_at_unix_ms: 1_000,
+            },
+            valid_until_slot: 132,
+            market: arb_contracts::MarketExecutionContext {
+                target_token_program: Address::new([5; 32]),
+                pump_is_cashback_coin: false,
+                pump_global_config: Address::new([6; 32]),
+                pump_base_vault: Address::new([7; 32]),
+                pump_quote_vault: Address::new([8; 32]),
+                pump_protocol_fee_recipient: Address::new([9; 32]),
+                pump_buyback_fee_recipient: Address::new([10; 32]),
+                pump_coin_creator: Address::new([11; 32]),
+                meteora_bitmap_extension: None,
+                meteora_reserve_x: Address::new([12; 32]),
+                meteora_reserve_y: Address::new([13; 32]),
+                meteora_oracle: Address::new([14; 32]),
+                meteora_bin_arrays: vec![Address::new([15; 32])],
+            },
+        };
+
+        runtime.retain_context_lease(selection, candidate, &signal, Duration::from_secs(60));
+        assert!(runtime.pinned_scopes().contains(&selection.scope));
+        runtime.prune_context_leases(60_999);
+        assert!(runtime.pinned_scopes().contains(&selection.scope));
+        runtime.prune_context_leases(61_001);
+        assert!(!runtime.pinned_scopes().contains(&selection.scope));
     }
 }

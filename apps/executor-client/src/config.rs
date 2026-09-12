@@ -122,9 +122,9 @@ impl ExecutorConfig {
             bail!("material-event scheduling requires EXECUTION_MODE=best-direction");
         }
         let burst = validate_burst_policy(
-            parse("EXECUTOR_BURST_DURATION_MS", "20000")?,
-            parse("EXECUTOR_MAX_BURST_TX", "20")?,
-            parse("EXECUTOR_MATERIAL_ACTIVATION_MAX_AGE_MS", "2000")?,
+            parse("EXECUTOR_BURST_DURATION_MS", "60000")?,
+            parse("EXECUTOR_MAX_BURST_TX", "60")?,
+            parse("EXECUTOR_MATERIAL_ACTIVATION_MAX_AGE_MS", "10000")?,
             parse("EXECUTOR_PREEMPT_PRICE_MOVE_MARGIN_BPS", "200")?,
         )?;
         if scheduling_mode == SchedulingMode::MaterialEvent && interval > burst.duration {
@@ -397,10 +397,10 @@ mod tests {
 
     #[test]
     fn validates_bounded_burst_policy() {
-        let policy = validate_burst_policy(20_000, 20, 2_000, 200).unwrap();
-        assert_eq!(policy.duration, Duration::from_secs(20));
-        assert_eq!(policy.max_transactions, 20);
-        assert_eq!(policy.activation_max_age, Duration::from_secs(2));
+        let policy = validate_burst_policy(60_000, 60, 10_000, 200).unwrap();
+        assert_eq!(policy.duration, Duration::from_secs(60));
+        assert_eq!(policy.max_transactions, 60);
+        assert_eq!(policy.activation_max_age, Duration::from_secs(10));
     }
 
     #[test]

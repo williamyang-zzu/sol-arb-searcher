@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use arb_contracts::{ExecutionTrigger, TriggerId};
+use arb_contracts::{CandidateUpdate, ExecutionTrigger, TriggerId};
 use tokio::time::Instant;
 
 use crate::config::BurstPolicy;
@@ -23,8 +23,18 @@ pub enum OfferOutcome {
     PendingReplaced,
     Duplicate,
     Expired,
+    SameTargetContextRefreshed,
     SameTargetIgnored,
     WeakerPendingIgnored,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContextRefreshOutcome {
+    Refreshed,
+    NoActiveBurst,
+    DifferentTarget,
+    Invalid,
+    NotNewer,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +53,11 @@ pub enum BurstAction {
         previous_trigger: Box<ExecutionTrigger>,
         previous_reason: BurstEndReason,
         next_trigger: Box<ExecutionTrigger>,
+    },
+    ContextUnavailable {
+        trigger: Box<ExecutionTrigger>,
+        send_index: u32,
+        elapsed_ms: u64,
     },
 }
 
@@ -98,9 +113,12 @@ impl BurstController {
             self.active = Some(start_burst(trigger, now, now_unix_ms, self.policy.duration));
             return OfferOutcome::Started;
         }
-        if self.active.as_ref().is_some_and(|active| {
+        if let Some(active) = self.active.as_mut().filter(|active| {
             active.trigger.candidate.key.target_mint == trigger.candidate.key.target_mint
         }) {
+            if replace_context_if_newer(active, trigger.candidate) {
+                return OfferOutcome::SameTargetContextRefreshed;
+            }
             return OfferOutcome::SameTargetIgnored;
         }
         match self.pending.as_ref() {
@@ -122,15 +140,12 @@ impl BurstController {
             return BurstAction::None;
         };
 
-        let reason = active.forced_end.or_else(|| {
-            (observed_slot > active.trigger.valid_until_slot)
-                .then_some(BurstEndReason::ContextExpired)
-                .or_else(|| (now >= active.deadline).then_some(BurstEndReason::Timeout))
-                .or_else(|| {
-                    (active.submitted_count >= self.policy.max_transactions)
-                        .then_some(BurstEndReason::MaxTransactions)
-                })
-        });
+        let reason = (now >= active.deadline)
+            .then_some(BurstEndReason::Timeout)
+            .or_else(|| {
+                (active.submitted_count >= self.policy.max_transactions)
+                    .then_some(BurstEndReason::MaxTransactions)
+            });
         if let Some(reason) = reason {
             let Some(previous) = self.active.take() else {
                 return BurstAction::None;
@@ -180,14 +195,24 @@ impl BurstController {
         while active.next_send_at <= now {
             active.next_send_at += self.interval;
         }
+        let elapsed_ms = now
+            .saturating_duration_since(active.started_at)
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        if observed_slot > active.trigger.valid_until_slot
+            || active.forced_end == Some(BurstEndReason::ExecutionContextFailure)
+        {
+            return BurstAction::ContextUnavailable {
+                trigger: Box::new(active.trigger.clone()),
+                send_index: active.submitted_count.saturating_add(1),
+                elapsed_ms,
+            };
+        }
         BurstAction::Send {
             trigger: Box::new(active.trigger.clone()),
             send_index: active.submitted_count.saturating_add(1),
-            elapsed_ms: now
-                .saturating_duration_since(active.started_at)
-                .as_millis()
-                .try_into()
-                .unwrap_or(u64::MAX),
+            elapsed_ms,
         }
     }
 
@@ -208,6 +233,27 @@ impl BurstController {
             .filter(|active| active.trigger.trigger_id == burst_id)
         {
             active.forced_end = Some(BurstEndReason::ExecutionContextFailure);
+        }
+    }
+
+    pub fn refresh_context(
+        &mut self,
+        candidate: CandidateUpdate,
+        observed_slot: u64,
+    ) -> ContextRefreshOutcome {
+        if candidate.validate(observed_slot).is_err() {
+            return ContextRefreshOutcome::Invalid;
+        }
+        let Some(active) = self.active.as_mut() else {
+            return ContextRefreshOutcome::NoActiveBurst;
+        };
+        if active.trigger.candidate.key.target_mint != candidate.key.target_mint {
+            return ContextRefreshOutcome::DifferentTarget;
+        }
+        if replace_context_if_newer(active, candidate) {
+            ContextRefreshOutcome::Refreshed
+        } else {
+            ContextRefreshOutcome::NotNewer
         }
     }
 
@@ -258,6 +304,25 @@ impl BurstController {
         self.seen
             .retain(|_, valid_until_slot| *valid_until_slot >= observed_slot);
     }
+}
+
+fn replace_context_if_newer(active: &mut ActiveBurst, candidate: CandidateUpdate) -> bool {
+    let current_context_version = (
+        active.trigger.candidate.snapshot.source_slot,
+        active.trigger.candidate.candidate_version,
+    );
+    let incoming_context_version = (candidate.snapshot.source_slot, candidate.candidate_version);
+    if incoming_context_version <= current_context_version {
+        return false;
+    }
+    // Preserve the original Material Event identity, preemption baseline,
+    // deadline, cadence and send count. Only the fully prepared execution
+    // context is replaced for future builds; already built or submitted
+    // transactions own their clone.
+    active.trigger.valid_until_slot = candidate.valid_until_slot;
+    active.trigger.candidate = candidate;
+    active.forced_end = None;
+    true
 }
 
 fn start_burst(
@@ -411,7 +476,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn expires_pending_and_stops_on_limits_or_context_failure() {
+    async fn expires_pending_stops_on_transaction_limit_and_pauses_on_context_failure() {
         let now = Instant::now();
         let mut short = policy();
         short.max_transactions = 1;
@@ -434,10 +499,7 @@ mod tests {
         controller.mark_execution_context_failure(TriggerId([2; 32]));
         assert!(matches!(
             controller.poll(now, 20_000, 100),
-            BurstAction::Ended {
-                reason: BurstEndReason::ExecutionContextFailure,
-                ..
-            }
+            BurstAction::ContextUnavailable { send_index: 1, .. }
         ));
 
         assert_eq!(
@@ -447,7 +509,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ignores_duplicate_and_same_target_events() {
+    async fn refreshes_newer_same_target_context_without_restarting_burst() {
         let now = Instant::now();
         let mut controller = BurstController::new(policy(), Duration::from_secs(1));
         let first = trigger(1, 1, 700, 50, 10_000);
@@ -459,9 +521,162 @@ mod tests {
             controller.offer_ready(first, now, 10_000, 100),
             OfferOutcome::Duplicate
         );
+        assert!(matches!(
+            controller.poll(now, 10_000, 100),
+            BurstAction::Send { send_index: 1, .. }
+        ));
+        controller.mark_submitted(TriggerId([1; 32]));
+
+        let mut refreshed = trigger(2, 1, 1_500, 100, 10_100);
+        refreshed.candidate.snapshot.source_slot = 110;
+        refreshed.candidate.valid_until_slot = 240;
+        refreshed.valid_until_slot = 240;
+        refreshed.candidate.market.meteora_bin_arrays = vec![Address::new([99; 32])];
         assert_eq!(
-            controller.offer_ready(trigger(2, 1, 1_500, 100, 10_100), now, 10_100, 100),
+            controller.offer_ready(refreshed, now + Duration::from_millis(100), 10_100, 110,),
+            OfferOutcome::SameTargetContextRefreshed
+        );
+        let active = controller.active_trigger().unwrap();
+        assert_eq!(active.trigger_id, TriggerId([1; 32]));
+        assert_eq!(active.trigger_price_move_bps, 700);
+        assert_eq!(active.candidate.snapshot.source_slot, 110);
+        assert_eq!(active.valid_until_slot, 240);
+        assert_eq!(
+            active.candidate.market.meteora_bin_arrays,
+            vec![Address::new([99; 32])]
+        );
+
+        assert!(matches!(
+            controller.poll(now + Duration::from_millis(999), 10_999, 200),
+            BurstAction::None
+        ));
+        assert!(matches!(
+            controller.poll(now + Duration::from_secs(1), 11_000, 200),
+            BurstAction::Send {
+                trigger,
+                send_index: 2,
+                ..
+            } if trigger.trigger_id == TriggerId([1; 32])
+                && trigger.candidate.snapshot.source_slot == 110
+        ));
+        assert!(matches!(
+            controller.poll(now + Duration::from_secs(20), 30_000, 200),
+            BurstAction::Ended {
+                reason: BurstEndReason::Timeout,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ignores_same_target_context_that_is_not_newer() {
+        let now = Instant::now();
+        let mut controller = BurstController::new(policy(), Duration::from_secs(1));
+        let mut first = trigger(2, 1, 700, 50, 10_000);
+        first.candidate.snapshot.source_slot = 110;
+        assert_eq!(
+            controller.offer_ready(first, now, 10_000, 110),
+            OfferOutcome::Started
+        );
+        let stale = trigger(1, 1, 1_500, 100, 10_100);
+        assert_eq!(
+            controller.offer_ready(stale, now, 10_100, 110),
             OfferOutcome::SameTargetIgnored
         );
+        assert_eq!(
+            controller
+                .active_trigger()
+                .unwrap()
+                .candidate
+                .snapshot
+                .source_slot,
+            110
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn newer_context_recovers_a_burst_before_forced_failure_is_polled() {
+        let now = Instant::now();
+        let mut controller = BurstController::new(policy(), Duration::from_secs(1));
+        controller.offer_ready(trigger(1, 1, 700, 50, 10_000), now, 10_000, 100);
+        controller.mark_execution_context_failure(TriggerId([1; 32]));
+
+        let mut refreshed = trigger(2, 1, 900, 50, 10_100);
+        refreshed.candidate.snapshot.source_slot = 110;
+        assert_eq!(
+            controller.offer_ready(refreshed, now, 10_100, 110),
+            OfferOutcome::SameTargetContextRefreshed
+        );
+        assert!(matches!(
+            controller.poll(now, 10_100, 110),
+            BurstAction::Send { .. }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn latest_state_context_feed_refreshes_only_the_active_target() {
+        let now = Instant::now();
+        let mut controller = BurstController::new(policy(), Duration::from_secs(1));
+        controller.offer_ready(trigger(1, 1, 700, 50, 10_000), now, 10_000, 100);
+
+        let mut different_target = trigger(2, 2, 900, 50, 10_100).candidate;
+        different_target.snapshot.source_slot = 110;
+        assert_eq!(
+            controller.refresh_context(different_target, 110),
+            ContextRefreshOutcome::DifferentTarget
+        );
+
+        let mut refreshed = trigger(3, 1, 900, 50, 10_100).candidate;
+        refreshed.snapshot.source_slot = 110;
+        refreshed.valid_until_slot = 240;
+        refreshed.market.meteora_bin_arrays = vec![Address::new([88; 32])];
+        assert_eq!(
+            controller.refresh_context(refreshed, 110),
+            ContextRefreshOutcome::Refreshed
+        );
+        assert_eq!(
+            controller
+                .active_trigger()
+                .unwrap()
+                .candidate
+                .market
+                .meteora_bin_arrays,
+            vec![Address::new([88; 32])]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_context_skips_ticks_until_refresh_without_extending_deadline() {
+        let now = Instant::now();
+        let mut controller = BurstController::new(policy(), Duration::from_secs(1));
+        let mut initial = trigger(1, 1, 700, 50, 10_000);
+        initial.valid_until_slot = 101;
+        initial.candidate.valid_until_slot = 101;
+        controller.offer_ready(initial, now, 10_000, 100);
+
+        assert!(matches!(
+            controller.poll(now, 10_000, 102),
+            BurstAction::ContextUnavailable { send_index: 1, .. }
+        ));
+
+        let mut refreshed = trigger(2, 1, 900, 50, 11_000);
+        refreshed.candidate.snapshot.source_slot = 103;
+        refreshed.valid_until_slot = 200;
+        refreshed.candidate.valid_until_slot = 200;
+        assert_eq!(
+            controller.offer_ready(refreshed, now + Duration::from_secs(1), 11_000, 103,),
+            OfferOutcome::SameTargetContextRefreshed
+        );
+        assert!(matches!(
+            controller.poll(now + Duration::from_secs(1), 11_000, 103),
+            BurstAction::Send { send_index: 1, .. }
+        ));
+        assert!(matches!(
+            controller.poll(now + Duration::from_secs(20), 30_000, 150),
+            BurstAction::Ended {
+                reason: BurstEndReason::Timeout,
+                ..
+            }
+        ));
     }
 }

@@ -72,6 +72,7 @@ pub struct SearcherConfig {
     pub warm_set_size: usize,
     pub materializer_concurrency: usize,
     pub materialization_refresh_interval: Duration,
+    pub material_context_refresh_duration: Duration,
     pub route_cache_ttl: Duration,
     pub rpc_timeout: Duration,
     pub snapshot_rpc_timeout: Duration,
@@ -146,7 +147,7 @@ impl SearcherConfig {
         if !(2..=4096).contains(&trigger_feed_capacity) {
             bail!("TRIGGER_FEED_CAPACITY must be between 2 and 4096");
         }
-        let candidate_ttl_slots = parse("SEARCHER_CANDIDATE_TTL_SLOTS", "32")?;
+        let candidate_ttl_slots = parse("SEARCHER_CANDIDATE_TTL_SLOTS", "96")?;
         let active_id_drift_bins = parse("SEARCHER_ACTIVE_ID_DRIFT_BINS", "32")?;
         let bin_array_budget = parse("SEARCHER_COVERAGE_BIN_ARRAY_BUDGET", "4")?;
         CoveragePolicy::new(active_id_drift_bins, bin_array_budget)
@@ -161,6 +162,10 @@ impl SearcherConfig {
         let materializer_concurrency = parse("SEARCHER_MATERIALIZER_CONCURRENCY", "4")?;
         let materialization_refresh_interval =
             Duration::from_secs(parse("SEARCHER_MATERIALIZATION_REFRESH_SECS", "5")?);
+        let material_context_refresh_duration = Duration::from_millis(parse(
+            "SEARCHER_MATERIAL_CONTEXT_REFRESH_DURATION_MS",
+            "60000",
+        )?);
         let route_cache_ttl = Duration::from_secs(parse("SEARCHER_ROUTE_CACHE_TTL_SECS", "180")?);
         let rpc_timeout = Duration::from_millis(parse("SEARCHER_RPC_TIMEOUT_MS", "15000")?);
         let grpc_connect_timeout =
@@ -197,6 +202,8 @@ impl SearcherConfig {
         }
         if materialization_refresh_interval.is_zero()
             || materialization_refresh_interval > Duration::from_secs(60)
+            || material_context_refresh_duration < materialization_refresh_interval
+            || material_context_refresh_duration > Duration::from_secs(300)
             || route_cache_ttl < materialization_refresh_interval
             || route_cache_ttl > Duration::from_secs(600)
         {
@@ -285,6 +292,7 @@ impl SearcherConfig {
             warm_set_size,
             materializer_concurrency,
             materialization_refresh_interval,
+            material_context_refresh_duration,
             route_cache_ttl,
             rpc_timeout,
             snapshot_rpc_timeout,

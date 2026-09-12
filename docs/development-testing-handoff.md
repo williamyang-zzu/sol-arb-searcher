@@ -33,7 +33,7 @@ event-anchored structural route scope (not a swap quote)
 on-demand reserve preflight -> one route/account-coverage materialization
                     |
                     v
-versioned non-durable Trigger Feed
+versioned non-durable Trigger Feed + latest-state context revisions
                     |
                     v
 Executor readiness -> single active burst + one pending -> v0 + reusable ALT
@@ -85,6 +85,19 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
   interval without waiting for prior confirmation. A pending activation can
   preempt only when its price move clears the configured margin; V1 does not use
   amount ratios or a composite score for preemption.
+- Trigger Feed remains the only source that may start or preempt a burst.
+  Candidate Feed also carries bounded latest-state execution-context revisions
+  for recently triggered routes. A newer revision for the active Token changes
+  only future transaction builds; it does not restart the burst, reset its
+  cadence/count, change its original preemption baseline, or affect an already
+  built/submitted transaction. Stale and unrelated revisions are ignored.
+- Searcher keeps only a bounded recent route lease, re-materializes those
+  routes at the configured cadence, and stops publishing revisions when the
+  lease expires. A Material Event for an already warm route is held until its
+  context is fenced at or after the event slot.
+- If active context expires or receives quote-incomplete feedback before a
+  replacement is ready, Executor skips that send tick. It does not build with
+  known-stale coverage or extend the original burst deadline.
 - Trader-side account readiness is control-plane state. Within one Executor
   process, an ATA or cashback prerequisite that has been validated or created
   is reused from a bounded in-memory readiness cache. Persisted entries receive
@@ -161,7 +174,8 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - `crates/protocol-adapters`: pinned PumpSwap, Meteora and Token decoding.
 - `crates/executor-program-client`: pinned executor instruction and account
   construction.
-- `crates/candidate-feed`: latest-state compatibility transport.
+- `crates/candidate-feed`: latest-state historical candidates and Material
+  Event execution-context revisions; never a burst activation source.
 - `crates/trigger-feed`: versioned Material Event burst-activation transport.
 - `crates/monitor-client`: non-blocking best-effort producer boundary.
 - `tests/surfpool-e2e` and `tests/surfpool`: isolated real-protocol acceptance.
