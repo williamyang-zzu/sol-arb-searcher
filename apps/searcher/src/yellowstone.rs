@@ -34,7 +34,8 @@ use crate::ingestion::{
     ChainEvent, ContinuityFailure, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan,
 };
 use crate::swap_observation::{
-    decode_successful_swap_logs, decode_swap_cpi_event, EventDecodeFailure, SwapObservation,
+    decode_successful_swap_logs, decode_swap_cpi_event, prefer_meteora_swap2_per_call,
+    EventDecodeFailure, SwapObservation, ANCHOR_EVENT_CPI_TAG,
 };
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -745,6 +746,7 @@ pub(crate) fn normalize_account(update: SubscribeUpdateAccount) -> Result<Accoun
     })
 }
 
+#[allow(clippy::too_many_lines)] // Keep transaction-source precedence and call scoping auditable.
 fn normalize_transaction(
     update: &SubscribeUpdateTransaction,
     ingress_observed_at: Instant,
@@ -785,10 +787,33 @@ fn normalize_transaction(
         .chain(&meta.loaded_readonly_addresses)
         .map(Vec::as_slice)
         .collect();
-    let mut cpi_observations = Vec::new();
+    let mut scoped_cpi_observations = Vec::new();
     let mut event_ordinal = 0_u32;
+    let mut next_call_scope = 0_u64;
     for group in &meta.inner_instructions {
+        let outer_scope = usize::try_from(group.index)
+            .ok()
+            .and_then(|index| message.instructions.get(index))
+            .and_then(|instruction| usize::try_from(instruction.program_id_index).ok())
+            .and_then(|index| account_keys.get(index))
+            .and_then(|bytes| <[u8; 32]>::try_from(*bytes).ok())
+            .map(Address::new)
+            .filter(|program| *program == meteora::program_id())
+            .map(|_| {
+                let scope = next_call_scope;
+                next_call_scope = next_call_scope.saturating_add(1);
+                scope
+            });
+        let mut invocation_stack = vec![(1_u32, outer_scope)];
         for instruction in &group.instructions {
+            let stack_height = instruction.stack_height.unwrap_or(2);
+            while invocation_stack
+                .last()
+                .is_some_and(|(height, _)| *height >= stack_height)
+            {
+                invocation_stack.pop();
+            }
+            let parent_meteora_scope = invocation_stack.iter().rev().find_map(|(_, scope)| *scope);
             let Ok(program_index) = usize::try_from(instruction.program_id_index) else {
                 continue;
             };
@@ -798,20 +823,30 @@ fn normalize_transaction(
             let Ok(program_bytes) = <[u8; 32]>::try_from(*program_bytes) else {
                 continue;
             };
+            let program = Address::new(program_bytes);
             if let Some(observation) = decode_swap_cpi_event(
                 update.slot,
                 info.index,
                 ingress_observed_at,
                 &signature,
                 event_ordinal,
-                Address::new(program_bytes),
+                program,
                 &instruction.data,
             )? {
-                cpi_observations.push(observation);
+                scoped_cpi_observations.push((parent_meteora_scope, observation));
                 event_ordinal = event_ordinal.saturating_add(1);
             }
+            let own_scope = (program == meteora::program_id()
+                && !instruction.data.starts_with(&ANCHOR_EVENT_CPI_TAG))
+            .then(|| {
+                let scope = next_call_scope;
+                next_call_scope = next_call_scope.saturating_add(1);
+                scope
+            });
+            invocation_stack.push((stack_height, own_scope));
         }
     }
+    let mut cpi_observations = prefer_meteora_swap2_per_call(scoped_cpi_observations);
     // Anchor self-CPI carries the same event more reliably than text logs. Use
     // it as the source of truth per protocol, while retaining logs as a
     // protocol-local fallback when no self-CPI event was delivered.
@@ -1080,10 +1115,49 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use yellowstone_grpc_proto::prelude::{
-        InnerInstruction, InnerInstructions, Message, SubscribeUpdateAccountInfo,
-        SubscribeUpdateTransaction, SubscribeUpdateTransactionInfo, Transaction, TransactionError,
-        TransactionStatusMeta,
+        CompiledInstruction, InnerInstruction, InnerInstructions, Message,
+        SubscribeUpdateAccountInfo, SubscribeUpdateTransaction, SubscribeUpdateTransactionInfo,
+        Transaction, TransactionError, TransactionStatusMeta,
     };
+
+    fn meteora_event_instruction(
+        kind: meteora::MeteoraSwapKind,
+        pool: Address,
+        stack_height: u32,
+    ) -> InnerInstruction {
+        let (mut event, discriminator) = match kind {
+            meteora::MeteoraSwapKind::Swap => (
+                vec![0; meteora::SWAP_EVENT_LEN],
+                meteora::SWAP_EVENT_DISCRIMINATOR,
+            ),
+            meteora::MeteoraSwapKind::Swap2 => (
+                vec![0; meteora::SWAP2_EVENT_LEN],
+                meteora::SWAP2_EVENT_DISCRIMINATOR,
+            ),
+        };
+        event[..8].copy_from_slice(&discriminator);
+        event[8..40].copy_from_slice(&pool.to_bytes());
+        event[72..76].copy_from_slice(&(-351_i32).to_le_bytes());
+        event[76..80].copy_from_slice(&(-351_i32).to_le_bytes());
+        match kind {
+            meteora::MeteoraSwapKind::Swap => {
+                event[80..88].copy_from_slice(&10_u64.to_le_bytes());
+                event[88..96].copy_from_slice(&9_u64.to_le_bytes());
+                event[96] = 1;
+            }
+            meteora::MeteoraSwapKind::Swap2 => {
+                event[80] = 1;
+                event[97..105].copy_from_slice(&10_u64.to_le_bytes());
+                event[113..121].copy_from_slice(&9_u64.to_le_bytes());
+            }
+        }
+        InnerInstruction {
+            program_id_index: 1,
+            accounts: Vec::new(),
+            data: ANCHOR_EVENT_CPI_TAG.into_iter().chain(event).collect(),
+            stack_height: Some(stack_height),
+        }
+    }
 
     #[test]
     fn builds_pinned_static_subscription() {
@@ -1251,7 +1325,7 @@ mod tests {
     #[test]
     fn decodes_successful_swap_from_transaction_logs() {
         let pool = Address::new([7; 32]);
-        let mut event = vec![0; 97];
+        let mut event = vec![0; meteora::SWAP_EVENT_LEN];
         event[..8].copy_from_slice(&meteora::SWAP_EVENT_DISCRIMINATOR);
         event[8..40].copy_from_slice(&pool.to_bytes());
         event[80..88].copy_from_slice(&10_u64.to_le_bytes());
@@ -1288,7 +1362,7 @@ mod tests {
     #[test]
     fn decodes_anchor_self_cpi_swap_from_inner_instruction_data() {
         let pool = Address::new([7; 32]);
-        let mut event = vec![0; 121];
+        let mut event = vec![0; meteora::SWAP2_EVENT_LEN];
         event[..8].copy_from_slice(&meteora::SWAP2_EVENT_DISCRIMINATOR);
         event[8..40].copy_from_slice(&pool.to_bytes());
         event[80] = 1;
@@ -1345,6 +1419,64 @@ mod tests {
             &events[0],
             SwapObservation::Meteora { slot: 99, pool: observed, .. } if *observed == pool
         ));
+    }
+
+    #[test]
+    fn self_cpi_prefers_swap2_per_bottom_level_call_without_collapsing_two_calls() {
+        let pool = Address::new([7; 32]);
+        let actual_call = || InnerInstruction {
+            program_id_index: 1,
+            accounts: Vec::new(),
+            data: vec![9],
+            stack_height: Some(2),
+        };
+        let update = SubscribeUpdateTransaction {
+            transaction: Some(SubscribeUpdateTransactionInfo {
+                signature: vec![9; 64],
+                is_vote: false,
+                transaction: Some(Transaction {
+                    signatures: Vec::new(),
+                    message: Some(Message {
+                        header: None,
+                        account_keys: vec![Address::new([1; 32]).to_bytes().to_vec()],
+                        recent_blockhash: Vec::new(),
+                        instructions: vec![CompiledInstruction {
+                            program_id_index: 0,
+                            accounts: Vec::new(),
+                            data: Vec::new(),
+                        }],
+                        versioned: true,
+                        address_table_lookups: Vec::new(),
+                    }),
+                }),
+                meta: Some(TransactionStatusMeta {
+                    inner_instructions: vec![InnerInstructions {
+                        index: 0,
+                        instructions: vec![
+                            actual_call(),
+                            meteora_event_instruction(meteora::MeteoraSwapKind::Swap, pool, 3),
+                            meteora_event_instruction(meteora::MeteoraSwapKind::Swap2, pool, 3),
+                            actual_call(),
+                            meteora_event_instruction(meteora::MeteoraSwapKind::Swap, pool, 3),
+                            meteora_event_instruction(meteora::MeteoraSwapKind::Swap2, pool, 3),
+                        ],
+                    }],
+                    loaded_writable_addresses: vec![meteora::program_id().to_bytes().to_vec()],
+                    ..TransactionStatusMeta::default()
+                }),
+                index: 0,
+            }),
+            slot: 99,
+        };
+        let events = normalize_transaction(&update, Instant::now()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| matches!(
+            event,
+            SwapObservation::Meteora {
+                kind: meteora::MeteoraSwapKind::Swap2,
+                ..
+            }
+        )));
     }
 
     #[test]

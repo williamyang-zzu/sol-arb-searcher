@@ -70,9 +70,14 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
   Meteora pool while comparing eligible Pump pools.
 - Cross-venue route admission does not require an opposite-venue trade, a fresh
   opposite-venue trade, comparable cross-venue notionals or an off-chain
-  observed-gap estimate. Material detection compares each successful trade to
-  the immediately preceding successful trade in the same pool, independent of
-  trade side; the minimum amount remains a separate admission gate.
+  observed-gap estimate. Pump material detection compares each successful trade
+  to the immediately preceding successful trade in the same pool, independent
+  of trade side. Meteora material detection instead measures the price range
+  crossed inside the current Swap from its emitted start/end bin IDs and the
+  Pair bin step. The minimum amount remains a separate admission gate.
+- When one Meteora invocation emits both legacy `Swap` and richer `Swap2Evt`,
+  ingestion keeps `Swap2Evt` for that invocation. Distinct swaps in the same
+  transaction remain distinct observations.
 - A Pump-triggered event fixes its Pump pool and gives the bounded materializer
   the Token's compatible Meteora pool set. Pair and reserve accounts are read
   first, reserve-ineligible pools are excluded at pool scope, and only the selected

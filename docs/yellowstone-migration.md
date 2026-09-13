@@ -335,8 +335,8 @@ the Program's quote/profit authority off-chain.
 ### Post-G4 bounded warm-route materialization
 
 ADR-036 implements the reviewed scale correction. Cold start now stops after a
-compact cross-DEX relationship join. Checkpoint schema 5 stores that directory,
-including the target token's Meteora X/Y orientation,
+compact cross-DEX relationship join. Checkpoint schema 6 stores that directory,
+including the target token's Meteora X/Y orientation and bin step,
 Pump global state, and the committed slot; it omits mint owners, reserves,
 complete pair state, `BinArray`/bitmap accounts, and rolling metrics. Yellowstone
 observation proceeds independently while a bounded, concurrent materializer

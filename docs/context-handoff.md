@@ -230,8 +230,8 @@ pool filter and exposed the cost of eagerly materializing every joined route.
 ADR-036 now separates the complete compact relationship universe from a bounded
 warm execution set. Token owners, complete Pump/Meteora state, reserve balances,
 and `BinArray`/bitmap coverage are loaded asynchronously only for warm routes;
-checkpoint schema 5 persists only the compact directory (including Meteora
-target-token X/Y orientation) and Pump global state.
+checkpoint schema 6 persists only the compact directory (including Meteora
+target-token X/Y orientation and bin step) and Pump global state.
 A Meteora pool whose two reserve balances are zero is excluded at pool scope,
 without excluding another viable pool for the same Token. Deterministic local
 tests, strict linting, subsequent read-only Yellowstone observations, bounded
@@ -241,7 +241,9 @@ coverage or publish partially materialized state.
 
 The default Material Event runtime now separates bounded event-detector state
 from the retained historical candidate statistics. It keeps successful-event
-deduplication and the immediately preceding same-pool trade baseline for detecting a material move,
+deduplication. Pump retains the immediately preceding same-pool trade baseline;
+Meteora uses the current Swap's emitted start/end bin range and Pair bin step,
+and prefers `Swap2Evt` over duplicate legacy `Swap` output from the same invocation,
 but does not require an opposite-venue trade or use cross-venue trade freshness,
 notional or observed-gap admission. It also does not allocate the
 10-second/60-second activity and Opportunity windows, wait for rolling warm-up,

@@ -24,6 +24,7 @@ pub struct MarketUniverse {
     pump_targets: HashMap<Address, Address>,
     meteora_targets: HashMap<Address, Address>,
     meteora_target_is_x: HashMap<Address, bool>,
+    meteora_bin_steps: HashMap<Address, u16>,
 }
 
 impl MarketUniverse {
@@ -60,6 +61,7 @@ impl MarketUniverse {
                         pair.address,
                         target,
                         pair.token_x_mint == target,
+                        pair.bin_step,
                     );
                 }
             }
@@ -86,17 +88,24 @@ impl MarketUniverse {
         }
     }
 
-    pub fn insert_meteora(&mut self, pair: Address, target: Address) {
-        self.insert_meteora_with_side(pair, target, true);
+    pub fn insert_meteora(&mut self, pair: Address, target: Address, bin_step: u16) {
+        self.insert_meteora_with_side(pair, target, true, bin_step);
     }
 
-    pub fn insert_meteora_with_side(&mut self, pair: Address, target: Address, target_is_x: bool) {
+    pub fn insert_meteora_with_side(
+        &mut self,
+        pair: Address,
+        target: Address,
+        target_is_x: bool,
+        bin_step: u16,
+    ) {
         if let Some(previous) = self.meteora_targets.insert(pair, target) {
             if previous != target {
                 self.remove_meteora_from_target(pair, previous);
             }
         }
         self.meteora_target_is_x.insert(pair, target_is_x);
+        self.meteora_bin_steps.insert(pair, bin_step);
         let entry = self
             .tokens
             .entry(target)
@@ -120,6 +129,14 @@ impl MarketUniverse {
     #[must_use]
     pub fn meteora_target_is_x(&self, pair: Address) -> Option<bool> {
         self.meteora_target_is_x.get(&pair).copied()
+    }
+
+    #[must_use]
+    pub fn meteora_bin_step(&self, pair: Address) -> Option<u16> {
+        self.meteora_bin_steps
+            .get(&pair)
+            .copied()
+            .filter(|step| *step > 0)
     }
 
     #[must_use]
@@ -167,6 +184,11 @@ impl MarketUniverse {
     }
 
     #[must_use]
+    /// Rebuilds the compact Meteora directory.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the private relationship maps are internally inconsistent.
     pub fn meteora_directory(&self) -> Vec<MeteoraPairDirectorySnapshot> {
         let wsol = wsol_address();
         let mut values: Vec<_> = self
@@ -182,6 +204,10 @@ impl MarketUniverse {
                     address: *address,
                     token_x_mint: if target_is_x { *target } else { wsol },
                     token_y_mint: if target_is_x { wsol } else { *target },
+                    bin_step: *self
+                        .meteora_bin_steps
+                        .get(address)
+                        .expect("Meteora directory entry must retain its bin step"),
                 }
             })
             .collect();
@@ -210,6 +236,7 @@ impl MarketUniverse {
             entry.meteora_pairs.retain(|address| *address != pair);
         }
         self.meteora_target_is_x.remove(&pair);
+        self.meteora_bin_steps.remove(&pair);
     }
 }
 
@@ -262,6 +289,7 @@ mod tests {
             address: address(3),
             token_x_mint: wsol,
             token_y_mint: address(10),
+            bin_step: 100,
         }];
         let universe = MarketUniverse::from_directories(&pumps, &pairs, wsol);
         assert_eq!(universe.len(), 1);
@@ -276,8 +304,8 @@ mod tests {
     fn one_token_retains_multiple_pool_references() {
         let mut universe = MarketUniverse::default();
         universe.insert_pump(address(1), address(9));
-        universe.insert_meteora(address(2), address(9));
-        universe.insert_meteora(address(3), address(9));
+        universe.insert_meteora(address(2), address(9), 100);
+        universe.insert_meteora(address(3), address(9), 100);
         let entry = universe.entry(address(9)).unwrap();
         assert_eq!(entry.meteora_pairs.len(), 2);
         assert_eq!(universe.target_for_pool(address(3)), Some(address(9)));
@@ -298,12 +326,15 @@ mod tests {
                 address: pair,
                 token_x_mint: wsol,
                 token_y_mint: target,
+                bin_step: 100,
             }],
             wsol,
         );
         assert_eq!(universe.meteora_target_is_x(pair), Some(false));
+        assert_eq!(universe.meteora_bin_step(pair), Some(100));
         let persisted = universe.meteora_directory();
         assert_eq!(persisted[0].token_x_mint, wsol);
         assert_eq!(persisted[0].token_y_mint, target);
+        assert_eq!(persisted[0].bin_step, 100);
     }
 }

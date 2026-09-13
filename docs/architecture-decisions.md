@@ -1096,10 +1096,11 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   gates, anchors one structural route, and performs bounded on-demand execution
   account materialization. It does not require a fresh opposite trade or an
   observed cross-pool profit proxy.
-- Decision: price movement is measured against the immediately preceding
-  successful trade in the same pool. Buy and sell observations share one
-  baseline; baseline age, trade-side, and notional-ratio comparison are not V1
-  gates. These observations select a volatile regime only. The Program remains
+- Decision (Meteora clause superseded by ADR-056): Pump price movement is
+  measured against the immediately preceding successful trade in the same pool.
+  Buy and sell observations share one baseline; baseline age, trade-side, and
+  notional-ratio comparison are not V1 gates. These observations select a
+  volatile regime only. The Program remains
   the sole executable quote, direction, complete-fill, coverage, and profit
   authority for every burst attempt.
 - Decision: Executor owns exactly one active burst and one pending activation.
@@ -1239,6 +1240,34 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   skipping and resumption, unrelated/stale revision rejection, event-slot
   materialization fencing, and bounded lease expiry. External simulation and
   live smoke remain separately authorized gates.
+
+## ADR-056: Derive Meteora material movement from the executed bin range
+
+- Status: accepted
+- Supersedes: ADR-052 only for Meteora material-move measurement. Pump retains
+  its preceding same-pool user-effective trade baseline.
+- Decision: the Meteora adapter preserves the pinned event's start/end bin IDs
+  and fee provenance. Searcher derives direction-neutral material movement from
+  the price range crossed by the current Swap using the Pair's bin step. It does
+  not compare fee-bearing user input/output averages from opposite directions,
+  because that can convert the same pool price plus fees into a false move.
+- Decision: when one concrete Meteora invocation emits both legacy `Swap` and
+  richer `Swap2Evt`, ingestion retains `Swap2Evt`. Normalization is scoped to
+  the invocation, not the transaction or pool, so two real swaps remain two
+  observations. Legacy `Swap` remains a fallback when no matching `Swap2Evt`
+  exists.
+- Decision: compact Pair-directory state now includes bin step. Checkpoint
+  schema 6 persists both target X/Y orientation and bin step; older checkpoints
+  fail closed and rebuild from the public snapshot. No BinArray, bitmap, quote,
+  direction, execution contract, or on-chain Program behavior moves off-chain.
+- Rationale: a public regression pair of opposite-direction swaps stayed within
+  one bin while the old fee-bearing average-price comparison reported a large
+  move. The emitted bin range represents the pool-price path of each concrete
+  swap and excludes this fee-direction artifact.
+- Verification: decoder tests cover both pinned event layouts and fee fields;
+  normalization tests cover Swap2 preference and two distinct calls in one
+  transaction; material-event tests cover direction-neutral bin math and the
+  one-bin public regression, which now produces zero movement and no signal.
 
 ## Decision update rule
 

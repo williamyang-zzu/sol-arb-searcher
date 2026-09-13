@@ -860,6 +860,7 @@ mod tests {
             address: Address::new([6; 32]),
             token_x_mint: target,
             token_y_mint: wsol,
+            bin_step: 100,
         };
         let plan = build_bootstrap_plan(&[pump_pool], &[directory_pair]);
         assert_eq!(plan.target_mints, vec![target]);

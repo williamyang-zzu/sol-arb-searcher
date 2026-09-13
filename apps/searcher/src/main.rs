@@ -26,7 +26,10 @@ use sol_arb_searcher::{
     ingestion::{
         ChainEvent, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan, WssRealtimeSource,
     },
-    material_event::{MaterialEventDetector, MaterialSignal, MaterialTradeSide, SelectionMode},
+    material_event::{
+        MaterialEventDetector, MaterialSignal, MaterialTradeSide, MeteoraMaterialContext,
+        SelectionMode,
+    },
     materializer::{
         self, MaterializationFailureClass, MaterializationOutcome, MaterializationScope,
         MaterializedRoute,
@@ -749,6 +752,12 @@ async fn main() -> Result<()> {
                     registry.observe_slot(swap.slot());
                     let material_observation = swap.clone();
                     let meteora_target_is_x = registry.meteora_target_is_x(swap.pool());
+                    let meteora_material_context = meteora_target_is_x
+                        .zip(registry.meteora_bin_step(swap.pool()))
+                        .map(|(target_is_x, bin_step)| MeteoraMaterialContext {
+                            target_is_x,
+                            bin_step,
+                        });
                     match registry.observe_swap(swap) {
                         SwapObservationResult::Mapped(target) => {
                             if is_pump {
@@ -765,7 +774,7 @@ async fn main() -> Result<()> {
                                 let evaluation = material_runtime.detector.evaluate(
                                     target,
                                     &material_observation,
-                                    meteora_target_is_x,
+                                    meteora_material_context,
                                     unix_ms()?,
                                     config.material_event,
                                 );

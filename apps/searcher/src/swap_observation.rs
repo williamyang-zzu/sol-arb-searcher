@@ -1,6 +1,6 @@
 //! Normalizes successful protocol swap events without performing off-chain quotes.
 
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 use anyhow::{Context, Result};
 use arb_contracts::Address;
@@ -63,10 +63,16 @@ impl std::error::Error for EventDecodeFailure {
 }
 
 fn classify_meteora_payload_shape(data: &[u8]) -> EventPayloadShape {
-    if data.get(..8) != Some(meteora::SWAP2_EVENT_DISCRIMINATOR.as_slice()) {
-        return EventPayloadShape::Other;
-    }
-    match data.len().cmp(&meteora::SWAP2_EVENT_LEN) {
+    let expected_len = match data.get(..8) {
+        Some(discriminator) if discriminator == meteora::SWAP_EVENT_DISCRIMINATOR => {
+            meteora::SWAP_EVENT_LEN
+        }
+        Some(discriminator) if discriminator == meteora::SWAP2_EVENT_DISCRIMINATOR => {
+            meteora::SWAP2_EVENT_LEN
+        }
+        _ => return EventPayloadShape::Other,
+    };
+    match data.len().cmp(&expected_len) {
         std::cmp::Ordering::Equal => EventPayloadShape::PinnedExact,
         std::cmp::Ordering::Greater => EventPayloadShape::AppendOnlyExtended,
         std::cmp::Ordering::Less => EventPayloadShape::Truncated,
@@ -118,9 +124,19 @@ pub enum SwapObservation {
         ingress_observed_at: Instant,
         id: SwapEventId,
         pool: Address,
+        kind: meteora::MeteoraSwapKind,
+        start_bin_id: i32,
+        end_bin_id: i32,
         swap_for_y: bool,
         consumed_amount_in: u64,
         amount_out: u64,
+        fee_bps: u128,
+        mm_fee: u64,
+        protocol_fee: u64,
+        limit_order_fee: u64,
+        host_fee: u64,
+        fees_on_input: Option<bool>,
+        fees_on_token_x: Option<bool>,
     },
 }
 
@@ -174,12 +190,14 @@ pub fn decode_successful_swap_logs(
     signature: &str,
     logs: &[String],
 ) -> Result<Vec<SwapObservation>> {
-    let mut stack: Vec<InvokedProgram> = Vec::new();
+    let mut stack: Vec<(InvokedProgram, u64)> = Vec::new();
     let mut observations = Vec::new();
+    let mut next_call_scope = 0_u64;
     let mut event_ordinal = 0_u32;
     for line in logs {
         if let Some(program) = invoked_program(line) {
-            stack.push(program);
+            stack.push((program, next_call_scope));
+            next_call_scope = next_call_scope.saturating_add(1);
             continue;
         }
         if is_program_exit(line) {
@@ -189,7 +207,7 @@ pub fn decode_successful_swap_logs(
         let Some(encoded) = line.strip_prefix("Program data: ") else {
             continue;
         };
-        let Some(InvokedProgram::Known(program)) = stack.last().copied() else {
+        let Some((InvokedProgram::Known(program), call_scope)) = stack.last().copied() else {
             continue;
         };
         if program != pump::program_id() && program != meteora::program_id() {
@@ -224,20 +242,43 @@ pub fn decode_successful_swap_logs(
                             ingress_observed_at,
                             id,
                             pool: event.lb_pair,
+                            kind: event.kind,
+                            start_bin_id: event.start_bin_id,
+                            end_bin_id: event.end_bin_id,
                             swap_for_y: event.swap_for_y,
                             consumed_amount_in: event.consumed_amount_in()?,
                             amount_out: event.amount_out,
+                            fee_bps: event.fee_bps,
+                            mm_fee: event.mm_fee,
+                            protocol_fee: event.protocol_fee,
+                            limit_order_fee: event.limit_order_fee,
+                            host_fee: event.host_fee,
+                            fees_on_input: event.fees_on_input,
+                            fees_on_token_x: event.fees_on_token_x,
                         },
                     )
                 })
                 .transpose()?
         };
         if let Some(observation) = observation {
-            observations.push(observation);
+            let event_scope = (!observation.is_pump()).then(|| {
+                stack
+                    .iter()
+                    .rev()
+                    .filter_map(|(frame, scope)| match frame {
+                        InvokedProgram::Known(frame_program) if *frame_program == program => {
+                            Some(*scope)
+                        }
+                        _ => None,
+                    })
+                    .nth(1)
+                    .unwrap_or(call_scope)
+            });
+            observations.push((event_scope, observation));
             event_ordinal = event_ordinal.saturating_add(1);
         }
     }
-    Ok(observations)
+    Ok(prefer_meteora_swap2_per_call(observations))
 }
 
 /// Decodes one pinned protocol Anchor self-CPI event instruction.
@@ -285,14 +326,61 @@ pub fn decode_swap_cpi_event(
                     ingress_observed_at,
                     id,
                     pool: event.lb_pair,
+                    kind: event.kind,
+                    start_bin_id: event.start_bin_id,
+                    end_bin_id: event.end_bin_id,
                     swap_for_y: event.swap_for_y,
                     consumed_amount_in: event.consumed_amount_in()?,
                     amount_out: event.amount_out,
+                    fee_bps: event.fee_bps,
+                    mm_fee: event.mm_fee,
+                    protocol_fee: event.protocol_fee,
+                    limit_order_fee: event.limit_order_fee,
+                    host_fee: event.host_fee,
+                    fees_on_input: event.fees_on_input,
+                    fees_on_token_x: event.fees_on_token_x,
                 })
             })
             .transpose();
     }
     Ok(None)
+}
+
+/// Keeps one Meteora swap observation per concrete invocation when both the
+/// legacy `Swap` event and the richer `Swap2Evt` describe that invocation.
+/// Pump observations and unscoped Meteora observations are never coalesced.
+pub(crate) fn prefer_meteora_swap2_per_call(
+    observations: Vec<(Option<u64>, SwapObservation)>,
+) -> Vec<SwapObservation> {
+    let mut output = Vec::with_capacity(observations.len());
+    let mut scoped_meteora: HashMap<u64, usize> = HashMap::new();
+    for (scope, observation) in observations {
+        let SwapObservation::Meteora { kind, .. } = &observation else {
+            output.push(observation);
+            continue;
+        };
+        let Some(scope) = scope else {
+            output.push(observation);
+            continue;
+        };
+        let Some(existing_index) = scoped_meteora.get(&scope).copied() else {
+            scoped_meteora.insert(scope, output.len());
+            output.push(observation);
+            continue;
+        };
+        let existing_kind = match &output[existing_index] {
+            SwapObservation::Meteora { kind, .. } => *kind,
+            SwapObservation::Pump { .. } => unreachable!("scope indexes only Meteora events"),
+        };
+        match (existing_kind, *kind) {
+            (meteora::MeteoraSwapKind::Swap, meteora::MeteoraSwapKind::Swap2) => {
+                output[existing_index] = observation;
+            }
+            (meteora::MeteoraSwapKind::Swap2, meteora::MeteoraSwapKind::Swap) => {}
+            _ => output.push(observation),
+        }
+    }
+    output
 }
 
 fn invoked_program(line: &str) -> Option<InvokedProgram> {
@@ -334,6 +422,36 @@ mod tests {
         format!("Program data: {}", STANDARD.encode(data))
     }
 
+    fn meteora_event(kind: meteora::MeteoraSwapKind, pool: Address) -> String {
+        let (mut data, discriminator) = match kind {
+            meteora::MeteoraSwapKind::Swap => (
+                vec![0; meteora::SWAP_EVENT_LEN],
+                meteora::SWAP_EVENT_DISCRIMINATOR,
+            ),
+            meteora::MeteoraSwapKind::Swap2 => (
+                vec![0; meteora::SWAP2_EVENT_LEN],
+                meteora::SWAP2_EVENT_DISCRIMINATOR,
+            ),
+        };
+        data[..8].copy_from_slice(&discriminator);
+        data[8..40].copy_from_slice(&pool.to_bytes());
+        data[72..76].copy_from_slice(&(-351_i32).to_le_bytes());
+        data[76..80].copy_from_slice(&(-351_i32).to_le_bytes());
+        match kind {
+            meteora::MeteoraSwapKind::Swap => {
+                data[80..88].copy_from_slice(&10_u64.to_le_bytes());
+                data[88..96].copy_from_slice(&9_u64.to_le_bytes());
+                data[96] = 1;
+            }
+            meteora::MeteoraSwapKind::Swap2 => {
+                data[80] = 1;
+                data[97..105].copy_from_slice(&10_u64.to_le_bytes());
+                data[113..121].copy_from_slice(&9_u64.to_le_bytes());
+            }
+        }
+        format!("Program data: {}", STANDARD.encode(data))
+    }
+
     #[test]
     fn preserves_multiple_events_for_the_same_pool() {
         let now = Instant::now();
@@ -357,6 +475,87 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn log_fallback_prefers_swap2_within_one_meteora_invocation() {
+        let now = Instant::now();
+        let pool = address(9);
+        let logs = vec![
+            format!("Program {} invoke [1]", meteora::program_id()),
+            format!("Program {} invoke [2]", meteora::program_id()),
+            meteora_event(meteora::MeteoraSwapKind::Swap, pool),
+            format!("Program {} success", meteora::program_id()),
+            format!("Program {} invoke [2]", meteora::program_id()),
+            meteora_event(meteora::MeteoraSwapKind::Swap2, pool),
+            format!("Program {} success", meteora::program_id()),
+            format!("Program {} success", meteora::program_id()),
+        ];
+        let observations = decode_successful_swap_logs(42, 7, now, "signature", &logs).unwrap();
+        assert_eq!(observations.len(), 1);
+        assert!(matches!(
+            observations[0],
+            SwapObservation::Meteora {
+                kind: meteora::MeteoraSwapKind::Swap2,
+                start_bin_id: -351,
+                end_bin_id: -351,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn normalization_preserves_distinct_meteora_invocations() {
+        let now = Instant::now();
+        let pool = address(9);
+        let mut observations = Vec::new();
+        for scope in 1..=2_u64 {
+            for (ordinal, kind) in [
+                meteora::MeteoraSwapKind::Swap,
+                meteora::MeteoraSwapKind::Swap2,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                observations.push((
+                    Some(scope),
+                    SwapObservation::Meteora {
+                        slot: 42,
+                        ingress_observed_at: now,
+                        id: SwapEventId {
+                            signature: "signature".to_owned(),
+                            transaction_index: 7,
+                            event_ordinal: u32::try_from(scope * 2)
+                                .unwrap()
+                                .saturating_add(u32::try_from(ordinal).unwrap()),
+                        },
+                        pool,
+                        kind,
+                        start_bin_id: -351,
+                        end_bin_id: -351,
+                        swap_for_y: true,
+                        consumed_amount_in: 10,
+                        amount_out: 9,
+                        fee_bps: 0,
+                        mm_fee: 0,
+                        protocol_fee: 0,
+                        limit_order_fee: 0,
+                        host_fee: 0,
+                        fees_on_input: Some(true),
+                        fees_on_token_x: Some(true),
+                    },
+                ));
+            }
+        }
+        let normalized = prefer_meteora_swap2_per_call(observations);
+        assert_eq!(normalized.len(), 2);
+        assert!(normalized.iter().all(|event| matches!(
+            event,
+            SwapObservation::Meteora {
+                kind: meteora::MeteoraSwapKind::Swap2,
+                ..
+            }
+        )));
     }
 
     #[test]

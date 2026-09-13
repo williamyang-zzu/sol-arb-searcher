@@ -17,11 +17,11 @@ use tokio::sync::mpsc;
 
 use crate::rpc::ReconciliationSnapshot;
 
-// Schema 5 persists the compact market directory including the target token's
-// X/Y side in each Meteora pair. Execution-level accounts are
+// Schema 6 persists the compact market directory including the target token's
+// X/Y side and bin step in each Meteora pair. Execution-level accounts are
 // short-lived materializer output and must never expand the checkpoint with
 // every route's BinArrays, bitmap, reserves, or mint owner.
-const CHECKPOINT_SCHEMA_VERSION: u32 = 5;
+const CHECKPOINT_SCHEMA_VERSION: u32 = 6;
 const MAX_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CHECKPOINT_UNCOMPRESSED_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_DIRECTORY_ENTRIES: usize = 500_000;
@@ -154,10 +154,9 @@ fn validate_checkpoint_data(data: &CheckpointData) -> Result<()> {
     }
     let wsol = wsol_address();
     if data.pump_pools.iter().any(|pool| pool.quote_mint != wsol)
-        || data
-            .meteora_pairs
-            .iter()
-            .any(|pair| pair.token_x_mint != wsol && pair.token_y_mint != wsol)
+        || data.meteora_pairs.iter().any(|pair| {
+            pair.bin_step == 0 || (pair.token_x_mint != wsol && pair.token_y_mint != wsol)
+        })
     {
         anyhow::bail!("checkpoint directory contains a non-WSOL market");
     }
@@ -197,6 +196,8 @@ struct PersistedPumpPool {
 struct PersistedMeteoraPair {
     address: Address,
     target_mint: Address,
+    target_is_x: bool,
+    bin_step: u16,
 }
 
 impl PersistedCheckpoint {
@@ -226,6 +227,8 @@ impl PersistedCheckpoint {
                     target_for_pair(&pair).map(|target_mint| PersistedMeteoraPair {
                         address: pair.address,
                         target_mint,
+                        target_is_x: pair.token_x_mint == target_mint,
+                        bin_step: pair.bin_step,
                     })
                 })
                 .collect(),
@@ -262,8 +265,17 @@ impl PersistedCheckpoint {
                 .into_iter()
                 .map(|pair| meteora::MeteoraPairDirectorySnapshot {
                     address: pair.address,
-                    token_x_mint: pair.target_mint,
-                    token_y_mint: wsol,
+                    token_x_mint: if pair.target_is_x {
+                        pair.target_mint
+                    } else {
+                        wsol
+                    },
+                    token_y_mint: if pair.target_is_x {
+                        wsol
+                    } else {
+                        pair.target_mint
+                    },
+                    bin_step: pair.bin_step,
                 })
                 .collect(),
         };
@@ -600,6 +612,7 @@ mod tests {
                 address: address(3),
                 token_x_mint: target,
                 token_y_mint: wsol,
+                bin_step: 100,
             }],
         }
     }
@@ -617,6 +630,7 @@ mod tests {
         };
         assert_eq!(loaded.pump_pools.len(), 1);
         assert_eq!(loaded.meteora_pairs.len(), 1);
+        assert_eq!(loaded.meteora_pairs[0].bin_step, 100);
         let _ = tokio::fs::remove_file(path).await;
     }
 
@@ -628,11 +642,19 @@ mod tests {
     }
 
     #[test]
-    fn schema_five_is_compact_and_drops_execution_accounts() {
+    fn rejects_meteora_directory_without_bin_step() {
+        let mut invalid = data();
+        invalid.meteora_pairs[0].bin_step = 0;
+        assert!(validate_checkpoint_data(&invalid).is_err());
+    }
+
+    #[test]
+    fn schema_six_is_compact_and_preserves_meteora_bin_step() {
         let persisted = PersistedCheckpoint::from_data(data()).unwrap();
-        assert_eq!(persisted.schema_version, 5);
+        assert_eq!(persisted.schema_version, 6);
         assert_eq!(persisted.pump_pools.len(), 1);
         assert_eq!(persisted.meteora_pairs.len(), 1);
+        assert_eq!(persisted.meteora_pairs[0].bin_step, 100);
     }
 
     #[test]

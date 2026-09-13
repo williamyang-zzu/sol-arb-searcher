@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 
 use crate::swap_observation::{SwapEventId, SwapObservation};
 
+const BASIS_POINTS: u128 = 10_000;
+const METEORA_PRICE_SCALE: u128 = 1_u128 << 64;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectionMode {
     MaterialEvent,
@@ -31,6 +34,12 @@ impl FromStr for SelectionMode {
 pub struct MaterialEventPolicy {
     pub minimum_quote_lamports: u64,
     pub minimum_price_move_bps: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MeteoraMaterialContext {
+    pub target_is_x: bool,
+    pub bin_step: u16,
 }
 
 impl MaterialEventPolicy {
@@ -105,22 +114,21 @@ pub struct MaterialEventEvaluation {
 impl MaterialEventDetector {
     /// Observes one universe-mapped successful Swap and returns a material signal.
     ///
-    /// The baseline is updated even when the event does not trigger. Both
-    /// venues use the successful Swap's user-effective WSOL-per-token price.
-    /// V1 deliberately compares the immediately preceding trade for the pool
-    /// without side, age, or notional-comparability gates.
+    /// Pump keeps the immediately preceding user-effective trade baseline.
+    /// Meteora measures the price range crossed inside the current swap from
+    /// its emitted start/end bin IDs, so input fees cannot create a false move.
     pub fn observe(
         &mut self,
         target_mint: Address,
         observation: &SwapObservation,
-        meteora_target_is_x: Option<bool>,
+        meteora_context: Option<MeteoraMaterialContext>,
         observed_at_unix_ms: u64,
         policy: MaterialEventPolicy,
     ) -> Option<MaterialSignal> {
         self.evaluate(
             target_mint,
             observation,
-            meteora_target_is_x,
+            meteora_context,
             observed_at_unix_ms,
             policy,
         )
@@ -131,25 +139,34 @@ impl MaterialEventDetector {
         &mut self,
         target_mint: Address,
         observation: &SwapObservation,
-        meteora_target_is_x: Option<bool>,
+        meteora_context: Option<MeteoraMaterialContext>,
         observed_at_unix_ms: u64,
         policy: MaterialEventPolicy,
     ) -> MaterialEventEvaluation {
         debug_assert!(policy.is_valid());
-        let Some(event) = normalized_event(observation, meteora_target_is_x) else {
+        let Some(event) = normalized_event(observation, meteora_context) else {
             return MaterialEventEvaluation::default();
         };
         let amount_pass = event.quote_lamports >= policy.minimum_quote_lamports;
-        let key = BaselineKey {
-            pool: observation.pool(),
+        let price_move_bps = match event.movement {
+            MaterialMovement::PreviousTrade(price) => {
+                let key = BaselineKey {
+                    pool: observation.pool(),
+                };
+                let Some(previous) = self.baselines.insert(key, Baseline { price }) else {
+                    return MaterialEventEvaluation {
+                        amount_pass,
+                        ..MaterialEventEvaluation::default()
+                    };
+                };
+                relative_movement_bps(previous.price, price)
+            }
+            MaterialMovement::MeteoraBinRange {
+                start_bin_id,
+                end_bin_id,
+                bin_step,
+            } => meteora_bin_movement_bps(start_bin_id, end_bin_id, bin_step),
         };
-        let Some(previous) = self.baselines.insert(key, Baseline { price: event.price }) else {
-            return MaterialEventEvaluation {
-                amount_pass,
-                ..MaterialEventEvaluation::default()
-            };
-        };
-        let price_move_bps = relative_movement_bps(previous.price, event.price);
         let price_move_pass = price_move_bps >= policy.minimum_price_move_bps;
         let signal = (amount_pass && price_move_pass).then(|| MaterialSignal {
             trigger_id: trigger_id(target_mint, observation.pool(), event.id),
@@ -181,12 +198,22 @@ struct NormalizedEvent<'a> {
     venue: TriggerVenue,
     side: MaterialTradeSide,
     quote_lamports: u64,
-    price: RationalPrice,
+    movement: MaterialMovement,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MaterialMovement {
+    PreviousTrade(RationalPrice),
+    MeteoraBinRange {
+        start_bin_id: i32,
+        end_bin_id: i32,
+        bin_step: u16,
+    },
 }
 
 fn normalized_event(
     observation: &SwapObservation,
-    meteora_target_is_x: Option<bool>,
+    meteora_context: Option<MeteoraMaterialContext>,
 ) -> Option<NormalizedEvent<'_>> {
     match observation {
         SwapObservation::Pump {
@@ -203,33 +230,63 @@ fn normalized_event(
                 PumpSwapKind::Sell => MaterialTradeSide::Sell,
             },
             quote_lamports: *quote_amount,
-            price: RationalPrice::new(*quote_amount, *base_amount)?,
+            movement: MaterialMovement::PreviousTrade(RationalPrice::new(
+                *quote_amount,
+                *base_amount,
+            )?),
         }),
         SwapObservation::Meteora {
             id,
+            start_bin_id,
+            end_bin_id,
             swap_for_y,
             consumed_amount_in,
             amount_out,
             ..
         } => {
-            let target_is_x = meteora_target_is_x?;
-            let (side, quote_atoms, base_atoms) = match (*swap_for_y, target_is_x) {
-                (true, true) | (false, false) => {
-                    (MaterialTradeSide::Sell, *amount_out, *consumed_amount_in)
-                }
-                (true, false) | (false, true) => {
-                    (MaterialTradeSide::Buy, *consumed_amount_in, *amount_out)
-                }
+            let context = meteora_context?;
+            let (side, quote_atoms) = match (*swap_for_y, context.target_is_x) {
+                (true, true) | (false, false) => (MaterialTradeSide::Sell, *amount_out),
+                (true, false) | (false, true) => (MaterialTradeSide::Buy, *consumed_amount_in),
             };
             Some(NormalizedEvent {
                 id,
                 venue: TriggerVenue::Meteora,
                 side,
                 quote_lamports: quote_atoms,
-                price: RationalPrice::new(quote_atoms, base_atoms)?,
+                movement: MaterialMovement::MeteoraBinRange {
+                    start_bin_id: *start_bin_id,
+                    end_bin_id: *end_bin_id,
+                    bin_step: context.bin_step,
+                },
             })
         }
     }
+}
+
+fn meteora_bin_movement_bps(start_bin_id: i32, end_bin_id: i32, bin_step: u16) -> u32 {
+    if bin_step == 0 || start_bin_id == end_bin_id {
+        return 0;
+    }
+    let steps = (i64::from(end_bin_id) - i64::from(start_bin_id)).unsigned_abs();
+    let base = BASIS_POINTS + u128::from(bin_step);
+    let maximum_ratio = METEORA_PRICE_SCALE
+        .saturating_add(METEORA_PRICE_SCALE.saturating_mul(u128::from(u32::MAX)) / BASIS_POINTS);
+    let mut ratio = METEORA_PRICE_SCALE;
+    for _ in 0..steps {
+        let Some(product) = ratio.checked_mul(base) else {
+            return u32::MAX;
+        };
+        ratio = product / BASIS_POINTS;
+        if ratio >= maximum_ratio {
+            return u32::MAX;
+        }
+    }
+    let bps = ratio
+        .saturating_sub(METEORA_PRICE_SCALE)
+        .saturating_mul(BASIS_POINTS)
+        / METEORA_PRICE_SCALE;
+    u32::try_from(bps).unwrap_or(u32::MAX)
 }
 
 fn trigger_id(target: Address, pool: Address, id: &SwapEventId) -> TriggerId {
@@ -298,6 +355,8 @@ mod tests {
         swap_for_y: bool,
         amount_in: u64,
         amount_out: u64,
+        start_bin_id: i32,
+        end_bin_id: i32,
     ) -> SwapObservation {
         SwapObservation::Meteora {
             slot: 200 + u64::from(ordinal),
@@ -308,9 +367,26 @@ mod tests {
                 event_ordinal: ordinal,
             },
             pool: Address::new([3; 32]),
+            kind: arb_protocol_adapters::meteora::MeteoraSwapKind::Swap2,
+            start_bin_id,
+            end_bin_id,
             swap_for_y,
             consumed_amount_in: amount_in,
             amount_out,
+            fee_bps: 0,
+            mm_fee: 0,
+            protocol_fee: 0,
+            limit_order_fee: 0,
+            host_fee: 0,
+            fees_on_input: Some(true),
+            fees_on_token_x: Some(true),
+        }
+    }
+
+    fn meteora_context(bin_step: u16) -> MeteoraMaterialContext {
+        MeteoraMaterialContext {
+            target_is_x: true,
+            bin_step,
         }
     }
 
@@ -382,53 +458,68 @@ mod tests {
     }
 
     #[test]
-    fn meteora_buy_and_sell_share_one_wsol_per_token_baseline() {
+    fn meteora_uses_current_swap_bin_range_instead_of_prior_trade_price() {
         let now = Instant::now();
         let target = Address::new([1; 32]);
         let mut detector = MaterialEventDetector::default();
+        let weak = detector.evaluate(
+            target,
+            &meteora(now, 1, true, 100, 100, -351, -345),
+            Some(meteora_context(100)),
+            1,
+            policy(),
+        );
+        assert!(weak.amount_pass);
+        assert_eq!(meteora_bin_movement_bps(-351, -345, 100), 615);
+        assert!(!weak.price_move_pass);
 
-        assert!(detector
+        let strong = detector
             .observe(
                 target,
-                &meteora(now, 1, true, 100, 100),
-                Some(true),
-                1,
-                policy()
-            )
-            .is_none());
-        let sell = detector
-            .observe(
-                target,
-                &meteora(now, 2, true, 100, 108),
-                Some(true),
+                &meteora(now, 2, false, 100, 100, -351, -344),
+                Some(meteora_context(100)),
                 2,
                 policy(),
             )
             .unwrap();
-        assert_eq!(sell.trigger_venue, TriggerVenue::Meteora);
-        assert_eq!(sell.price_move_bps, 800);
+        assert_eq!(strong.trigger_venue, TriggerVenue::Meteora);
+        assert_eq!(strong.price_move_bps, 721);
+    }
 
-        let buy_after_sell = detector
-            .observe(
-                target,
-                &meteora(now, 3, false, 100, 100),
-                Some(true),
-                3,
-                policy(),
-            )
-            .unwrap();
-        assert_eq!(buy_after_sell.price_move_bps, 800);
-        let buy = detector
-            .observe(
-                target,
-                &meteora(now, 4, false, 108, 100),
-                Some(true),
-                4,
-                policy(),
-            )
-            .unwrap();
-        assert_eq!(buy.trigger_venue, TriggerVenue::Meteora);
-        assert_eq!(buy.price_move_bps, 800);
+    #[test]
+    fn real_fee_direction_regression_does_not_create_a_material_move() {
+        let now = Instant::now();
+        let target = Address::new([1; 32]);
+        let mut detector = MaterialEventDetector::default();
+        let prior = detector.evaluate(
+            target,
+            &meteora(now, 1, false, 3_679_055_574, 115_262_598_650, -351, -351),
+            Some(meteora_context(100)),
+            1,
+            policy(),
+        );
+        let trigger = detector.evaluate(
+            target,
+            &meteora(now, 2, true, 89_529_684_249, 2_596_059_943, -351, -351),
+            Some(meteora_context(100)),
+            2,
+            policy(),
+        );
+        assert!(prior.amount_pass);
+        assert!(trigger.amount_pass);
+        assert!(!prior.price_move_pass);
+        assert!(!trigger.price_move_pass);
+        assert!(prior.signal.is_none());
+        assert!(trigger.signal.is_none());
+    }
+
+    #[test]
+    fn meteora_bin_movement_is_direction_neutral() {
+        assert_eq!(
+            meteora_bin_movement_bps(-351, -344, 100),
+            meteora_bin_movement_bps(-344, -351, 100)
+        );
+        assert_eq!(meteora_bin_movement_bps(-351, -351, 100), 0);
     }
 
     #[test]

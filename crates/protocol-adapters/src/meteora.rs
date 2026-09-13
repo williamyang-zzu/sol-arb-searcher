@@ -13,6 +13,8 @@ pub const BIN_ARRAY_DISCRIMINATOR: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181]
 pub const BITMAP_EXTENSION_DISCRIMINATOR: [u8; 8] = [80, 111, 124, 113, 55, 237, 18, 5];
 pub const SWAP_EVENT_DISCRIMINATOR: [u8; 8] = [81, 108, 227, 190, 205, 208, 10, 196];
 pub const SWAP2_EVENT_DISCRIMINATOR: [u8; 8] = [46, 116, 82, 215, 148, 27, 84, 77];
+/// Full Borsh length of the legacy `Swap` type in the pinned Meteora IDL.
+pub const SWAP_EVENT_LEN: usize = 137;
 /// Full Borsh length of the `Swap2Evt` type in the pinned Meteora IDL.
 pub const SWAP2_EVENT_LEN: usize = 155;
 pub const LB_PAIR_PREFIX_LEN: usize = 712;
@@ -159,6 +161,7 @@ pub struct MeteoraPairDirectorySnapshot {
     pub address: Address,
     pub token_x_mint: Address,
     pub token_y_mint: Address,
+    pub bin_step: u16,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -190,6 +193,8 @@ pub enum MeteoraSwapKind {
 pub struct MeteoraSwapEvent {
     pub kind: MeteoraSwapKind,
     pub lb_pair: Address,
+    pub start_bin_id: i32,
+    pub end_bin_id: i32,
     /// `true` means token X was exchanged for token Y.
     pub swap_for_y: bool,
     /// Input actually transferred out by the user for the executed swap.
@@ -198,6 +203,17 @@ pub struct MeteoraSwapEvent {
     pub amount_left: u64,
     /// Amount transferred out by the protocol event.
     pub amount_out: u64,
+    /// Fee rate emitted by the pinned event, in Meteora's event representation.
+    pub fee_bps: u128,
+    /// Legacy `Swap.fee`, or `Swap2Evt.mm_fee` for Swap2.
+    pub mm_fee: u64,
+    pub protocol_fee: u64,
+    /// Swap2 limit-order fee. Legacy Swap events report zero.
+    pub limit_order_fee: u64,
+    pub host_fee: u64,
+    /// Swap2 fee-placement flags. Legacy Swap events do not expose them.
+    pub fees_on_input: Option<bool>,
+    pub fees_on_token_x: Option<bool>,
 }
 
 impl MeteoraSwapEvent {
@@ -227,23 +243,57 @@ impl MeteoraSwapEvent {
 ///
 /// Returns [`MeteoraDecodeError::DataTooShort`] when a matching event is truncated.
 pub fn parse_swap_event(data: &[u8]) -> Result<Option<MeteoraSwapEvent>, MeteoraDecodeError> {
-    let (kind, swap_for_y_offset, amount_in_offset, amount_left_offset, amount_out_offset) =
-        match data.get(..8) {
-            Some(discriminator) if discriminator == SWAP_EVENT_DISCRIMINATOR => {
-                (MeteoraSwapKind::Swap, 96, 80, None, 88)
-            }
-            Some(discriminator) if discriminator == SWAP2_EVENT_DISCRIMINATOR => {
-                (MeteoraSwapKind::Swap2, 80, 97, Some(105), 113)
-            }
-            _ => return Ok(None),
-        };
+    let kind = match data.get(..8) {
+        Some(discriminator) if discriminator == SWAP_EVENT_DISCRIMINATOR => MeteoraSwapKind::Swap,
+        Some(discriminator) if discriminator == SWAP2_EVENT_DISCRIMINATOR => MeteoraSwapKind::Swap2,
+        _ => return Ok(None),
+    };
+    let (
+        swap_for_y_offset,
+        amount_in_offset,
+        amount_left_offset,
+        amount_out_offset,
+        fee_bps_offset,
+        mm_fee_offset,
+        protocol_fee_offset,
+        limit_order_fee_offset,
+        host_fee_offset,
+        fee_flags_offsets,
+    ) = match kind {
+        MeteoraSwapKind::Swap => (96, 80, None, 88, 113, 97, 105, None, 129, None),
+        MeteoraSwapKind::Swap2 => (
+            80,
+            97,
+            Some(105),
+            113,
+            81,
+            121,
+            129,
+            Some(137),
+            145,
+            Some((153, 154)),
+        ),
+    };
     let event = MeteoraSwapEvent {
         kind,
         lb_pair: read_address(data, 8)?,
+        start_bin_id: read_i32(data, 72)?,
+        end_bin_id: read_i32(data, 76)?,
         swap_for_y: read_bool(data, swap_for_y_offset)?,
         amount_in: read_u64(data, amount_in_offset)?,
         amount_left: amount_left_offset.map_or(Ok(0), |offset| read_u64(data, offset))?,
         amount_out: read_u64(data, amount_out_offset)?,
+        fee_bps: read_u128(data, fee_bps_offset)?,
+        mm_fee: read_u64(data, mm_fee_offset)?,
+        protocol_fee: read_u64(data, protocol_fee_offset)?,
+        limit_order_fee: limit_order_fee_offset.map_or(Ok(0), |offset| read_u64(data, offset))?,
+        host_fee: read_u64(data, host_fee_offset)?,
+        fees_on_input: fee_flags_offsets
+            .map(|(offset, _)| read_bool(data, offset))
+            .transpose()?,
+        fees_on_token_x: fee_flags_offsets
+            .map(|(_, offset)| read_bool(data, offset))
+            .transpose()?,
     };
     event.consumed_amount_in()?;
     Ok(Some(event))
@@ -301,6 +351,7 @@ pub fn parse_pair_directory(
         address: account.address,
         token_x_mint: read_address(&account.data, LB_PAIR_TOKEN_X_OFFSET)?,
         token_y_mint: read_address(&account.data, LB_PAIR_TOKEN_Y_OFFSET)?,
+        bin_step: read_u16(&account.data, BIN_STEP_OFFSET)?,
     })
 }
 
@@ -439,6 +490,15 @@ fn read_u64(data: &[u8], offset: usize) -> Result<u64, MeteoraDecodeError> {
     Ok(u64::from_le_bytes(value))
 }
 
+fn read_u128(data: &[u8], offset: usize) -> Result<u128, MeteoraDecodeError> {
+    let value = data
+        .get(offset..offset + 16)
+        .ok_or(MeteoraDecodeError::DataTooShort)?
+        .try_into()
+        .map_err(|_| MeteoraDecodeError::DataTooShort)?;
+    Ok(u128::from_le_bytes(value))
+}
+
 fn read_bool(data: &[u8], offset: usize) -> Result<bool, MeteoraDecodeError> {
     match data.get(offset).copied() {
         Some(0) => Ok(false),
@@ -514,6 +574,7 @@ mod tests {
     fn parses_short_pair_directory_prefix() {
         let mut data = vec![0; LB_PAIR_DIRECTORY_PREFIX_LEN];
         data[..8].copy_from_slice(&LB_PAIR_DISCRIMINATOR);
+        data[BIN_STEP_OFFSET..BIN_STEP_OFFSET + 2].copy_from_slice(&100_u16.to_le_bytes());
         data[LB_PAIR_TOKEN_X_OFFSET..LB_PAIR_TOKEN_X_OFFSET + 32].copy_from_slice(&[4; 32]);
         data[LB_PAIR_TOKEN_Y_OFFSET..LB_PAIR_TOKEN_Y_OFFSET + 32].copy_from_slice(&[5; 32]);
 
@@ -521,6 +582,7 @@ mod tests {
         assert_eq!(parsed.address, Address::new([9; 32]));
         assert_eq!(parsed.token_x_mint, Address::new([4; 32]));
         assert_eq!(parsed.token_y_mint, Address::new([5; 32]));
+        assert_eq!(parsed.bin_step, 100);
     }
 
     #[test]
@@ -547,35 +609,68 @@ mod tests {
 
     #[test]
     fn parses_both_swap_event_prefixes() {
-        let mut swap = vec![0; 97];
+        let mut swap = vec![0; SWAP_EVENT_LEN];
         swap[..8].copy_from_slice(&SWAP_EVENT_DISCRIMINATOR);
         swap[8..40].copy_from_slice(&[7; 32]);
+        swap[72..76].copy_from_slice(&(-351_i32).to_le_bytes());
+        swap[76..80].copy_from_slice(&(-350_i32).to_le_bytes());
         swap[80..88].copy_from_slice(&10_u64.to_le_bytes());
         swap[88..96].copy_from_slice(&9_u64.to_le_bytes());
         swap[96] = 1;
+        swap[97..105].copy_from_slice(&3_u64.to_le_bytes());
+        swap[105..113].copy_from_slice(&2_u64.to_le_bytes());
+        swap[113..129].copy_from_slice(&4_u128.to_le_bytes());
+        swap[129..137].copy_from_slice(&1_u64.to_le_bytes());
         assert_eq!(
             parse_swap_event(&swap).unwrap(),
             Some(MeteoraSwapEvent {
                 kind: MeteoraSwapKind::Swap,
                 lb_pair: Address::new([7; 32]),
+                start_bin_id: -351,
+                end_bin_id: -350,
                 swap_for_y: true,
                 amount_in: 10,
                 amount_left: 0,
                 amount_out: 9,
+                fee_bps: 4,
+                mm_fee: 3,
+                protocol_fee: 2,
+                limit_order_fee: 0,
+                host_fee: 1,
+                fees_on_input: None,
+                fees_on_token_x: None,
             })
         );
 
-        let mut swap2 = vec![0; 121];
+        let mut swap2 = vec![0; SWAP2_EVENT_LEN];
         swap2[..8].copy_from_slice(&SWAP2_EVENT_DISCRIMINATOR);
         swap2[8..40].copy_from_slice(&[8; 32]);
+        swap2[72..76].copy_from_slice(&(-352_i32).to_le_bytes());
+        swap2[76..80].copy_from_slice(&(-351_i32).to_le_bytes());
         swap2[80] = 0;
+        swap2[81..97].copy_from_slice(&5_u128.to_le_bytes());
         swap2[97..105].copy_from_slice(&10_u64.to_le_bytes());
         swap2[105..113].copy_from_slice(&2_u64.to_le_bytes());
         swap2[113..121].copy_from_slice(&7_u64.to_le_bytes());
+        swap2[121..129].copy_from_slice(&4_u64.to_le_bytes());
+        swap2[129..137].copy_from_slice(&3_u64.to_le_bytes());
+        swap2[137..145].copy_from_slice(&2_u64.to_le_bytes());
+        swap2[145..153].copy_from_slice(&1_u64.to_le_bytes());
+        swap2[153] = 1;
+        swap2[154] = 0;
         let parsed = parse_swap_event(&swap2).unwrap().unwrap();
         assert_eq!(parsed.kind, MeteoraSwapKind::Swap2);
         assert!(!parsed.swap_for_y);
         assert_eq!(parsed.consumed_amount_in(), Ok(10));
+        assert_eq!(parsed.start_bin_id, -352);
+        assert_eq!(parsed.end_bin_id, -351);
+        assert_eq!(parsed.fee_bps, 5);
+        assert_eq!(parsed.mm_fee, 4);
+        assert_eq!(parsed.protocol_fee, 3);
+        assert_eq!(parsed.limit_order_fee, 2);
+        assert_eq!(parsed.host_fee, 1);
+        assert_eq!(parsed.fees_on_input, Some(true));
+        assert_eq!(parsed.fees_on_token_x, Some(false));
     }
 
     #[test]
@@ -583,10 +678,19 @@ mod tests {
         let event = MeteoraSwapEvent {
             kind: MeteoraSwapKind::Swap2,
             lb_pair: Address::new([8; 32]),
+            start_bin_id: 1,
+            end_bin_id: 2,
             swap_for_y: false,
             amount_in: 10,
             amount_left: 11,
             amount_out: 1,
+            fee_bps: 0,
+            mm_fee: 0,
+            protocol_fee: 0,
+            limit_order_fee: 0,
+            host_fee: 0,
+            fees_on_input: Some(false),
+            fees_on_token_x: Some(false),
         };
         assert_eq!(event.consumed_amount_in(), Ok(10));
 

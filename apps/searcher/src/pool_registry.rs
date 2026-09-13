@@ -325,6 +325,11 @@ impl PoolRegistry {
         self.universe.meteora_target_is_x(pair)
     }
 
+    #[must_use]
+    pub fn meteora_bin_step(&self, pair: Address) -> Option<u16> {
+        self.universe.meteora_bin_step(pair)
+    }
+
     pub fn set_token_program(&mut self, mint: Address, program: Address) {
         if token::classify_owner(program).is_ok() {
             self.token_programs.insert(mint, program);
@@ -818,6 +823,7 @@ impl PoolRegistry {
                 snapshot.address,
                 target,
                 snapshot.token_x_mint == target,
+                snapshot.fee_parameters.bin_step,
             );
         }
         if let Ok(fee_rate) = snapshot.fee_parameters.total_rate() {
@@ -844,6 +850,7 @@ impl PoolRegistry {
                 snapshot.address,
                 target,
                 snapshot.token_x_mint == target,
+                snapshot.fee_parameters.bin_step,
             );
         }
         if let Ok(fee_rate) = snapshot.fee_parameters.total_rate() {
@@ -2057,7 +2064,7 @@ mod tests {
         let mut registry = normalized_replay_fixture_for_mode(false, SelectionMode::MaterialEvent);
         registry
             .universe
-            .insert_meteora_with_side(address(10), address(1), true);
+            .insert_meteora_with_side(address(10), address(1), true, 100);
         let now = Instant::now();
         assert!(registry.rolling_metrics.is_none());
         assert_eq!(
@@ -2141,9 +2148,19 @@ mod tests {
                     event_ordinal: 0,
                 },
                 pool: address(9),
+                kind: arb_protocol_adapters::meteora::MeteoraSwapKind::Swap2,
+                start_bin_id: 0,
+                end_bin_id: 0,
                 swap_for_y: true,
                 consumed_amount_in: 10,
                 amount_out: 11,
+                fee_bps: 0,
+                mm_fee: 0,
+                protocol_fee: 0,
+                limit_order_fee: 0,
+                host_fee: 0,
+                fees_on_input: Some(true),
+                fees_on_token_x: Some(true),
             }),
             SwapObservationResult::Mapped(address(1))
         );
@@ -2186,6 +2203,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // End-to-end ranking fixture is clearer as one scenario.
     fn warm_set_requires_cross_venue_opportunity_and_ranks_recent_activity() {
         let wsol = wsol_address();
         let first_target = address(40);
@@ -2209,11 +2227,13 @@ mod tests {
                 address: address(44),
                 token_x_mint: first_target,
                 token_y_mint: wsol,
+                bin_step: 100,
             },
             meteora::MeteoraPairDirectorySnapshot {
                 address: address(45),
                 token_x_mint: second_target,
                 token_y_mint: wsol,
+                bin_step: 100,
             },
         ];
         let now = Instant::now();
@@ -2249,9 +2269,19 @@ mod tests {
                     event_ordinal: ordinal,
                 },
                 pool: pair,
+                kind: arb_protocol_adapters::meteora::MeteoraSwapKind::Swap2,
+                start_bin_id: 0,
+                end_bin_id: 0,
                 swap_for_y: true,
                 consumed_amount_in: 10,
                 amount_out: 11,
+                fee_bps: 0,
+                mm_fee: 0,
+                protocol_fee: 0,
+                limit_order_fee: 0,
+                host_fee: 0,
+                fees_on_input: Some(true),
+                fees_on_token_x: Some(true),
             });
         }
         let evaluation = registry.evaluate_warm_routes(now, &BTreeSet::new(), 2);

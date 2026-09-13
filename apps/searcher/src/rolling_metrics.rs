@@ -114,6 +114,7 @@ impl RecentTradeBook {
                 swap_for_y,
                 consumed_amount_in,
                 amount_out,
+                ..
             } => {
                 let target_is_x = meteora_target_is_x?;
                 let (is_buy, quote_atoms, base_atoms) = match (*swap_for_y, target_is_x) {
@@ -490,6 +491,7 @@ impl RollingMetrics {
                 swap_for_y,
                 consumed_amount_in,
                 amount_out,
+                ..
             } => self
                 .meteora
                 .entry(pool)
@@ -709,9 +711,19 @@ mod tests {
                 ingress_observed_at: started,
                 id: id("a", 0),
                 pool,
+                kind: arb_protocol_adapters::meteora::MeteoraSwapKind::Swap2,
+                start_bin_id: 0,
+                end_bin_id: 0,
                 swap_for_y: true,
                 consumed_amount_in: 100,
                 amount_out: 10,
+                fee_bps: 0,
+                mm_fee: 0,
+                protocol_fee: 0,
+                limit_order_fee: 0,
+                host_fee: 0,
+                fees_on_input: Some(true),
+                fees_on_token_x: Some(true),
             },
             Some(false),
         );
@@ -725,9 +737,19 @@ mod tests {
                 ingress_observed_at: started,
                 id: id("b", 0),
                 pool,
+                kind: arb_protocol_adapters::meteora::MeteoraSwapKind::Swap2,
+                start_bin_id: 0,
+                end_bin_id: 0,
                 swap_for_y: false,
                 consumed_amount_in: 10,
                 amount_out: 99,
+                fee_bps: 0,
+                mm_fee: 0,
+                protocol_fee: 0,
+                limit_order_fee: 0,
+                host_fee: 0,
+                fees_on_input: Some(true),
+                fees_on_token_x: Some(true),
             },
             Some(false),
         );
