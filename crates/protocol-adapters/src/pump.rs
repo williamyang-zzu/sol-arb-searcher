@@ -30,8 +30,13 @@ const GLOBAL_BUYBACK_RECIPIENTS_OFFSET: usize = 643;
 const EVENT_POOL_BASE_RESERVES_OFFSET: usize = 8 + 5 * 8;
 const EVENT_POOL_QUOTE_RESERVES_OFFSET: usize = 8 + 6 * 8;
 const EVENT_BASE_AMOUNT_OFFSET: usize = 16;
+const EVENT_POOL_QUOTE_RESERVE_DELTA_OFFSET: usize = 8 + 12 * 8;
 const EVENT_USER_QUOTE_AMOUNT_OFFSET: usize = 8 + 13 * 8;
 const EVENT_POOL_OFFSET: usize = 8 + 14 * 8;
+const EVENT_AFTER_COIN_CREATOR_OFFSET: usize = EVENT_POOL_OFFSET + 7 * 32;
+const BUY_EVENT_IX_NAME_LENGTH_OFFSET: usize = EVENT_AFTER_COIN_CREATOR_OFFSET + 2 * 8 + 1 + 5 * 8;
+const SELL_EVENT_VIRTUAL_QUOTE_RESERVES_OFFSET: usize = EVENT_AFTER_COIN_CREATOR_OFFSET + 6 * 8;
+const BUY_EVENT_POST_IX_NAME_FIELDS_LEN: usize = 4 * 8;
 
 #[must_use]
 /// Returns the pinned `PumpSwap` Program address.
@@ -104,8 +109,15 @@ pub struct PumpSwapEvent {
     pub base_amount: u64,
     /// Actual user-side quote-token amount, inclusive of protocol-defined fees.
     pub quote_amount: u64,
+    /// Actual raw quote-vault reserve delta. For buys this is
+    /// `quote_amount_in_with_lp_fee`; for sells this is
+    /// `quote_amount_out_without_lp_fee`.
+    pub pool_quote_reserve_delta: u64,
     pub pool_base_token_reserves: u64,
     pub pool_quote_token_reserves: u64,
+    /// Appended signed pricing reserve. Older event envelopes that predate the
+    /// field remain decodable but cannot support reserve-range material moves.
+    pub virtual_quote_reserves: Option<i128>,
 }
 
 /// Decodes the prefix shared by the pinned Pump buy and sell events.
@@ -132,9 +144,46 @@ pub fn parse_swap_event(data: &[u8]) -> Result<Option<PumpSwapEvent>, PumpDecode
         pool: read_address(data, EVENT_POOL_OFFSET)?,
         base_amount: read_nonzero_u64(data, EVENT_BASE_AMOUNT_OFFSET)?,
         quote_amount: read_nonzero_u64(data, EVENT_USER_QUOTE_AMOUNT_OFFSET)?,
+        pool_quote_reserve_delta: read_nonzero_u64(data, EVENT_POOL_QUOTE_RESERVE_DELTA_OFFSET)?,
         pool_base_token_reserves,
         pool_quote_token_reserves,
+        virtual_quote_reserves: read_event_virtual_quote_reserves(data, kind)?,
     }))
+}
+
+fn read_event_virtual_quote_reserves(
+    data: &[u8],
+    kind: PumpSwapKind,
+) -> Result<Option<i128>, PumpDecodeError> {
+    let offset = match kind {
+        PumpSwapKind::Sell => SELL_EVENT_VIRTUAL_QUOTE_RESERVES_OFFSET,
+        PumpSwapKind::Buy => {
+            let Some(length_bytes) =
+                data.get(BUY_EVENT_IX_NAME_LENGTH_OFFSET..BUY_EVENT_IX_NAME_LENGTH_OFFSET + 4)
+            else {
+                return Ok(None);
+            };
+            let ix_name_len = usize::try_from(u32::from_le_bytes(
+                length_bytes
+                    .try_into()
+                    .map_err(|_| PumpDecodeError::DataTooShort)?,
+            ))
+            .map_err(|_| PumpDecodeError::DataTooShort)?;
+            BUY_EVENT_IX_NAME_LENGTH_OFFSET
+                .checked_add(4)
+                .and_then(|value| value.checked_add(ix_name_len))
+                .and_then(|value| value.checked_add(BUY_EVENT_POST_IX_NAME_FIELDS_LEN))
+                .ok_or(PumpDecodeError::DataTooShort)?
+        }
+    };
+    let Some(value) = data.get(offset..offset.saturating_add(16)) else {
+        return Ok(None);
+    };
+    Ok(Some(i128::from_le_bytes(
+        value
+            .try_into()
+            .map_err(|_| PumpDecodeError::DataTooShort)?,
+    )))
 }
 
 /// Decodes the pinned `PumpSwap` pool layout.
@@ -367,6 +416,8 @@ mod tests {
                 .copy_from_slice(&22_u64.to_le_bytes());
             data[EVENT_USER_QUOTE_AMOUNT_OFFSET..EVENT_USER_QUOTE_AMOUNT_OFFSET + 8]
                 .copy_from_slice(&33_u64.to_le_bytes());
+            data[EVENT_POOL_QUOTE_RESERVE_DELTA_OFFSET..EVENT_POOL_QUOTE_RESERVE_DELTA_OFFSET + 8]
+                .copy_from_slice(&31_u64.to_le_bytes());
             put_address(&mut data, EVENT_POOL_OFFSET, 7);
 
             let event = parse_swap_event(&data).unwrap().unwrap();
@@ -374,9 +425,63 @@ mod tests {
             assert_eq!(event.pool, Address::new([7; 32]));
             assert_eq!(event.base_amount, 44);
             assert_eq!(event.quote_amount, 33);
+            assert_eq!(event.pool_quote_reserve_delta, 31);
             assert_eq!(event.pool_base_token_reserves, 11);
             assert_eq!(event.pool_quote_token_reserves, 22);
+            assert_eq!(event.virtual_quote_reserves, None);
         }
+    }
+
+    #[test]
+    fn parses_sell_event_virtual_quote_reserves_extension() {
+        let mut data = vec![0; SELL_EVENT_VIRTUAL_QUOTE_RESERVES_OFFSET + 16];
+        data[..8].copy_from_slice(&SELL_EVENT_DISCRIMINATOR);
+        data[EVENT_BASE_AMOUNT_OFFSET..EVENT_BASE_AMOUNT_OFFSET + 8]
+            .copy_from_slice(&44_u64.to_le_bytes());
+        data[EVENT_POOL_BASE_RESERVES_OFFSET..EVENT_POOL_BASE_RESERVES_OFFSET + 8]
+            .copy_from_slice(&11_u64.to_le_bytes());
+        data[EVENT_POOL_QUOTE_RESERVES_OFFSET..EVENT_POOL_QUOTE_RESERVES_OFFSET + 8]
+            .copy_from_slice(&22_u64.to_le_bytes());
+        data[EVENT_POOL_QUOTE_RESERVE_DELTA_OFFSET..EVENT_POOL_QUOTE_RESERVE_DELTA_OFFSET + 8]
+            .copy_from_slice(&31_u64.to_le_bytes());
+        data[EVENT_USER_QUOTE_AMOUNT_OFFSET..EVENT_USER_QUOTE_AMOUNT_OFFSET + 8]
+            .copy_from_slice(&33_u64.to_le_bytes());
+        put_address(&mut data, EVENT_POOL_OFFSET, 7);
+        data[SELL_EVENT_VIRTUAL_QUOTE_RESERVES_OFFSET
+            ..SELL_EVENT_VIRTUAL_QUOTE_RESERVES_OFFSET + 16]
+            .copy_from_slice(&(-9_i128).to_le_bytes());
+
+        let event = parse_swap_event(&data).unwrap().unwrap();
+        assert_eq!(event.virtual_quote_reserves, Some(-9));
+    }
+
+    #[test]
+    fn parses_buy_event_virtual_quote_reserves_after_variable_ix_name() {
+        let ix_name = b"buy_exact_quote_in";
+        let virtual_offset =
+            BUY_EVENT_IX_NAME_LENGTH_OFFSET + 4 + ix_name.len() + BUY_EVENT_POST_IX_NAME_FIELDS_LEN;
+        let mut data = vec![0; virtual_offset + 16];
+        data[..8].copy_from_slice(&BUY_EVENT_DISCRIMINATOR);
+        data[EVENT_BASE_AMOUNT_OFFSET..EVENT_BASE_AMOUNT_OFFSET + 8]
+            .copy_from_slice(&44_u64.to_le_bytes());
+        data[EVENT_POOL_BASE_RESERVES_OFFSET..EVENT_POOL_BASE_RESERVES_OFFSET + 8]
+            .copy_from_slice(&11_u64.to_le_bytes());
+        data[EVENT_POOL_QUOTE_RESERVES_OFFSET..EVENT_POOL_QUOTE_RESERVES_OFFSET + 8]
+            .copy_from_slice(&22_u64.to_le_bytes());
+        data[EVENT_POOL_QUOTE_RESERVE_DELTA_OFFSET..EVENT_POOL_QUOTE_RESERVE_DELTA_OFFSET + 8]
+            .copy_from_slice(&31_u64.to_le_bytes());
+        data[EVENT_USER_QUOTE_AMOUNT_OFFSET..EVENT_USER_QUOTE_AMOUNT_OFFSET + 8]
+            .copy_from_slice(&33_u64.to_le_bytes());
+        put_address(&mut data, EVENT_POOL_OFFSET, 7);
+        data[BUY_EVENT_IX_NAME_LENGTH_OFFSET..BUY_EVENT_IX_NAME_LENGTH_OFFSET + 4]
+            .copy_from_slice(&(u32::try_from(ix_name.len()).unwrap()).to_le_bytes());
+        data[BUY_EVENT_IX_NAME_LENGTH_OFFSET + 4
+            ..BUY_EVENT_IX_NAME_LENGTH_OFFSET + 4 + ix_name.len()]
+            .copy_from_slice(ix_name);
+        data[virtual_offset..virtual_offset + 16].copy_from_slice(&99_i128.to_le_bytes());
+
+        let event = parse_swap_event(&data).unwrap().unwrap();
+        assert_eq!(event.virtual_quote_reserves, Some(99));
     }
 
     #[test]

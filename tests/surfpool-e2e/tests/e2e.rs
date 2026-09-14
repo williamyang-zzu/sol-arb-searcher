@@ -222,14 +222,14 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
         observed_slot,
         now,
         "surfpool-material-baseline",
-        1_000_000,
+        1_000,
     );
     let pump_trigger = deterministic_pump_observation(
         pump_pool,
         observed_slot,
         now + Duration::from_millis(1),
         "surfpool-material-trigger",
-        2_000_000,
+        50_000,
     );
 
     let mut detector = MaterialEventDetector::default();
@@ -333,8 +333,10 @@ fn deterministic_pump_observation(
         kind: pump::PumpSwapKind::Buy,
         base_amount: trade_base_amount,
         quote_amount: 100_000_000,
+        pool_quote_reserve_delta: trade_base_amount,
         pool_base_token_reserves: 1_000_000,
-        pool_quote_token_reserves: 1_000_000,
+        pool_quote_token_reserves: 1_000_000 + trade_base_amount,
+        virtual_quote_reserves: Some(0),
     }
 }
 

@@ -1096,7 +1096,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   gates, anchors one structural route, and performs bounded on-demand execution
   account materialization. It does not require a fresh opposite trade or an
   observed cross-pool profit proxy.
-- Decision (Meteora clause superseded by ADR-056): Pump price movement is
+- Decision (superseded by ADR-056 for Meteora and ADR-057 for Pump): Pump price movement is
   measured against the immediately preceding successful trade in the same pool.
   Buy and sell observations share one baseline; baseline age, trade-side, and
   notional-ratio comparison are not V1 gates. These observations select a
@@ -1124,7 +1124,7 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   compatibility mode. Default scheduling no longer depends on it. Event age and
   candidate snapshot expiry remain fail-closed because the strategy targets a
   newly entered high-volatility regime rather than indefinite target reuse.
-- Verification: unit tests cover AND admission, shared per-pool baselines,
+- Verification: the original unit tests covered AND admission and shared per-pool baselines;
   both venues, immediate/absolute burst scheduling, one-active/one-pending
   bounds, price-only replacement, margin-based preemption, termination reasons,
   unique attempt projection, and WSOL profit derivation. The existing Surfpool
@@ -1268,6 +1268,39 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   normalization tests cover Swap2 preference and two distinct calls in one
   transaction; material-event tests cover direction-neutral bin math and the
   one-bin public regression, which now produces zero movement and no signal.
+
+## ADR-057: Derive Pump material movement from one Swap's reserve transition
+
+- Status: accepted
+- Supersedes: ADR-052 only for Pump material-move measurement. Historical
+  rolling price/activity compatibility behavior is unchanged.
+- Decision: the Pump adapter preserves the event's user-side quote amount for
+  the independent material-size gate, and separately preserves the raw quote
+  vault delta plus the appended signed virtual quote reserve. Searcher
+  reconstructs the pre-swap raw base/quote reserves from the event's post-swap
+  reserves and side-specific pool delta, then compares the pre/post marginal
+  prices using `effective_quote = raw_quote + virtual_quote`.
+- Decision: Buy reconstruction adds `base_amount_out` to the post-swap base
+  reserve and subtracts `quote_amount_in_with_lp_fee` from the post-swap quote
+  reserve. Sell reconstruction subtracts `base_amount_in` from the post-swap
+  base reserve and adds `quote_amount_out_without_lp_fee` to the post-swap quote
+  reserve. The resulting movement is direction-neutral and belongs to one
+  concrete Swap; it never depends on another transaction's trade side, size,
+  fee schedule, or arrival time.
+- Decision: an older Pump event envelope without the appended virtual reserve,
+  a non-positive effective reserve, or any checked-arithmetic failure cannot
+  produce a material-move signal. No zero default is fabricated for an unknown
+  virtual reserve.
+- Rationale: comparing consecutive user-effective averages can turn the
+  buy/sell fee wedge into apparent pool movement. The reserve transition
+  measures the state actually presented to the next swap while retaining the
+  existing on-chain Program as quote and profit authority.
+- Verification: adapter tests cover the legacy prefix plus current Buy/Sell
+  virtual-reserve extensions, including the Buy event's variable-length
+  instruction name. Material-event tests cover a first-event trigger,
+  direction neutrality, non-zero virtual reserves, fee-wedge rejection,
+  independent amount/move gates, missing-extension fail-closed behavior, and
+  distinct trigger identities.
 
 ## Decision update rule
 

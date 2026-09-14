@@ -241,8 +241,9 @@ coverage or publish partially materialized state.
 
 The default Material Event runtime now separates bounded event-detector state
 from the retained historical candidate statistics. It keeps successful-event
-deduplication. Pump retains the immediately preceding same-pool trade baseline;
-Meteora uses the current Swap's emitted start/end bin range and Pair bin step,
+deduplication. Pump reconstructs the current Swap's pre/post effective reserve
+prices from its event-carried reserve transition; Meteora uses the current
+Swap's emitted start/end bin range and Pair bin step,
 and prefers `Swap2Evt` over duplicate legacy `Swap` output from the same invocation,
 but does not require an opposite-venue trade or use cross-venue trade freshness,
 notional or observed-gap admission. It also does not allocate the

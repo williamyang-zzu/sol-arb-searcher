@@ -1690,8 +1690,10 @@ mod tests {
             kind: PumpSwapKind::Buy,
             base_amount: 10,
             quote_amount: 10,
+            pool_quote_reserve_delta: 10,
             pool_base_token_reserves: 100,
             pool_quote_token_reserves: quote_reserve,
+            virtual_quote_reserves: Some(0),
         }
     }
 

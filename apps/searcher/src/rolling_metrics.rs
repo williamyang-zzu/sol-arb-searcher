@@ -87,6 +87,7 @@ impl RecentTradeBook {
                 quote_amount,
                 pool_base_token_reserves,
                 pool_quote_token_reserves,
+                ..
             } => {
                 if *pool_base_token_reserves == 0 || *pool_quote_token_reserves == 0 {
                     return None;
@@ -467,6 +468,7 @@ impl RollingMetrics {
                 quote_amount,
                 pool_base_token_reserves,
                 pool_quote_token_reserves,
+                ..
             } => self
                 .pump
                 .entry(pool)
@@ -624,8 +626,10 @@ mod tests {
             kind,
             base_amount: base,
             quote_amount: quote,
+            pool_quote_reserve_delta: quote,
             pool_base_token_reserves: 100,
             pool_quote_token_reserves: reserve_quote,
+            virtual_quote_reserves: Some(0),
         }
     }
 

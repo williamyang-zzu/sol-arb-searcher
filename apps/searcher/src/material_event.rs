@@ -1,6 +1,6 @@
 //! Detects short-lived material market events without quoting an executable swap.
 
-use std::{collections::HashMap, str::FromStr, time::Instant};
+use std::{str::FromStr, time::Instant};
 
 use anyhow::{bail, Result};
 use arb_contracts::{Address, TriggerId, TriggerVenue};
@@ -55,24 +55,14 @@ pub enum MaterialTradeSide {
     Sell,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct BaselineKey {
-    pool: Address,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Baseline {
-    price: RationalPrice,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RationalPrice {
-    quote_atoms: u64,
-    base_atoms: u64,
+    quote_atoms: u128,
+    base_atoms: u128,
 }
 
 impl RationalPrice {
-    const fn new(quote_atoms: u64, base_atoms: u64) -> Option<Self> {
+    const fn new(quote_atoms: u128, base_atoms: u128) -> Option<Self> {
         if quote_atoms == 0 || base_atoms == 0 {
             None
         } else {
@@ -101,7 +91,7 @@ pub struct MaterialSignal {
 
 #[derive(Default)]
 pub struct MaterialEventDetector {
-    baselines: HashMap<BaselineKey, Baseline>,
+    _stateless: (),
 }
 
 #[derive(Debug, Default)]
@@ -114,9 +104,10 @@ pub struct MaterialEventEvaluation {
 impl MaterialEventDetector {
     /// Observes one universe-mapped successful Swap and returns a material signal.
     ///
-    /// Pump keeps the immediately preceding user-effective trade baseline.
-    /// Meteora measures the price range crossed inside the current swap from
-    /// its emitted start/end bin IDs, so input fees cannot create a false move.
+    /// Pump reconstructs the pre/post effective reserve prices from the current
+    /// event. Meteora measures the price range crossed inside the current swap
+    /// from its emitted start/end bin IDs. Neither path compares fee-bearing
+    /// user averages from two separate trades.
     pub fn observe(
         &mut self,
         target_mint: Address,
@@ -149,18 +140,22 @@ impl MaterialEventDetector {
         };
         let amount_pass = event.quote_lamports >= policy.minimum_quote_lamports;
         let price_move_bps = match event.movement {
-            MaterialMovement::PreviousTrade(price) => {
-                let key = BaselineKey {
-                    pool: observation.pool(),
-                };
-                let Some(previous) = self.baselines.insert(key, Baseline { price }) else {
-                    return MaterialEventEvaluation {
-                        amount_pass,
-                        ..MaterialEventEvaluation::default()
-                    };
-                };
-                relative_movement_bps(previous.price, price)
-            }
+            MaterialMovement::PumpReserveRange {
+                kind,
+                base_amount,
+                pool_quote_reserve_delta,
+                post_base_reserve,
+                post_quote_reserve,
+                virtual_quote_reserves,
+            } => pump_reserve_movement_bps(
+                kind,
+                base_amount,
+                pool_quote_reserve_delta,
+                post_base_reserve,
+                post_quote_reserve,
+                virtual_quote_reserves,
+            )
+            .unwrap_or(0),
             MaterialMovement::MeteoraBinRange {
                 start_bin_id,
                 end_bin_id,
@@ -189,7 +184,8 @@ impl MaterialEventDetector {
     }
 
     pub fn clear(&mut self) {
-        self.baselines.clear();
+        // The detector is intentionally stateless: both venues derive material
+        // movement from one concrete Swap event.
     }
 }
 
@@ -203,7 +199,14 @@ struct NormalizedEvent<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MaterialMovement {
-    PreviousTrade(RationalPrice),
+    PumpReserveRange {
+        kind: PumpSwapKind,
+        base_amount: u64,
+        pool_quote_reserve_delta: u64,
+        post_base_reserve: u64,
+        post_quote_reserve: u64,
+        virtual_quote_reserves: Option<i128>,
+    },
     MeteoraBinRange {
         start_bin_id: i32,
         end_bin_id: i32,
@@ -221,6 +224,10 @@ fn normalized_event(
             kind,
             base_amount,
             quote_amount,
+            pool_quote_reserve_delta,
+            pool_base_token_reserves,
+            pool_quote_token_reserves,
+            virtual_quote_reserves,
             ..
         } => Some(NormalizedEvent {
             id,
@@ -230,10 +237,14 @@ fn normalized_event(
                 PumpSwapKind::Sell => MaterialTradeSide::Sell,
             },
             quote_lamports: *quote_amount,
-            movement: MaterialMovement::PreviousTrade(RationalPrice::new(
-                *quote_amount,
-                *base_amount,
-            )?),
+            movement: MaterialMovement::PumpReserveRange {
+                kind: *kind,
+                base_amount: *base_amount,
+                pool_quote_reserve_delta: *pool_quote_reserve_delta,
+                post_base_reserve: *pool_base_token_reserves,
+                post_quote_reserve: *pool_quote_token_reserves,
+                virtual_quote_reserves: *virtual_quote_reserves,
+            },
         }),
         SwapObservation::Meteora {
             id,
@@ -299,29 +310,57 @@ fn trigger_id(target: Address, pool: Address, id: &SwapEventId) -> TriggerId {
     TriggerId(hasher.finalize().into())
 }
 
-fn relative_movement_bps(left: RationalPrice, right: RationalPrice) -> u32 {
-    let left_cross = u128::from(left.quote_atoms).saturating_mul(u128::from(right.base_atoms));
-    let right_cross = u128::from(right.quote_atoms).saturating_mul(u128::from(left.base_atoms));
+fn pump_reserve_movement_bps(
+    kind: PumpSwapKind,
+    base_amount: u64,
+    pool_quote_reserve_delta: u64,
+    post_base_reserve: u64,
+    post_quote_reserve: u64,
+    virtual_quote_reserves: Option<i128>,
+) -> Option<u32> {
+    let virtual_quote_reserves = virtual_quote_reserves?;
+    let (pre_base_reserve, pre_quote_reserve) = match kind {
+        PumpSwapKind::Buy => (
+            post_base_reserve.checked_add(base_amount)?,
+            post_quote_reserve.checked_sub(pool_quote_reserve_delta)?,
+        ),
+        PumpSwapKind::Sell => (
+            post_base_reserve.checked_sub(base_amount)?,
+            post_quote_reserve.checked_add(pool_quote_reserve_delta)?,
+        ),
+    };
+    let pre_effective_quote = effective_quote_reserve(pre_quote_reserve, virtual_quote_reserves)?;
+    let post_effective_quote = effective_quote_reserve(post_quote_reserve, virtual_quote_reserves)?;
+    relative_movement_bps(
+        RationalPrice::new(pre_effective_quote, u128::from(pre_base_reserve))?,
+        RationalPrice::new(post_effective_quote, u128::from(post_base_reserve))?,
+    )
+}
+
+fn effective_quote_reserve(raw_quote_reserve: u64, virtual_quote_reserves: i128) -> Option<u128> {
+    let value = i128::from(raw_quote_reserve).checked_add(virtual_quote_reserves)?;
+    let value = u128::try_from(value).ok()?;
+    (value > 0).then_some(value)
+}
+
+fn relative_movement_bps(left: RationalPrice, right: RationalPrice) -> Option<u32> {
+    let left_cross = left.quote_atoms.checked_mul(right.base_atoms)?;
+    let right_cross = right.quote_atoms.checked_mul(left.base_atoms)?;
     let (higher, lower) = if left_cross >= right_cross {
         (left_cross, right_cross)
     } else {
         (right_cross, left_cross)
     };
     if lower == 0 {
-        return u32::MAX;
+        return None;
     }
-    let value = higher.saturating_sub(lower);
-    let bps = value
-        .saturating_mul(10_000)
-        .checked_div(lower)
-        .unwrap_or(u128::MAX);
-    u32::try_from(bps).unwrap_or(u32::MAX)
+    let value = higher.checked_sub(lower)?;
+    let bps = value.checked_mul(BASIS_POINTS)?.checked_div(lower)?;
+    Some(u32::try_from(bps).unwrap_or(u32::MAX))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn policy() -> MaterialEventPolicy {
@@ -331,7 +370,18 @@ mod tests {
         }
     }
 
-    fn pump(now: Instant, ordinal: u32, quote: u64, base: u64) -> SwapObservation {
+    #[allow(clippy::too_many_arguments)]
+    fn pump(
+        now: Instant,
+        ordinal: u32,
+        kind: PumpSwapKind,
+        user_quote: u64,
+        base_amount: u64,
+        pool_quote_reserve_delta: u64,
+        post_base_reserve: u64,
+        post_quote_reserve: u64,
+        virtual_quote_reserves: Option<i128>,
+    ) -> SwapObservation {
         SwapObservation::Pump {
             slot: 100 + u64::from(ordinal),
             ingress_observed_at: now,
@@ -341,11 +391,13 @@ mod tests {
                 event_ordinal: ordinal,
             },
             pool: Address::new([2; 32]),
-            kind: PumpSwapKind::Buy,
-            base_amount: base,
-            quote_amount: quote,
-            pool_base_token_reserves: 1_000,
-            pool_quote_token_reserves: 1_000,
+            kind,
+            base_amount,
+            quote_amount: user_quote,
+            pool_quote_reserve_delta,
+            pool_base_token_reserves: post_base_reserve,
+            pool_quote_token_reserves: post_quote_reserve,
+            virtual_quote_reserves,
         }
     }
 
@@ -391,52 +443,28 @@ mod tests {
     }
 
     #[test]
-    fn first_trade_establishes_baseline_and_large_followup_triggers() {
+    fn one_pump_buy_event_reconstructs_pre_and_post_prices() {
         let now = Instant::now();
         let mut detector = MaterialEventDetector::default();
-        assert!(detector
-            .observe(
-                Address::new([1; 32]),
-                &pump(now, 1, 50, 100),
-                None,
-                1,
-                policy()
-            )
-            .is_none());
         let signal = detector
             .observe(
                 Address::new([1; 32]),
-                &pump(now + Duration::from_millis(1), 2, 54, 100),
+                &pump(now, 1, PumpSwapKind::Buy, 50, 40, 40, 1_000, 1_040, Some(0)),
                 None,
-                2,
+                1,
                 policy(),
             )
             .unwrap();
         assert_eq!(signal.trigger_venue, TriggerVenue::Pump);
-        assert_eq!(signal.price_move_bps, 800);
+        assert_eq!(signal.price_move_bps, 816);
     }
 
     #[test]
-    fn compares_the_immediately_previous_trade_without_side_age_or_notional_gates() {
-        let now = Instant::now();
-        let target = Address::new([1; 32]);
-        let mut detector = MaterialEventDetector::default();
-        assert!(detector
-            .observe(target, &pump(now, 1, 50, 100), None, 1, policy())
-            .is_none());
-        assert!(detector
-            .observe(target, &pump(now, 2, 49, 90), None, 2, policy())
-            .is_none());
-        let signal = detector
-            .observe(
-                target,
-                &pump(now + std::time::Duration::from_secs(31), 3, 200, 300),
-                None,
-                3,
-                policy(),
-            )
-            .unwrap();
-        assert!(signal.price_move_bps >= 700);
+    fn pump_reserve_movement_is_direction_neutral_and_uses_virtual_reserves() {
+        let buy = pump_reserve_movement_bps(PumpSwapKind::Buy, 40, 40, 1_000, 940, Some(100));
+        let sell = pump_reserve_movement_bps(PumpSwapKind::Sell, 40, 40, 1_040, 900, Some(100));
+        assert_eq!(buy, Some(816));
+        assert_eq!(sell, Some(816));
     }
 
     #[test]
@@ -444,17 +472,82 @@ mod tests {
         let now = Instant::now();
         let target = Address::new([1; 32]);
         let mut detector = MaterialEventDetector::default();
-        detector.evaluate(target, &pump(now, 1, 50, 100), None, 1, policy());
-
-        let small = detector.evaluate(target, &pump(now, 2, 49, 90), None, 2, policy());
+        let small = detector.evaluate(
+            target,
+            &pump(now, 1, PumpSwapKind::Buy, 49, 40, 40, 1_000, 1_040, Some(0)),
+            None,
+            1,
+            policy(),
+        );
         assert!(!small.amount_pass);
         assert!(small.price_move_pass);
         assert!(small.signal.is_none());
 
-        let weak = detector.evaluate(target, &pump(now, 3, 50, 90), None, 3, policy());
+        let weak = detector.evaluate(
+            target,
+            &pump(now, 2, PumpSwapKind::Buy, 50, 10, 10, 1_000, 1_010, Some(0)),
+            None,
+            2,
+            policy(),
+        );
         assert!(weak.amount_pass);
         assert!(!weak.price_move_pass);
         assert!(weak.signal.is_none());
+    }
+
+    #[test]
+    fn pump_user_fee_wedge_does_not_become_material_movement() {
+        let now = Instant::now();
+        let target = Address::new([1; 32]);
+        let mut detector = MaterialEventDetector::default();
+        let buy = detector.evaluate(
+            target,
+            &pump(
+                now,
+                1,
+                PumpSwapKind::Buy,
+                10_000,
+                1,
+                1,
+                1_000_000,
+                1_000_001,
+                Some(0),
+            ),
+            None,
+            1,
+            policy(),
+        );
+        let sell = detector.evaluate(
+            target,
+            &pump(
+                now,
+                2,
+                PumpSwapKind::Sell,
+                50,
+                1,
+                1,
+                1_000_001,
+                1_000_000,
+                Some(0),
+            ),
+            None,
+            2,
+            policy(),
+        );
+        assert!(buy.amount_pass);
+        assert!(sell.amount_pass);
+        assert!(!buy.price_move_pass);
+        assert!(!sell.price_move_pass);
+        assert!(buy.signal.is_none());
+        assert!(sell.signal.is_none());
+    }
+
+    #[test]
+    fn pump_event_without_virtual_reserve_extension_fails_closed() {
+        assert_eq!(
+            pump_reserve_movement_bps(PumpSwapKind::Buy, 40, 40, 1_000, 1_040, None),
+            None
+        );
     }
 
     #[test]
@@ -527,12 +620,33 @@ mod tests {
         let now = Instant::now();
         let target = Address::new([1; 32]);
         let mut detector = MaterialEventDetector::default();
-        detector.observe(target, &pump(now, 1, 50, 100), None, 1, policy());
         let first = detector
-            .observe(target, &pump(now, 2, 54, 100), None, 2, policy())
+            .observe(
+                target,
+                &pump(now, 1, PumpSwapKind::Buy, 50, 40, 40, 1_000, 1_040, Some(0)),
+                None,
+                1,
+                policy(),
+            )
             .unwrap();
         let second = detector
-            .observe(target, &pump(now, 3, 59, 100), None, 3, policy())
+            .observe(
+                target,
+                &pump(
+                    now,
+                    2,
+                    PumpSwapKind::Sell,
+                    50,
+                    40,
+                    40,
+                    1_040,
+                    1_000,
+                    Some(0),
+                ),
+                None,
+                2,
+                policy(),
+            )
             .unwrap();
         assert_ne!(first.trigger_id, second.trigger_id);
     }

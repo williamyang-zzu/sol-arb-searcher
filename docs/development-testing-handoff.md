@@ -70,11 +70,12 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
   Meteora pool while comparing eligible Pump pools.
 - Cross-venue route admission does not require an opposite-venue trade, a fresh
   opposite-venue trade, comparable cross-venue notionals or an off-chain
-  observed-gap estimate. Pump material detection compares each successful trade
-  to the immediately preceding successful trade in the same pool, independent
-  of trade side. Meteora material detection instead measures the price range
-  crossed inside the current Swap from its emitted start/end bin IDs and the
-  Pair bin step. The minimum amount remains a separate admission gate.
+  observed-gap estimate. Pump material detection reconstructs the current
+  Swap's pre/post effective reserve prices from its post-swap reserves,
+  side-specific raw quote-vault delta and virtual quote reserve. Meteora
+  material detection measures the price range crossed inside the current Swap
+  from its emitted start/end bin IDs and the Pair bin step. Neither venue needs
+  a preceding trade, and the minimum amount remains a separate admission gate.
 - When one Meteora invocation emits both legacy `Swap` and richer `Swap2Evt`,
   ingestion keeps `Swap2Evt` for that invocation. Distinct swaps in the same
   transaction remain distinct observations.
@@ -227,8 +228,8 @@ off-chain adapter.
 ### Material Event or candidate change
 
 - Keep the default path direction-neutral and burst-bounded.
-- Test deduplication, immediately preceding per-pool price baseline,
-  material size/move gates, route mapping, activation expiry, one-active/
+- Test deduplication, single-event Pump reserve reconstruction, current-swap
+  Meteora bin movement, material size/move gates, route mapping, activation expiry, one-active/
   one-pending bounds, absolute cadence, preemption, and independent later events
   for the same mint.
 - Do not turn admission into the final quote or expose private parameter values

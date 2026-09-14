@@ -116,8 +116,10 @@ pub enum SwapObservation {
         kind: pump::PumpSwapKind,
         base_amount: u64,
         quote_amount: u64,
+        pool_quote_reserve_delta: u64,
         pool_base_token_reserves: u64,
         pool_quote_token_reserves: u64,
+        virtual_quote_reserves: Option<i128>,
     },
     Meteora {
         slot: u64,
@@ -230,8 +232,10 @@ pub fn decode_successful_swap_logs(
                 kind: event.kind,
                 base_amount: event.base_amount,
                 quote_amount: event.quote_amount,
+                pool_quote_reserve_delta: event.pool_quote_reserve_delta,
                 pool_base_token_reserves: event.pool_base_token_reserves,
                 pool_quote_token_reserves: event.pool_quote_token_reserves,
+                virtual_quote_reserves: event.virtual_quote_reserves,
             })
         } else {
             decode_meteora_event(&data, EventDecodeSource::ProgramDataLog)?
@@ -313,8 +317,10 @@ pub fn decode_swap_cpi_event(
                 kind: event.kind,
                 base_amount: event.base_amount,
                 quote_amount: event.quote_amount,
+                pool_quote_reserve_delta: event.pool_quote_reserve_delta,
                 pool_base_token_reserves: event.pool_base_token_reserves,
                 pool_quote_token_reserves: event.pool_quote_token_reserves,
+                virtual_quote_reserves: event.virtual_quote_reserves,
             }),
         );
     }
@@ -417,6 +423,7 @@ mod tests {
         data[16..24].copy_from_slice(&4_u64.to_le_bytes());
         data[8 + 5 * 8..8 + 6 * 8].copy_from_slice(&10_u64.to_le_bytes());
         data[8 + 6 * 8..8 + 7 * 8].copy_from_slice(&quote_reserves.to_le_bytes());
+        data[8 + 12 * 8..8 + 13 * 8].copy_from_slice(&2_u64.to_le_bytes());
         data[8 + 13 * 8..8 + 14 * 8].copy_from_slice(&3_u64.to_le_bytes());
         data[8 + 14 * 8..8 + 14 * 8 + 32].copy_from_slice(&pool.to_bytes());
         format!("Program data: {}", STANDARD.encode(data))
