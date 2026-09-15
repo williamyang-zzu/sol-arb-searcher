@@ -34,8 +34,8 @@ use crate::ingestion::{
     ChainEvent, ContinuityFailure, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan,
 };
 use crate::swap_observation::{
-    decode_successful_swap_logs, decode_swap_cpi_event, prefer_meteora_swap2_per_call,
-    EventDecodeFailure, SwapObservation, ANCHOR_EVENT_CPI_TAG,
+    decode_successful_swap_logs_isolated, decode_swap_cpi_event, prefer_meteora_swap2_per_call,
+    EventDecodeFailure, SwapDecodeBatch, SwapObservation, ANCHOR_EVENT_CPI_TAG,
 };
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -163,6 +163,12 @@ struct FailureDiagnostic {
     detail: &'static str,
     event_source: &'static str,
     payload_shape: &'static str,
+}
+
+#[derive(Debug, Default)]
+struct NormalizedTransaction {
+    observations: Vec<SwapObservation>,
+    rejected_events: Vec<FailureDiagnostic>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -452,9 +458,19 @@ impl YellowstoneSource {
                         }
                         Some(UpdateOneof::Transaction(transaction)) => {
                             let ingress_observed_at = Instant::now();
-                            for observation in normalize_transaction(&transaction, ingress_observed_at)
-                                .map_err(|error| staged(FailureStage::TransactionDecode, error))?
-                            {
+                            let normalized = normalize_transaction(&transaction, ingress_observed_at)
+                                .map_err(|error| staged(FailureStage::TransactionDecode, error))?;
+                            for diagnostic in normalized.rejected_events {
+                                tracing::warn!(
+                                    stage = diagnostic.stage.as_str(),
+                                    reason = diagnostic.reason.as_str(),
+                                    detail = diagnostic.detail,
+                                    event_source = diagnostic.event_source,
+                                    payload_shape = diagnostic.payload_shape,
+                                    "Yellowstone protocol event rejected without interrupting stream"
+                                );
+                            }
+                            for observation in normalized.observations {
                                 try_emit_swap(swaps, observation)
                                     .map_err(|error| staged(FailureStage::SwapQueue, error))?;
                             }
@@ -750,35 +766,44 @@ pub(crate) fn normalize_account(update: SubscribeUpdateAccount) -> Result<Accoun
 fn normalize_transaction(
     update: &SubscribeUpdateTransaction,
     ingress_observed_at: Instant,
-) -> Result<Vec<SwapObservation>> {
+) -> Result<NormalizedTransaction> {
     let info = update
         .transaction
         .as_ref()
         .ok_or_else(|| anyhow!("Yellowstone transaction update is missing transaction data"))?;
     let Some(meta) = info.meta.as_ref() else {
-        return Ok(Vec::new());
+        return Ok(NormalizedTransaction::default());
     };
     if meta.err.is_some() {
-        return Ok(Vec::new());
+        return Ok(NormalizedTransaction::default());
     }
     let signature = bs58::encode(&info.signature).into_string();
-    let log_observations = if meta.log_messages_none {
-        Vec::new()
+    let log_batch = if meta.log_messages_none {
+        SwapDecodeBatch::default()
     } else {
-        decode_successful_swap_logs(
+        decode_successful_swap_logs_isolated(
             update.slot,
             info.index,
             ingress_observed_at,
             &signature,
             &meta.log_messages,
-        )?
+        )
     };
+    let mut log_observations = log_batch.observations;
+    let mut rejected_events = log_batch
+        .rejected_events
+        .into_iter()
+        .map(diagnose_rejected_event)
+        .collect::<Vec<_>>();
     let Some(message) = info
         .transaction
         .as_ref()
         .and_then(|transaction| transaction.message.as_ref())
     else {
-        return Ok(log_observations);
+        return Ok(NormalizedTransaction {
+            observations: log_observations,
+            rejected_events,
+        });
     };
     let account_keys: Vec<&[u8]> = message
         .account_keys
@@ -824,7 +849,10 @@ fn normalize_transaction(
                 continue;
             };
             let program = Address::new(program_bytes);
-            if let Some(observation) = decode_swap_cpi_event(
+            let is_protocol_event = (program == pump::program_id()
+                || program == meteora::program_id())
+                && instruction.data.starts_with(&ANCHOR_EVENT_CPI_TAG);
+            match decode_swap_cpi_event(
                 update.slot,
                 info.index,
                 ingress_observed_at,
@@ -832,9 +860,17 @@ fn normalize_transaction(
                 event_ordinal,
                 program,
                 &instruction.data,
-            )? {
-                scoped_cpi_observations.push((parent_meteora_scope, observation));
-                event_ordinal = event_ordinal.saturating_add(1);
+            ) {
+                Ok(Some(observation)) => {
+                    scoped_cpi_observations.push((parent_meteora_scope, observation));
+                    event_ordinal = event_ordinal.saturating_add(1);
+                }
+                Ok(None) => {}
+                Err(error) if is_protocol_event => {
+                    rejected_events.push(diagnose_rejected_event(error));
+                    event_ordinal = event_ordinal.saturating_add(1);
+                }
+                Err(error) => return Err(error),
             }
             let own_scope = (program == meteora::program_id()
                 && !instruction.data.starts_with(&ANCHOR_EVENT_CPI_TAG))
@@ -852,14 +888,21 @@ fn normalize_transaction(
     // protocol-local fallback when no self-CPI event was delivered.
     let cpi_has_pump = cpi_observations.iter().any(SwapObservation::is_pump);
     let cpi_has_meteora = cpi_observations.iter().any(|event| !event.is_pump());
-    cpi_observations.extend(log_observations.into_iter().filter(|event| {
+    cpi_observations.extend(log_observations.drain(..).filter(|event| {
         if event.is_pump() {
             !cpi_has_pump
         } else {
             !cpi_has_meteora
         }
     }));
-    Ok(cpi_observations)
+    Ok(NormalizedTransaction {
+        observations: cpi_observations,
+        rejected_events,
+    })
+}
+
+fn diagnose_rejected_event(error: anyhow::Error) -> FailureDiagnostic {
+    diagnose_failure(&staged(FailureStage::TransactionDecode, error))
 }
 
 fn parse_address(bytes: &[u8], field: &str) -> Result<Address> {
@@ -1159,6 +1202,27 @@ mod tests {
         }
     }
 
+    fn pump_event_instruction(
+        pool: Address,
+        base_amount: u64,
+        stack_height: u32,
+    ) -> InnerInstruction {
+        let mut event = vec![0; 8 + 14 * 8 + 32];
+        event[..8].copy_from_slice(&pump::BUY_EVENT_DISCRIMINATOR);
+        event[16..24].copy_from_slice(&base_amount.to_le_bytes());
+        event[8 + 5 * 8..8 + 6 * 8].copy_from_slice(&10_u64.to_le_bytes());
+        event[8 + 6 * 8..8 + 7 * 8].copy_from_slice(&20_u64.to_le_bytes());
+        event[8 + 12 * 8..8 + 13 * 8].copy_from_slice(&2_u64.to_le_bytes());
+        event[8 + 13 * 8..8 + 14 * 8].copy_from_slice(&3_u64.to_le_bytes());
+        event[8 + 14 * 8..8 + 14 * 8 + 32].copy_from_slice(&pool.to_bytes());
+        InnerInstruction {
+            program_id_index: 1,
+            accounts: Vec::new(),
+            data: ANCHOR_EVENT_CPI_TAG.into_iter().chain(event).collect(),
+            stack_height: Some(stack_height),
+        }
+    }
+
     #[test]
     fn builds_pinned_static_subscription() {
         let request = subscription_request(None);
@@ -1351,10 +1415,11 @@ mod tests {
             }),
             slot: 99,
         };
-        let events = normalize_transaction(&update, Instant::now()).unwrap();
-        assert_eq!(events.len(), 1);
+        let normalized = normalize_transaction(&update, Instant::now()).unwrap();
+        assert!(normalized.rejected_events.is_empty());
+        assert_eq!(normalized.observations.len(), 1);
         assert!(matches!(
-            &events[0],
+            &normalized.observations[0],
             SwapObservation::Meteora { slot: 99, pool: observed, .. } if *observed == pool
         ));
     }
@@ -1412,11 +1477,12 @@ mod tests {
             }),
             slot: 99,
         };
-        let events = normalize_transaction(&update, Instant::now()).unwrap();
+        let normalized = normalize_transaction(&update, Instant::now()).unwrap();
         // The same Anchor event is present in logs and self-CPI, but is counted once.
-        assert_eq!(events.len(), 1);
+        assert!(normalized.rejected_events.is_empty());
+        assert_eq!(normalized.observations.len(), 1);
         assert!(matches!(
-            &events[0],
+            &normalized.observations[0],
             SwapObservation::Meteora { slot: 99, pool: observed, .. } if *observed == pool
         ));
     }
@@ -1468,9 +1534,10 @@ mod tests {
             }),
             slot: 99,
         };
-        let events = normalize_transaction(&update, Instant::now()).unwrap();
-        assert_eq!(events.len(), 2);
-        assert!(events.iter().all(|event| matches!(
+        let normalized = normalize_transaction(&update, Instant::now()).unwrap();
+        assert!(normalized.rejected_events.is_empty());
+        assert_eq!(normalized.observations.len(), 2);
+        assert!(normalized.observations.iter().all(|event| matches!(
             event,
             SwapObservation::Meteora {
                 kind: meteora::MeteoraSwapKind::Swap2,
@@ -1497,7 +1564,137 @@ mod tests {
         };
         assert!(normalize_transaction(&update, Instant::now())
             .unwrap()
+            .observations
             .is_empty());
+    }
+
+    #[test]
+    fn missing_transaction_structure_remains_fail_closed() {
+        let update = SubscribeUpdateTransaction {
+            transaction: None,
+            slot: 99,
+        };
+
+        assert!(normalize_transaction(&update, Instant::now()).is_err());
+    }
+
+    #[test]
+    fn malformed_pump_event_is_rejected_without_dropping_later_valid_event() {
+        let pool = Address::new([7; 32]);
+        let update = SubscribeUpdateTransaction {
+            transaction: Some(SubscribeUpdateTransactionInfo {
+                signature: vec![9; 64],
+                is_vote: false,
+                transaction: Some(Transaction {
+                    signatures: Vec::new(),
+                    message: Some(Message {
+                        header: None,
+                        account_keys: vec![Address::new([1; 32]).to_bytes().to_vec()],
+                        recent_blockhash: Vec::new(),
+                        instructions: vec![CompiledInstruction {
+                            program_id_index: 0,
+                            accounts: Vec::new(),
+                            data: Vec::new(),
+                        }],
+                        versioned: true,
+                        address_table_lookups: Vec::new(),
+                    }),
+                }),
+                meta: Some(TransactionStatusMeta {
+                    inner_instructions: vec![InnerInstructions {
+                        index: 0,
+                        instructions: vec![
+                            pump_event_instruction(pool, 0, 2),
+                            pump_event_instruction(pool, 4, 2),
+                        ],
+                    }],
+                    loaded_writable_addresses: vec![pump::program_id().to_bytes().to_vec()],
+                    ..TransactionStatusMeta::default()
+                }),
+                index: 0,
+            }),
+            slot: 99,
+        };
+
+        let normalized = normalize_transaction(&update, Instant::now()).unwrap();
+
+        assert_eq!(normalized.rejected_events.len(), 1);
+        assert_eq!(
+            normalized.rejected_events[0],
+            FailureDiagnostic {
+                stage: FailureStage::TransactionDecode,
+                reason: FailureReason::ProtocolDecode,
+                grpc_code: None,
+                detail: "pump_event_amounts",
+                event_source: "anchor_self_cpi",
+                payload_shape: "other",
+            }
+        );
+        assert_eq!(normalized.observations.len(), 1);
+        assert!(matches!(
+            &normalized.observations[0],
+            SwapObservation::Pump {
+                pool: observed,
+                id: crate::swap_observation::SwapEventId {
+                    event_ordinal: 1,
+                    ..
+                },
+                ..
+            } if *observed == pool
+        ));
+    }
+
+    #[test]
+    fn malformed_pump_self_cpi_retains_valid_log_fallback() {
+        let pool = Address::new([7; 32]);
+        let valid_event = pump_event_instruction(pool, 4, 2);
+        let encoded_log = base64::engine::general_purpose::STANDARD
+            .encode(&valid_event.data[ANCHOR_EVENT_CPI_TAG.len()..]);
+        let update = SubscribeUpdateTransaction {
+            transaction: Some(SubscribeUpdateTransactionInfo {
+                signature: vec![9; 64],
+                is_vote: false,
+                transaction: Some(Transaction {
+                    signatures: Vec::new(),
+                    message: Some(Message {
+                        header: None,
+                        account_keys: vec![Address::new([1; 32]).to_bytes().to_vec()],
+                        recent_blockhash: Vec::new(),
+                        instructions: vec![CompiledInstruction {
+                            program_id_index: 0,
+                            accounts: Vec::new(),
+                            data: Vec::new(),
+                        }],
+                        versioned: true,
+                        address_table_lookups: Vec::new(),
+                    }),
+                }),
+                meta: Some(TransactionStatusMeta {
+                    log_messages: vec![
+                        format!("Program {} invoke [1]", pump::program_id()),
+                        format!("Program data: {encoded_log}"),
+                        format!("Program {} success", pump::program_id()),
+                    ],
+                    inner_instructions: vec![InnerInstructions {
+                        index: 0,
+                        instructions: vec![pump_event_instruction(pool, 0, 2)],
+                    }],
+                    loaded_writable_addresses: vec![pump::program_id().to_bytes().to_vec()],
+                    ..TransactionStatusMeta::default()
+                }),
+                index: 0,
+            }),
+            slot: 99,
+        };
+
+        let normalized = normalize_transaction(&update, Instant::now()).unwrap();
+
+        assert_eq!(normalized.rejected_events.len(), 1);
+        assert_eq!(normalized.observations.len(), 1);
+        assert!(matches!(
+            &normalized.observations[0],
+            SwapObservation::Pump { pool: observed, .. } if *observed == pool
+        ));
     }
 
     #[test]

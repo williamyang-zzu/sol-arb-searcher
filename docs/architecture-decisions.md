@@ -1302,6 +1302,30 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   independent amount/move gates, missing-extension fail-closed behavior, and
   distinct trigger identities.
 
+## ADR-058: Isolate malformed protocol events from Yellowstone continuity
+
+- Status: accepted
+- Decision: Yellowstone decodes each Pump/Meteora Anchor event independently.
+  A malformed event payload is classified with redacted source/shape/detail
+  metadata, rejected locally, and cannot close or reconnect an otherwise healthy
+  Yellowstone stream. Other valid events in the same successful transaction are
+  preserved, including protocol-local log fallback when a self-CPI event is bad.
+- Decision: this tolerance is limited to a recognized protocol event boundary.
+  Missing transaction structure, malformed account updates, stream/transport
+  failure, subscription-control failure, dead slots, and bounded-queue overflow
+  retain their existing fail-closed continuity recovery behavior. The legacy WSS
+  strict log decoder also remains fail-closed.
+- Rationale: one successful mainnet transaction contained a Pump event whose
+  amounts violated the pinned decoder invariants. Propagating that local payload
+  error through `normalize_transaction` incorrectly converted one unusable event
+  into a full connection discontinuity, discarding unrelated valid observations
+  and forcing snapshot/replay recovery.
+- Verification: deterministic tests cover malformed Pump self-CPI followed by a
+  valid Pump event in the same transaction, the equivalent isolated log path,
+  stable event ordinals, redacted classification, and the unchanged strict log
+  path. Workspace tests, warnings-denied Clippy, formatting, and diff checks are
+  required before live observation.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

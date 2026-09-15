@@ -72,6 +72,10 @@ struct IngestionDiagnostics {
     token_owner_missing: u64,
     gaps: u64,
     pump_swaps_received: u64,
+    pump_buy_swaps_received: u64,
+    pump_sell_swaps_received: u64,
+    pump_virtual_reserve_present: u64,
+    pump_virtual_reserve_missing: u64,
     pump_swaps_mapped: u64,
     pump_swaps_unmapped: u64,
     pump_swaps_rejected: u64,
@@ -87,6 +91,9 @@ struct IngestionDiagnostics {
 struct MaterialDiagnostics {
     amount_pass: u64,
     price_move_pass: u64,
+    pump_movement_computed: u64,
+    pump_movement_unavailable: u64,
+    pump_max_movement_bps: u32,
     detected: u64,
     cross_venue_rejected: u64,
     enqueued: u64,
@@ -392,6 +399,10 @@ fn emit_material_route_selected(
 impl IngestionDiagnostics {
     fn reset_swap_funnel(&mut self) {
         self.pump_swaps_received = 0;
+        self.pump_buy_swaps_received = 0;
+        self.pump_sell_swaps_received = 0;
+        self.pump_virtual_reserve_present = 0;
+        self.pump_virtual_reserve_missing = 0;
         self.pump_swaps_mapped = 0;
         self.pump_swaps_unmapped = 0;
         self.pump_swaps_rejected = 0;
@@ -744,6 +755,32 @@ async fn main() -> Result<()> {
                 if is_pump {
                     ingestion_diagnostics.pump_swaps_received =
                         ingestion_diagnostics.pump_swaps_received.saturating_add(1);
+                    if let SwapObservation::Pump {
+                        kind,
+                        virtual_quote_reserves,
+                        ..
+                    } = &swap
+                    {
+                        match kind {
+                            arb_protocol_adapters::pump::PumpSwapKind::Buy => {
+                                ingestion_diagnostics.pump_buy_swaps_received = ingestion_diagnostics
+                                    .pump_buy_swaps_received
+                                    .saturating_add(1);
+                            }
+                            arb_protocol_adapters::pump::PumpSwapKind::Sell => {
+                                ingestion_diagnostics.pump_sell_swaps_received = ingestion_diagnostics
+                                    .pump_sell_swaps_received
+                                    .saturating_add(1);
+                            }
+                        }
+                        if virtual_quote_reserves.is_some() {
+                            ingestion_diagnostics.pump_virtual_reserve_present =
+                                ingestion_diagnostics.pump_virtual_reserve_present.saturating_add(1);
+                        } else {
+                            ingestion_diagnostics.pump_virtual_reserve_missing =
+                                ingestion_diagnostics.pump_virtual_reserve_missing.saturating_add(1);
+                        }
+                    }
                 } else {
                     ingestion_diagnostics.meteora_swaps_received =
                         ingestion_diagnostics.meteora_swaps_received.saturating_add(1);
@@ -778,6 +815,26 @@ async fn main() -> Result<()> {
                                     unix_ms()?,
                                     config.material_event,
                                 );
+                                if is_pump {
+                                    if let Some(movement_bps) = evaluation.price_move_bps {
+                                        material_runtime.diagnostics.pump_movement_computed =
+                                            material_runtime
+                                                .diagnostics
+                                                .pump_movement_computed
+                                                .saturating_add(1);
+                                        material_runtime.diagnostics.pump_max_movement_bps =
+                                            material_runtime
+                                                .diagnostics
+                                                .pump_max_movement_bps
+                                                .max(movement_bps);
+                                    } else {
+                                        material_runtime.diagnostics.pump_movement_unavailable =
+                                            material_runtime
+                                                .diagnostics
+                                                .pump_movement_unavailable
+                                                .saturating_add(1);
+                                    }
+                                }
                                 if evaluation.amount_pass {
                                     material_runtime.diagnostics.amount_pass = material_runtime
                                         .diagnostics
@@ -1464,6 +1521,13 @@ async fn main() -> Result<()> {
                     latest_slot = registry.latest_slot(),
                     pending_material_events = material_runtime.pending.len(),
                     material_events_detected = material_runtime.diagnostics.detected,
+                    pump_buy_swaps_received = ingestion_diagnostics.pump_buy_swaps_received,
+                    pump_sell_swaps_received = ingestion_diagnostics.pump_sell_swaps_received,
+                    pump_virtual_reserve_present = ingestion_diagnostics.pump_virtual_reserve_present,
+                    pump_virtual_reserve_missing = ingestion_diagnostics.pump_virtual_reserve_missing,
+                    pump_movement_computed = material_runtime.diagnostics.pump_movement_computed,
+                    pump_movement_unavailable = material_runtime.diagnostics.pump_movement_unavailable,
+                    pump_max_movement_bps = material_runtime.diagnostics.pump_max_movement_bps,
                     material_events_enqueued = material_runtime.diagnostics.enqueued,
                     material_events_coalesced = material_runtime.diagnostics.coalesced,
                     cross_venue_rejected = material_runtime.diagnostics.cross_venue_rejected,

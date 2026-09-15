@@ -97,6 +97,9 @@ pub struct MaterialEventDetector {
 #[derive(Debug, Default)]
 pub struct MaterialEventEvaluation {
     pub amount_pass: bool,
+    /// Price movement derived from this one event. `None` means the event did
+    /// not carry enough valid protocol state to reconstruct a movement.
+    pub price_move_bps: Option<u32>,
     pub price_move_pass: bool,
     pub signal: Option<MaterialSignal>,
 }
@@ -154,30 +157,35 @@ impl MaterialEventDetector {
                 post_base_reserve,
                 post_quote_reserve,
                 virtual_quote_reserves,
-            )
-            .unwrap_or(0),
+            ),
             MaterialMovement::MeteoraBinRange {
                 start_bin_id,
                 end_bin_id,
                 bin_step,
-            } => meteora_bin_movement_bps(start_bin_id, end_bin_id, bin_step),
+            } => Some(meteora_bin_movement_bps(start_bin_id, end_bin_id, bin_step)),
         };
-        let price_move_pass = price_move_bps >= policy.minimum_price_move_bps;
-        let signal = (amount_pass && price_move_pass).then(|| MaterialSignal {
-            trigger_id: trigger_id(target_mint, observation.pool(), event.id),
-            trigger_venue: event.venue,
-            target_mint,
-            trigger_pool: observation.pool(),
-            trigger_slot: observation.slot(),
-            observed_at: observation.ingress_observed_at(),
-            observed_at_unix_ms,
-            trigger_signature: event.id.signature.clone(),
-            trigger_trade_quote_lamports: event.quote_lamports,
-            trigger_trade_side: event.side,
-            price_move_bps,
-        });
+        let price_move_pass =
+            price_move_bps.is_some_and(|movement| movement >= policy.minimum_price_move_bps);
+        let signal = if amount_pass && price_move_pass {
+            price_move_bps.map(|movement| MaterialSignal {
+                trigger_id: trigger_id(target_mint, observation.pool(), event.id),
+                trigger_venue: event.venue,
+                target_mint,
+                trigger_pool: observation.pool(),
+                trigger_slot: observation.slot(),
+                observed_at: observation.ingress_observed_at(),
+                observed_at_unix_ms,
+                trigger_signature: event.id.signature.clone(),
+                trigger_trade_quote_lamports: event.quote_lamports,
+                trigger_trade_side: event.side,
+                price_move_bps: movement,
+            })
+        } else {
+            None
+        };
         MaterialEventEvaluation {
             amount_pass,
+            price_move_bps,
             price_move_pass,
             signal,
         }

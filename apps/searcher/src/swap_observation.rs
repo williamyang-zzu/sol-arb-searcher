@@ -92,6 +92,25 @@ fn decode_meteora_event(
     })
 }
 
+fn decode_pump_event(
+    data: &[u8],
+    source_kind: EventDecodeSource,
+) -> Result<Option<pump::PumpSwapEvent>> {
+    pump::parse_swap_event(data).map_err(|error| {
+        anyhow::Error::new(EventDecodeFailure {
+            source_kind,
+            payload_shape: EventPayloadShape::Other,
+            source: error.into(),
+        })
+    })
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SwapDecodeBatch {
+    pub(crate) observations: Vec<SwapObservation>,
+    pub(crate) rejected_events: Vec<anyhow::Error>,
+}
+
 #[derive(Clone, Copy)]
 enum InvokedProgram {
     Known(Address),
@@ -192,8 +211,33 @@ pub fn decode_successful_swap_logs(
     signature: &str,
     logs: &[String],
 ) -> Result<Vec<SwapObservation>> {
+    let mut batch = decode_successful_swap_logs_isolated(
+        slot,
+        transaction_index,
+        ingress_observed_at,
+        signature,
+        logs,
+    );
+    if batch.rejected_events.is_empty() {
+        Ok(batch.observations)
+    } else {
+        Err(batch.rejected_events.remove(0))
+    }
+}
+
+/// Decodes pinned Anchor swap events independently so one malformed event
+/// cannot suppress other valid events from the same successful transaction.
+#[allow(clippy::too_many_lines)] // Keep frame scoping and event rejection adjacent and auditable.
+pub(crate) fn decode_successful_swap_logs_isolated(
+    slot: u64,
+    transaction_index: u64,
+    ingress_observed_at: Instant,
+    signature: &str,
+    logs: &[String],
+) -> SwapDecodeBatch {
     let mut stack: Vec<(InvokedProgram, u64)> = Vec::new();
     let mut observations = Vec::new();
+    let mut rejected_events = Vec::new();
     let mut next_call_scope = 0_u64;
     let mut event_ordinal = 0_u32;
     for line in logs {
@@ -215,54 +259,79 @@ pub fn decode_successful_swap_logs(
         if program != pump::program_id() && program != meteora::program_id() {
             continue;
         }
-        let data = STANDARD
+        let data = match STANDARD
             .decode(encoded)
-            .context("pinned protocol emitted malformed base64 event data")?;
+            .context("pinned protocol emitted malformed base64 event data")
+        {
+            Ok(data) => data,
+            Err(error) => {
+                rejected_events.push(anyhow::Error::new(EventDecodeFailure {
+                    source_kind: EventDecodeSource::ProgramDataLog,
+                    payload_shape: EventPayloadShape::Other,
+                    source: error,
+                }));
+                event_ordinal = event_ordinal.saturating_add(1);
+                continue;
+            }
+        };
         let id = SwapEventId {
             signature: signature.to_owned(),
             transaction_index,
             event_ordinal,
         };
         let observation = if program == pump::program_id() {
-            pump::parse_swap_event(&data)?.map(|event| SwapObservation::Pump {
-                slot,
-                ingress_observed_at,
-                id,
-                pool: event.pool,
-                kind: event.kind,
-                base_amount: event.base_amount,
-                quote_amount: event.quote_amount,
-                pool_quote_reserve_delta: event.pool_quote_reserve_delta,
-                pool_base_token_reserves: event.pool_base_token_reserves,
-                pool_quote_token_reserves: event.pool_quote_token_reserves,
-                virtual_quote_reserves: event.virtual_quote_reserves,
+            decode_pump_event(&data, EventDecodeSource::ProgramDataLog).map(|event| {
+                event.map(|event| SwapObservation::Pump {
+                    slot,
+                    ingress_observed_at,
+                    id,
+                    pool: event.pool,
+                    kind: event.kind,
+                    base_amount: event.base_amount,
+                    quote_amount: event.quote_amount,
+                    pool_quote_reserve_delta: event.pool_quote_reserve_delta,
+                    pool_base_token_reserves: event.pool_base_token_reserves,
+                    pool_quote_token_reserves: event.pool_quote_token_reserves,
+                    virtual_quote_reserves: event.virtual_quote_reserves,
+                })
             })
         } else {
-            decode_meteora_event(&data, EventDecodeSource::ProgramDataLog)?
-                .map(|event| {
-                    Ok::<_, arb_protocol_adapters::meteora::MeteoraDecodeError>(
-                        SwapObservation::Meteora {
-                            slot,
-                            ingress_observed_at,
-                            id,
-                            pool: event.lb_pair,
-                            kind: event.kind,
-                            start_bin_id: event.start_bin_id,
-                            end_bin_id: event.end_bin_id,
-                            swap_for_y: event.swap_for_y,
-                            consumed_amount_in: event.consumed_amount_in()?,
-                            amount_out: event.amount_out,
-                            fee_bps: event.fee_bps,
-                            mm_fee: event.mm_fee,
-                            protocol_fee: event.protocol_fee,
-                            limit_order_fee: event.limit_order_fee,
-                            host_fee: event.host_fee,
-                            fees_on_input: event.fees_on_input,
-                            fees_on_token_x: event.fees_on_token_x,
-                        },
-                    )
-                })
-                .transpose()?
+            decode_meteora_event(&data, EventDecodeSource::ProgramDataLog).and_then(|event| {
+                event
+                    .map(|event| {
+                        Ok::<_, arb_protocol_adapters::meteora::MeteoraDecodeError>(
+                            SwapObservation::Meteora {
+                                slot,
+                                ingress_observed_at,
+                                id,
+                                pool: event.lb_pair,
+                                kind: event.kind,
+                                start_bin_id: event.start_bin_id,
+                                end_bin_id: event.end_bin_id,
+                                swap_for_y: event.swap_for_y,
+                                consumed_amount_in: event.consumed_amount_in()?,
+                                amount_out: event.amount_out,
+                                fee_bps: event.fee_bps,
+                                mm_fee: event.mm_fee,
+                                protocol_fee: event.protocol_fee,
+                                limit_order_fee: event.limit_order_fee,
+                                host_fee: event.host_fee,
+                                fees_on_input: event.fees_on_input,
+                                fees_on_token_x: event.fees_on_token_x,
+                            },
+                        )
+                    })
+                    .transpose()
+                    .map_err(Into::into)
+            })
+        };
+        let observation = match observation {
+            Ok(observation) => observation,
+            Err(error) => {
+                rejected_events.push(error);
+                event_ordinal = event_ordinal.saturating_add(1);
+                continue;
+            }
         };
         if let Some(observation) = observation {
             let event_scope = (!observation.is_pump()).then(|| {
@@ -282,7 +351,10 @@ pub fn decode_successful_swap_logs(
             event_ordinal = event_ordinal.saturating_add(1);
         }
     }
-    Ok(prefer_meteora_swap2_per_call(observations))
+    SwapDecodeBatch {
+        observations: prefer_meteora_swap2_per_call(observations),
+        rejected_events,
+    }
 }
 
 /// Decodes one pinned protocol Anchor self-CPI event instruction.
@@ -309,18 +381,20 @@ pub fn decode_swap_cpi_event(
     };
     if program == pump::program_id() {
         return Ok(
-            pump::parse_swap_event(event_data)?.map(|event| SwapObservation::Pump {
-                slot,
-                ingress_observed_at,
-                id,
-                pool: event.pool,
-                kind: event.kind,
-                base_amount: event.base_amount,
-                quote_amount: event.quote_amount,
-                pool_quote_reserve_delta: event.pool_quote_reserve_delta,
-                pool_base_token_reserves: event.pool_base_token_reserves,
-                pool_quote_token_reserves: event.pool_quote_token_reserves,
-                virtual_quote_reserves: event.virtual_quote_reserves,
+            decode_pump_event(event_data, EventDecodeSource::AnchorSelfCpi)?.map(|event| {
+                SwapObservation::Pump {
+                    slot,
+                    ingress_observed_at,
+                    id,
+                    pool: event.pool,
+                    kind: event.kind,
+                    base_amount: event.base_amount,
+                    quote_amount: event.quote_amount,
+                    pool_quote_reserve_delta: event.pool_quote_reserve_delta,
+                    pool_base_token_reserves: event.pool_base_token_reserves,
+                    pool_quote_token_reserves: event.pool_quote_token_reserves,
+                    virtual_quote_reserves: event.virtual_quote_reserves,
+                }
             }),
         );
     }
@@ -418,9 +492,13 @@ mod tests {
     }
 
     fn pump_event(pool: Address, quote_reserves: u64) -> String {
+        pump_event_with_base_amount(pool, quote_reserves, 4)
+    }
+
+    fn pump_event_with_base_amount(pool: Address, quote_reserves: u64, base_amount: u64) -> String {
         let mut data = vec![0; 8 + 14 * 8 + 32];
         data[..8].copy_from_slice(&pump::BUY_EVENT_DISCRIMINATOR);
-        data[16..24].copy_from_slice(&4_u64.to_le_bytes());
+        data[16..24].copy_from_slice(&base_amount.to_le_bytes());
         data[8 + 5 * 8..8 + 6 * 8].copy_from_slice(&10_u64.to_le_bytes());
         data[8 + 6 * 8..8 + 7 * 8].copy_from_slice(&quote_reserves.to_le_bytes());
         data[8 + 12 * 8..8 + 13 * 8].copy_from_slice(&2_u64.to_le_bytes());
@@ -482,6 +560,52 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn isolated_log_decode_keeps_valid_event_after_malformed_pump_event() {
+        let now = Instant::now();
+        let pool = address(9);
+        let logs = vec![
+            format!("Program {} invoke [1]", pump::program_id()),
+            pump_event_with_base_amount(pool, 20, 0),
+            pump_event(pool, 30),
+            format!("Program {} success", pump::program_id()),
+        ];
+
+        let batch = decode_successful_swap_logs_isolated(42, 7, now, "signature", &logs);
+
+        assert_eq!(batch.rejected_events.len(), 1);
+        let classified = batch.rejected_events[0]
+            .downcast_ref::<EventDecodeFailure>()
+            .unwrap();
+        assert_eq!(classified.source_kind, EventDecodeSource::ProgramDataLog);
+        assert_eq!(batch.observations.len(), 1);
+        assert!(matches!(
+            &batch.observations[0],
+            SwapObservation::Pump {
+                pool_quote_token_reserves: 30,
+                id: SwapEventId {
+                    event_ordinal: 1,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn strict_log_decode_remains_fail_closed_for_malformed_event() {
+        let now = Instant::now();
+        let pool = address(9);
+        let logs = vec![
+            format!("Program {} invoke [1]", pump::program_id()),
+            pump_event_with_base_amount(pool, 20, 0),
+            pump_event(pool, 30),
+            format!("Program {} success", pump::program_id()),
+        ];
+
+        assert!(decode_successful_swap_logs(42, 7, now, "signature", &logs).is_err());
     }
 
     #[test]
