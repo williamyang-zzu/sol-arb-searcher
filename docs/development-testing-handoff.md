@@ -71,7 +71,7 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - Cross-venue route admission does not require an opposite-venue trade, a fresh
   opposite-venue trade, comparable cross-venue notionals or an off-chain
   observed-gap estimate. Pump material detection reconstructs the current
-  Swap's pre/post effective reserve prices from its post-swap reserves,
+  Swap's pre/post effective reserve prices from its emitted pre-swap reserves,
   side-specific raw quote-vault delta and virtual quote reserve. Meteora
   material detection measures the price range crossed inside the current Swap
   from its emitted start/end bin IDs and the Pair bin step. Neither venue needs

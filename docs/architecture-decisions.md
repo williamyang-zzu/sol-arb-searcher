@@ -1271,7 +1271,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-057: Derive Pump material movement from one Swap's reserve transition
 
-- Status: accepted
+- Status: superseded by ADR-059 for the event reserve-state interpretation;
+  the single-event reserve-transition design remains accepted
 - Supersedes: ADR-052 only for Pump material-move measurement. Historical
   rolling price/activity compatibility behavior is unchanged.
 - Decision: the Pump adapter preserves the event's user-side quote amount for
@@ -1325,6 +1326,31 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   stable event ordinals, redacted classification, and the unchanged strict log
   path. Workspace tests, warnings-denied Clippy, formatting, and diff checks are
   required before live observation.
+
+## ADR-059: Treat Pump Swap event pool reserves as pre-swap state
+
+- Status: accepted
+- Supersedes: ADR-057 only for the interpretation and reconstruction direction
+  of the event's `pool_base_token_reserves` and
+  `pool_quote_token_reserves` fields.
+- Decision: the Pump event's emitted pool reserves are the state immediately
+  before that concrete Swap. For a Buy, Searcher reconstructs post-state by
+  subtracting `base_amount_out` from base reserves and adding
+  `quote_amount_in_with_lp_fee` to quote reserves. For a Sell, it adds
+  `base_amount_in` to base reserves and subtracts
+  `quote_amount_out_without_lp_fee` from quote reserves. Pre/post marginal
+  prices continue to use `effective_quote = raw_quote + virtual_quote` and
+  checked integer arithmetic.
+- Rationale: in a public mainnet regression transaction, both event reserve
+  fields exactly matched the transaction's pre-token balances, while applying
+  the event deltas exactly reproduced its post-token balances. Treating the
+  emitted fields as post-state reversed the reconstruction and overstated the
+  measured move. The correction does not change the independent amount gate,
+  Trigger contract, route materialization, or on-chain quote/profit authority.
+- Verification: deterministic Buy/Sell symmetry coverage remains, and the
+  public Buy regression fixes the expected direction-neutral move at 3,618
+  basis points rather than the previous 3,723. Formatting, warnings-denied
+  Clippy and workspace tests remain release gates.
 
 ## Decision update rule
 

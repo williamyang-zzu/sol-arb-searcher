@@ -147,15 +147,15 @@ impl MaterialEventDetector {
                 kind,
                 base_amount,
                 pool_quote_reserve_delta,
-                post_base_reserve,
-                post_quote_reserve,
+                pre_base_reserve,
+                pre_quote_reserve,
                 virtual_quote_reserves,
             } => pump_reserve_movement_bps(
                 kind,
                 base_amount,
                 pool_quote_reserve_delta,
-                post_base_reserve,
-                post_quote_reserve,
+                pre_base_reserve,
+                pre_quote_reserve,
                 virtual_quote_reserves,
             ),
             MaterialMovement::MeteoraBinRange {
@@ -211,8 +211,8 @@ enum MaterialMovement {
         kind: PumpSwapKind,
         base_amount: u64,
         pool_quote_reserve_delta: u64,
-        post_base_reserve: u64,
-        post_quote_reserve: u64,
+        pre_base_reserve: u64,
+        pre_quote_reserve: u64,
         virtual_quote_reserves: Option<i128>,
     },
     MeteoraBinRange {
@@ -249,8 +249,8 @@ fn normalized_event(
                 kind: *kind,
                 base_amount: *base_amount,
                 pool_quote_reserve_delta: *pool_quote_reserve_delta,
-                post_base_reserve: *pool_base_token_reserves,
-                post_quote_reserve: *pool_quote_token_reserves,
+                pre_base_reserve: *pool_base_token_reserves,
+                pre_quote_reserve: *pool_quote_token_reserves,
                 virtual_quote_reserves: *virtual_quote_reserves,
             },
         }),
@@ -322,19 +322,19 @@ fn pump_reserve_movement_bps(
     kind: PumpSwapKind,
     base_amount: u64,
     pool_quote_reserve_delta: u64,
-    post_base_reserve: u64,
-    post_quote_reserve: u64,
+    pre_base_reserve: u64,
+    pre_quote_reserve: u64,
     virtual_quote_reserves: Option<i128>,
 ) -> Option<u32> {
     let virtual_quote_reserves = virtual_quote_reserves?;
-    let (pre_base_reserve, pre_quote_reserve) = match kind {
+    let (post_base_reserve, post_quote_reserve) = match kind {
         PumpSwapKind::Buy => (
-            post_base_reserve.checked_add(base_amount)?,
-            post_quote_reserve.checked_sub(pool_quote_reserve_delta)?,
+            pre_base_reserve.checked_sub(base_amount)?,
+            pre_quote_reserve.checked_add(pool_quote_reserve_delta)?,
         ),
         PumpSwapKind::Sell => (
-            post_base_reserve.checked_sub(base_amount)?,
-            post_quote_reserve.checked_add(pool_quote_reserve_delta)?,
+            pre_base_reserve.checked_add(base_amount)?,
+            pre_quote_reserve.checked_sub(pool_quote_reserve_delta)?,
         ),
     };
     let pre_effective_quote = effective_quote_reserve(pre_quote_reserve, virtual_quote_reserves)?;
@@ -386,8 +386,8 @@ mod tests {
         user_quote: u64,
         base_amount: u64,
         pool_quote_reserve_delta: u64,
-        post_base_reserve: u64,
-        post_quote_reserve: u64,
+        pre_base_reserve: u64,
+        pre_quote_reserve: u64,
         virtual_quote_reserves: Option<i128>,
     ) -> SwapObservation {
         SwapObservation::Pump {
@@ -403,8 +403,8 @@ mod tests {
             base_amount,
             quote_amount: user_quote,
             pool_quote_reserve_delta,
-            pool_base_token_reserves: post_base_reserve,
-            pool_quote_token_reserves: post_quote_reserve,
+            pool_base_token_reserves: pre_base_reserve,
+            pool_quote_token_reserves: pre_quote_reserve,
             virtual_quote_reserves,
         }
     }
@@ -457,7 +457,7 @@ mod tests {
         let signal = detector
             .observe(
                 Address::new([1; 32]),
-                &pump(now, 1, PumpSwapKind::Buy, 50, 40, 40, 1_000, 1_040, Some(0)),
+                &pump(now, 1, PumpSwapKind::Buy, 50, 40, 40, 1_040, 1_000, Some(0)),
                 None,
                 1,
                 policy(),
@@ -469,10 +469,28 @@ mod tests {
 
     #[test]
     fn pump_reserve_movement_is_direction_neutral_and_uses_virtual_reserves() {
-        let buy = pump_reserve_movement_bps(PumpSwapKind::Buy, 40, 40, 1_000, 940, Some(100));
-        let sell = pump_reserve_movement_bps(PumpSwapKind::Sell, 40, 40, 1_040, 900, Some(100));
+        let buy = pump_reserve_movement_bps(PumpSwapKind::Buy, 40, 40, 1_040, 900, Some(100));
+        let sell = pump_reserve_movement_bps(PumpSwapKind::Sell, 40, 40, 1_000, 940, Some(100));
         assert_eq!(buy, Some(816));
         assert_eq!(sell, Some(816));
+    }
+
+    #[test]
+    fn public_pump_buy_regression_treats_event_reserves_as_pre_swap_state() {
+        // Public transaction:
+        // 5Wop3iLfNCW3s4Lzu6GqNDED9vbRfQLbBJKe2ViTgNA1tPAy446YvQ1jBNaZxCWoiPR6BWwvNwSuhgsDHu6iZBXh
+        // The event reserves equal the transaction's pre-token balances. The
+        // post-token balances are obtained by applying this swap's pool deltas.
+        let movement = pump_reserve_movement_bps(
+            PumpSwapKind::Buy,
+            18_110_368_794_667,
+            36_285_445_910,
+            126_664_855_034_386,
+            217_062_712_071,
+            Some(0),
+        );
+
+        assert_eq!(movement, Some(3_618));
     }
 
     #[test]
@@ -482,7 +500,7 @@ mod tests {
         let mut detector = MaterialEventDetector::default();
         let small = detector.evaluate(
             target,
-            &pump(now, 1, PumpSwapKind::Buy, 49, 40, 40, 1_000, 1_040, Some(0)),
+            &pump(now, 1, PumpSwapKind::Buy, 49, 40, 40, 1_040, 1_000, Some(0)),
             None,
             1,
             policy(),
@@ -493,7 +511,7 @@ mod tests {
 
         let weak = detector.evaluate(
             target,
-            &pump(now, 2, PumpSwapKind::Buy, 50, 10, 10, 1_000, 1_010, Some(0)),
+            &pump(now, 2, PumpSwapKind::Buy, 50, 10, 10, 1_000, 1_000, Some(0)),
             None,
             2,
             policy(),
@@ -518,7 +536,7 @@ mod tests {
                 1,
                 1,
                 1_000_000,
-                1_000_001,
+                1_000_000,
                 Some(0),
             ),
             None,
@@ -534,7 +552,7 @@ mod tests {
                 50,
                 1,
                 1,
-                1_000_001,
+                1_000_000,
                 1_000_000,
                 Some(0),
             ),
@@ -631,7 +649,7 @@ mod tests {
         let first = detector
             .observe(
                 target,
-                &pump(now, 1, PumpSwapKind::Buy, 50, 40, 40, 1_000, 1_040, Some(0)),
+                &pump(now, 1, PumpSwapKind::Buy, 50, 40, 40, 1_040, 1_000, Some(0)),
                 None,
                 1,
                 policy(),
@@ -647,8 +665,8 @@ mod tests {
                     50,
                     40,
                     40,
-                    1_040,
                     1_000,
+                    1_040,
                     Some(0),
                 ),
                 None,

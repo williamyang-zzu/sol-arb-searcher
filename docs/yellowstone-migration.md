@@ -289,7 +289,7 @@ The Searcher now consumes successful PumpSwap and Meteora transaction metadata
 through a separate bounded Yellowstone lane. It decodes both ordinary Anchor
 event logs and `emit_cpi!` inner-instruction payloads, rejects failed
 transactions, and deduplicates activity by transaction signature and pool.
-Pump post-swap reserves maintain an exact rolling 60-second price envelope;
+Pump event-emitted reserve samples maintain the rolling 60-second price envelope;
 startup and every continuity reset require a fresh warm-up instead of inventing
 pre-start history. Account snapshots continue to build the complete
 Pump/WSOL-to-Meteora/WSOL universe and remain the only source of executable

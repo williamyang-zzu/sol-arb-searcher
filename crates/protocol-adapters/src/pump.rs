@@ -113,7 +113,9 @@ pub struct PumpSwapEvent {
     /// `quote_amount_in_with_lp_fee`; for sells this is
     /// `quote_amount_out_without_lp_fee`.
     pub pool_quote_reserve_delta: u64,
+    /// Raw pool base reserve immediately before this swap.
     pub pool_base_token_reserves: u64,
+    /// Raw pool quote reserve immediately before this swap.
     pub pool_quote_token_reserves: u64,
     /// Appended signed pricing reserve. Older event envelopes that predate the
     /// field remain decodable but cannot support reserve-range material moves.
@@ -127,7 +129,7 @@ pub struct PumpSwapEvent {
 /// # Errors
 ///
 /// Returns [`PumpDecodeError::DataTooShort`] when a matching event is truncated,
-/// or [`PumpDecodeError::InvalidEventReserves`] when its post-swap reserves are zero.
+/// or [`PumpDecodeError::InvalidEventReserves`] when its emitted pre-swap reserves are zero.
 pub fn parse_swap_event(data: &[u8]) -> Result<Option<PumpSwapEvent>, PumpDecodeError> {
     let kind = match data.get(..8) {
         Some(discriminator) if discriminator == BUY_EVENT_DISCRIMINATOR => PumpSwapKind::Buy,
@@ -322,7 +324,7 @@ pub enum PumpDecodeError {
     InvalidFee,
     #[error("Pump virtual reserves are negative or too large")]
     InvalidVirtualReserves,
-    #[error("Pump swap event contains zero post-swap reserves")]
+    #[error("Pump swap event contains zero pre-swap reserves")]
     InvalidEventReserves,
     #[error("Pump swap event contains a zero executed amount")]
     InvalidEventAmounts,
