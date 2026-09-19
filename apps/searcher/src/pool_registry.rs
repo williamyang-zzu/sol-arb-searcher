@@ -120,6 +120,7 @@ pub struct CandidateDiagnostics {
     pub joined_routes: usize,
     pub missing_bin_arrays: usize,
     pub missing_bitmap_extension: usize,
+    pub empty_quote_window: usize,
     pub coverage_required_1: usize,
     pub coverage_required_2: usize,
     pub coverage_required_3: usize,
@@ -1399,6 +1400,11 @@ impl PoolRegistry {
                             diagnostics.missing_bitmap_extension.saturating_add(1);
                         continue;
                     }
+                    Err(CoverageError::NoInitializedBinArrayInQuoteWindow) => {
+                        diagnostics.empty_quote_window =
+                            diagnostics.empty_quote_window.saturating_add(1);
+                        continue;
+                    }
                     Err(
                         CoverageError::MissingRequiredBinArray | CoverageError::NoKnownBinArray,
                     ) => {
@@ -1504,6 +1510,7 @@ impl PoolRegistry {
             joined_routes: 0,
             missing_bin_arrays: 0,
             missing_bitmap_extension: 0,
+            empty_quote_window: 0,
             coverage_required_1: 0,
             coverage_required_2: 0,
             coverage_required_3: 0,
@@ -1671,6 +1678,15 @@ mod tests {
         Address::new([byte; 32])
     }
 
+    fn initialized_default_bitmap(indices: &[i64]) -> [u64; 16] {
+        let mut bitmap = [0_u64; 16];
+        for index in indices {
+            let bit = usize::try_from(*index + 512).unwrap();
+            bitmap[bit / 64] |= 1_u64 << (bit % 64);
+        }
+        bitmap
+    }
+
     fn pump_observation(
         now: Instant,
         signature: String,
@@ -1747,7 +1763,7 @@ mod tests {
             reserve_y: address(11),
             oracle: address(12),
             active_id: 7,
-            bitmap: [0; 16],
+            bitmap: initialized_default_bitmap(&[0]),
             fee_parameters: FeeParameters {
                 bin_step: 10,
                 base_factor: 200,
@@ -1833,7 +1849,7 @@ mod tests {
                 reserve_y: address(11),
                 oracle: address(12),
                 active_id: 7,
-                bitmap: [0; 16],
+                bitmap: initialized_default_bitmap(&[0]),
                 fee_parameters: FeeParameters {
                     bin_step: 10,
                     base_factor: 200,

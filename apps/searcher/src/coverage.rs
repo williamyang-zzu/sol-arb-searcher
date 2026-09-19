@@ -68,9 +68,32 @@ pub struct CoveragePlan {
 pub enum CoverageError {
     BitmapExtensionUnavailable,
     MissingRequiredBinArray,
+    NoInitializedBinArrayInQuoteWindow,
     NoKnownBinArray,
     ExceedsPolicyBudget { required: usize, budget: usize },
     ExceedsExecutorCapability { required: usize, capability: usize },
+}
+
+/// Returns `true` only when the current Program quote window is entirely
+/// represented by the default bitmap and none of those arrays is initialized.
+///
+/// A window that reaches the extension bitmap is not rejected here because the
+/// extension is fetched later in materialization. This is a cheap, conservative
+/// preflight for Pair snapshots that prevents non-zero vault residue from making
+/// an execution-dead pool look usable.
+#[must_use]
+pub fn current_quote_window_definitely_empty(pair: &MeteoraPairSnapshot) -> bool {
+    let indices = coverage_array_indices(
+        pair.active_id,
+        CoveragePolicy {
+            active_id_drift_bins: 0,
+            bin_array_budget: EXECUTOR_MAX_PROVIDED_BIN_ARRAYS,
+        },
+    );
+    indices.iter().all(|index| (-512..=511).contains(index))
+        && indices
+            .iter()
+            .all(|index| !meteora::default_bitmap_contains(&pair.bitmap, *index))
 }
 
 #[must_use]
@@ -101,6 +124,25 @@ pub fn plan(
     let needs_extension = indices.iter().any(|index| !(-512..=511).contains(index));
     if needs_extension && bitmap_extension.is_none() {
         return Err(CoverageError::BitmapExtensionUnavailable);
+    }
+
+    let quote_indices = coverage_array_indices(
+        pair.active_id,
+        CoveragePolicy {
+            active_id_drift_bins: 0,
+            bin_array_budget: policy.bin_array_budget,
+        },
+    );
+    let quote_window_has_initialized_array = quote_indices.iter().any(|index| {
+        if (-512..=511).contains(index) {
+            meteora::default_bitmap_contains(&pair.bitmap, *index)
+        } else {
+            bitmap_extension
+                .is_some_and(|bitmap| meteora::extension_bitmap_contains(bitmap, *index))
+        }
+    });
+    if !quote_window_has_initialized_array {
+        return Err(CoverageError::NoInitializedBinArrayInQuoteWindow);
     }
 
     let active_array = meteora::bin_array_index(pair.active_id);
@@ -262,6 +304,23 @@ mod tests {
             plan(&pair, None, &arrays, CoveragePolicy::default()),
             Err(CoverageError::MissingRequiredBinArray)
         );
+    }
+
+    #[test]
+    fn bitmap_clear_accounts_do_not_make_a_dead_quote_window_executable() {
+        for active_id in [-394, -677] {
+            let pair = pair(active_id, &[]);
+            let active_array = meteora::bin_array_index(active_id);
+            let arrays = arrays(
+                pair.address,
+                &[active_array - 1, active_array, active_array + 1],
+            );
+            assert!(current_quote_window_definitely_empty(&pair));
+            assert_eq!(
+                plan(&pair, None, &arrays, CoveragePolicy::default()),
+                Err(CoverageError::NoInitializedBinArrayInQuoteWindow)
+            );
+        }
     }
 
     #[test]

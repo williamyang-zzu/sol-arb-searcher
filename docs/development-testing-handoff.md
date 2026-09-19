@@ -160,6 +160,11 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
   the bounded event-relevant pool set, before expensive support-account
   hydration; it must not remove another viable pool for the same target mint or
   turn dynamic liquidity into cold-start universe state.
+- Non-zero vault balances alone do not make a Pair executable. Before fee-based
+  route selection, Searcher rejects a Pair whose current Program quote window is
+  wholly covered by the default bitmap and contains no initialized BinArray;
+  a Pump-anchored scope may then fall back to another compatible Pair. Coverage
+  planning repeats the check after optional bitmap-extension hydration.
 - Searcher plans BinArray **account coverage**, not an off-chain DLMM quote. It
   supplies a conservative bidirectional/drift-aware superset so the Program can
   use current execution-time state.

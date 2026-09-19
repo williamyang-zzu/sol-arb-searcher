@@ -91,6 +91,7 @@ pub struct MaterializationDiagnostics {
     pub incompatible_pairs: usize,
     pub missing_reserve_accounts: usize,
     pub empty_reserve_pairs: usize,
+    pub empty_quote_window_pairs: usize,
     pub invalid_fee_pairs: usize,
 }
 
@@ -116,9 +117,11 @@ pub enum MaterializationFailureClass {
     UnsupportedTokenProgram,
     NoMeteoraPair,
     AllMeteoraPoolsHaveEmptyReserve,
+    AllMeteoraPoolsHaveEmptyQuoteWindow,
     NoUsableMeteoraPool,
     BitmapExtensionUnavailable,
     MissingRequiredBinArray,
+    NoInitializedBinArrayInQuoteWindow,
     NoKnownBinArray,
     CoveragePolicyBudget,
     CoverageExecutorCapability,
@@ -154,12 +157,16 @@ pub fn classify_failure(error: &anyhow::Error) -> MaterializationFailureClass {
         MaterializationFailureClass::NoMeteoraPair
     } else if message.contains("all compatible Meteora pools have an empty reserve") {
         MaterializationFailureClass::AllMeteoraPoolsHaveEmptyReserve
+    } else if message.contains("all compatible Meteora pools have an empty quote window") {
+        MaterializationFailureClass::AllMeteoraPoolsHaveEmptyQuoteWindow
     } else if message.contains("no reserve-eligible compatible Meteora pool") {
         MaterializationFailureClass::NoUsableMeteoraPool
     } else if message.contains("BitmapExtensionUnavailable") {
         MaterializationFailureClass::BitmapExtensionUnavailable
     } else if message.contains("MissingRequiredBinArray") {
         MaterializationFailureClass::MissingRequiredBinArray
+    } else if message.contains("NoInitializedBinArrayInQuoteWindow") {
+        MaterializationFailureClass::NoInitializedBinArrayInQuoteWindow
     } else if message.contains("NoKnownBinArray") {
         MaterializationFailureClass::NoKnownBinArray
     } else if message.contains("ExceedsPolicyBudget") {
@@ -273,6 +280,11 @@ pub async fn materialize(
             diagnostics.empty_reserve_pairs = diagnostics.empty_reserve_pairs.saturating_add(1);
             continue;
         }
+        if coverage::current_quote_window_definitely_empty(&pair) {
+            diagnostics.empty_quote_window_pairs =
+                diagnostics.empty_quote_window_pairs.saturating_add(1);
+            continue;
+        }
         let Ok(fee_rate) = pair.fee_parameters.total_rate() else {
             diagnostics.invalid_fee_pairs = diagnostics.invalid_fee_pairs.saturating_add(1);
             continue;
@@ -291,6 +303,14 @@ pub async fn materialize(
     {
         return Err(anyhow!(
             "all compatible Meteora pools have an empty reserve"
+        ));
+    }
+    if selectable.is_empty()
+        && compatible_pair_count > 0
+        && diagnostics.empty_quote_window_pairs == compatible_pair_count
+    {
+        return Err(anyhow!(
+            "all compatible Meteora pools have an empty quote window"
         ));
     }
     let selected = select_best_pair(selectable)
@@ -553,6 +573,42 @@ mod tests {
     }
 
     #[test]
+    fn bitmap_dead_pool_is_filtered_before_fee_selection() {
+        let dead = pair(1, 1);
+        let mut live = pair(2, 2);
+        let active_array = meteora::bin_array_index(live.active_id);
+        let bit = usize::try_from(active_array + 512).unwrap();
+        live.bitmap[bit / 64] |= 1_u64 << (bit % 64);
+
+        assert!(coverage::current_quote_window_definitely_empty(&dead));
+        assert!(!coverage::current_quote_window_definitely_empty(&live));
+
+        let selected = select_best_pair(
+            [
+                SelectablePair {
+                    pair: dead,
+                    reserve_x_amount: 1,
+                    reserve_y_amount: 1,
+                    fee_rate: 1,
+                    swap_count_1m: 100,
+                },
+                SelectablePair {
+                    pair: live,
+                    reserve_x_amount: 1,
+                    reserve_y_amount: 1,
+                    fee_rate: 2,
+                    swap_count_1m: 1,
+                },
+            ]
+            .into_iter()
+            .filter(|pair| !coverage::current_quote_window_definitely_empty(&pair.pair))
+            .collect(),
+        )
+        .unwrap();
+        assert_eq!(selected.pair.address, address(2));
+    }
+
+    #[test]
     fn support_plan_is_bounded_to_the_coverage_window() {
         let pair = pair(1, 1);
         let addresses = support_addresses(&pair, CoveragePolicy::default());
@@ -594,6 +650,18 @@ mod tests {
                 "all compatible Meteora pools have an empty reserve"
             )),
             MaterializationFailureClass::AllMeteoraPoolsHaveEmptyReserve
+        );
+        assert_eq!(
+            classify_failure(&anyhow!(
+                "all compatible Meteora pools have an empty quote window"
+            )),
+            MaterializationFailureClass::AllMeteoraPoolsHaveEmptyQuoteWindow
+        );
+        assert_eq!(
+            classify_failure(&anyhow!(
+                "warm Meteora coverage is incomplete: NoInitializedBinArrayInQuoteWindow"
+            )),
+            MaterializationFailureClass::NoInitializedBinArrayInQuoteWindow
         );
     }
 }

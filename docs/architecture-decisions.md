@@ -1352,6 +1352,33 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   basis points rather than the previous 3,723. Formatting, warnings-denied
   Clippy and workspace tests remain release gates.
 
+## ADR-060: Reject execution-dead DLMM quote windows before route publication
+
+- Status: accepted
+- Decision: non-zero Meteora reserve vault balances remain a cheap first-stage
+  pool filter, but they are not treated as proof of executable Bin liquidity.
+  Before selecting a Pair by fee/activity, Searcher rejects a Pair when the
+  deployed Program's current bidirectional quote window lies wholly in the
+  default bitmap and none of those BinArray bits is initialized. A
+  Pump-anchored event may continue with an eligible sibling Pair; an exact
+  Meteora-triggered route fails closed.
+- Decision: coverage planning repeats the initialized-window requirement after
+  optional bitmap-extension hydration. Existing BinArray accounts whose bitmap
+  bits are clear may still be included as bounded drift coverage, but they can
+  no longer be the sole reason a route is considered executable. This remains
+  structural coverage validation, not an off-chain price, direction, profit or
+  full-fill quote.
+- Rationale: two bounded mainnet smoke routes had non-zero reserve vaults and
+  existing nearby BinArray accounts, while the Pair bitmap contained no
+  initialized arrays in either Program quote direction. Every submitted attempt
+  therefore exhausted the bounded quote scan without consuming input and
+  returned the same quote-incomplete error. Rejecting that state before publish
+  avoids deterministic fee-only retries and preserves the Program as final
+  execution authority.
+- Verification: coverage tests reproduce both observed negative active-ID
+  boundaries, materializer tests prove fallback from a cheaper dead Pair to a
+  live sibling, and failure classification remains address-free.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR
