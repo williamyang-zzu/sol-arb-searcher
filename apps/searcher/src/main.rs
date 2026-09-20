@@ -94,6 +94,7 @@ struct MaterialDiagnostics {
     pump_movement_computed: u64,
     pump_movement_unavailable: u64,
     pump_max_movement_bps: u32,
+    stale_at_ingest: u64,
     detected: u64,
     cross_venue_rejected: u64,
     enqueued: u64,
@@ -786,6 +787,8 @@ async fn main() -> Result<()> {
                         ingestion_diagnostics.meteora_swaps_received.saturating_add(1);
                 }
                 if accept_swap_metrics {
+                    let live_head_slot = (*slot_receiver.borrow()).max(registry.latest_slot());
+                    registry.observe_slot(live_head_slot);
                     registry.observe_slot(swap.slot());
                     let material_observation = swap.clone();
                     let meteora_target_is_x = registry.meteora_target_is_x(swap.pool());
@@ -807,7 +810,13 @@ async fn main() -> Result<()> {
                                     .saturating_add(1);
                             }
                             dirty_candidates.merge(DirtyImpact::Target(target));
-                            if config.selection_mode == SelectionMode::MaterialEvent {
+                            if config.selection_mode == SelectionMode::MaterialEvent
+                                && material_event_is_fresh_at_ingest(
+                                    live_head_slot,
+                                    material_observation.slot(),
+                                    config.material_event_max_ingest_lag_slots,
+                                )
+                            {
                                 let evaluation = material_runtime.detector.evaluate(
                                     target,
                                     &material_observation,
@@ -878,6 +887,11 @@ async fn main() -> Result<()> {
                                                 .saturating_add(1);
                                     }
                                 }
+                            } else if config.selection_mode == SelectionMode::MaterialEvent {
+                                material_runtime.diagnostics.stale_at_ingest = material_runtime
+                                    .diagnostics
+                                    .stale_at_ingest
+                                    .saturating_add(1);
                             }
                         }
                         SwapObservationResult::Unmapped => {
@@ -1528,6 +1542,7 @@ async fn main() -> Result<()> {
                     pump_movement_computed = material_runtime.diagnostics.pump_movement_computed,
                     pump_movement_unavailable = material_runtime.diagnostics.pump_movement_unavailable,
                     pump_max_movement_bps = material_runtime.diagnostics.pump_max_movement_bps,
+                    material_events_stale_at_ingest = material_runtime.diagnostics.stale_at_ingest,
                     material_events_enqueued = material_runtime.diagnostics.enqueued,
                     material_events_coalesced = material_runtime.diagnostics.coalesced,
                     cross_venue_rejected = material_runtime.diagnostics.cross_venue_rejected,
@@ -2305,9 +2320,32 @@ fn unix_ms() -> Result<u64> {
         .context("Unix timestamp does not fit u64")
 }
 
+fn material_event_is_fresh_at_ingest(
+    live_head_slot: u64,
+    event_slot: u64,
+    maximum_lag_slots: u64,
+) -> bool {
+    live_head_slot.saturating_sub(event_slot) <= maximum_lag_slots
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn material_event_ingest_freshness_rejects_replayed_backlog() {
+        assert!(!material_event_is_fresh_at_ingest(
+            448_440_038,
+            448_437_966,
+            32,
+        ));
+    }
+
+    #[test]
+    fn material_event_ingest_freshness_accepts_boundary_and_head_lag() {
+        assert!(material_event_is_fresh_at_ingest(132, 100, 32));
+        assert!(material_event_is_fresh_at_ingest(99, 100, 32));
+    }
 
     #[test]
     fn dirty_target_burst_collapses_to_bounded_full_rebuild() {

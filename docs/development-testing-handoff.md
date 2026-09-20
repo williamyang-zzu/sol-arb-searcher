@@ -61,6 +61,10 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
 - Searcher and Executor must both select the Material Event scheduling mode.
 - One deduplicated qualifying Swap may authorize at most one burst activation.
   Trigger activation remains bounded by both event age and snapshot validity.
+- Material admission compares the Swap's original slot with the live ingestion
+  head. Recovery/backfill events beyond the bounded ingest lag may update market
+  state but cannot activate a burst. This check does not expire an already
+  admitted event merely because route materialization is slow.
 - Trigger Feed is FIFO, bounded, validity checked, and non-durable.
 - Material admission keeps only bounded recent trade observations and per-pool,
   per-pool event baselines. It does not create the legacy minute-level activity

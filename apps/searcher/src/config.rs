@@ -58,6 +58,7 @@ pub struct SearcherConfig {
     pub profile_id: ExecutionProfileId,
     pub selection_mode: SelectionMode,
     pub material_event: MaterialEventPolicy,
+    pub material_event_max_ingest_lag_slots: u64,
     pub trigger_feed_capacity: usize,
     pub event_channel_capacity: usize,
     pub swap_event_channel_capacity: usize,
@@ -143,6 +144,8 @@ impl SearcherConfig {
         if !material_event.is_valid() {
             bail!("Searcher Material Event policy is invalid");
         }
+        let material_event_max_ingest_lag_slots =
+            parse("SEARCHER_MATERIAL_EVENT_MAX_INGEST_LAG_SLOTS", "32")?;
         let trigger_feed_capacity = parse("TRIGGER_FEED_CAPACITY", "64")?;
         if !(2..=4096).contains(&trigger_feed_capacity) {
             bail!("TRIGGER_FEED_CAPACITY must be between 2 and 4096");
@@ -181,6 +184,7 @@ impl SearcherConfig {
         let replay_overlap_slots = parse("SEARCHER_REPLAY_OVERLAP_SLOTS", "32")?;
         let max_replay_slots = parse("SEARCHER_MAX_REPLAY_SLOTS", "4096")?;
         if candidate_ttl_slots == 0
+            || material_event_max_ingest_lag_slots == 0
             || rpc_timeout.is_zero()
             || grpc_connect_timeout.is_zero()
             || evaluation_interval.is_zero()
@@ -278,6 +282,7 @@ impl SearcherConfig {
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),
             selection_mode,
             material_event,
+            material_event_max_ingest_lag_slots,
             trigger_feed_capacity,
             event_channel_capacity,
             swap_event_channel_capacity,

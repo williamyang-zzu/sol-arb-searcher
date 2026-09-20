@@ -1379,6 +1379,27 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   boundaries, materializer tests prove fallback from a cheaper dead Pair to a
   live sibling, and failure classification remains address-free.
 
+## ADR-061: Suppress stale replay events at Material Event admission
+
+- Status: accepted
+- Decision: Material Event admission compares each successful Swap's original
+  chain slot with the latest independently observed ingestion-head slot. An
+  event outside the configured bounded slot lag may still update lightweight
+  market state, but it cannot enter Material Event detection, route
+  materialization, Trigger Feed publication, or burst scheduling.
+- Decision: this is an ingress/replay fence, not a preparation deadline. An
+  event admitted while fresh retains the existing bounded materialization and
+  snapshot-validity semantics; slow account preparation is not reclassified as
+  replay merely because wall-clock time advances.
+- Rationale: after continuity recovery, queued historical Swap observations can
+  be consumed after the live slot head has advanced substantially. Their local
+  processing timestamp is fresh even though their chain event is old, so
+  wall-clock candidate age alone cannot distinguish replay from a live event.
+- Verification: deterministic tests reject the observed multi-thousand-slot
+  replay gap, accept the configured boundary, and tolerate an event arriving
+  just ahead of the slot watch. Workspace tests, warnings-denied Clippy, and
+  formatting remain release gates.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR
