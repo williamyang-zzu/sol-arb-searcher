@@ -37,6 +37,7 @@ public chain updates
     -> successful-Swap Material Event and event-anchored structural pair selection
     -> one PumpSwap pool + one Meteora pool + one bounded burst profile
     -> fixed-direction or on-chain best-direction executor instruction
+       with explicit fixed or bounded dynamic amount mode
     -> final on-chain profit and balance invariants
 ```
 
@@ -80,12 +81,16 @@ The pinned executor exposes:
 - a fixed PumpSwap-to-Meteora path;
 - a fixed Meteora-to-PumpSwap path;
 - an on-chain best-direction path that evaluates the two supported directions
-  for one supplied amount and executes an eligible direction atomically.
+  for one supplied amount and executes an eligible direction atomically;
+- a separate bounded dynamic best-direction path that selects a complete amount
+  and direction inside caller-supplied limits and accounts.
 
-All three modes accept one exact, fixed first-leg WSOL input amount in base
-units and a minimum gross WSOL profit in lamports. The amount is not a maximum
-range for the Program to search. Dynamic amount optimization remains outside
-the current contract.
+The three compatibility modes accept one exact fixed first-leg WSOL input in
+base units and a minimum gross WSOL profit in lamports. The dynamic instruction
+instead accepts minimum/maximum WSOL input plus the same minimum-profit
+requirement. It is opt-in; fixed remains the client default. Dynamic selection
+does not scan tokens or pools and does not change Searcher admission or burst
+semantics.
 
 The executor supports legacy SPL target tokens and a deliberately restricted
 Token-2022 subset. It also accepts the Pump accounts required by the current
@@ -152,8 +157,9 @@ and sender outcomes for success/revert/expiry.
 
 ## Current non-goals and deferred work
 
-- On-chain or off-chain optimal-size search is not part of the first searcher
-  milestone.
+- Unbounded/global amount optimization across accounts, pools, or tokens remains
+  out of scope. The accepted dynamic path is bounded to one supplied route and
+  the existing account-coverage budget.
 - Jito bundle submission, durable nonce flows, and multi-machine rebroadcast
   are optional later transports, not prerequisites for the initial pipeline.
 - A possible later split is a small fixed-amount on-chain-direction path over
@@ -176,6 +182,13 @@ loopback-first gRPC transport, pinned instruction and account construction, reus
 compilation, signing, absolute-cadence scheduling, bounded non-confirming
 broadcast, and account-readiness checks.
 Live sending remains disabled by default.
+
+Executor Client supports an explicit amount-selection matrix. Fixed mode keeps
+the historical instruction bytes and amount argument. Dynamic mode requires
+best-direction execution and passes configured minimum/maximum WSOL bounds to
+the pinned Program; Searcher never chooses the actual amount. The fixed and
+dynamic instructions share the same account contract, v0/ALT transaction path,
+burst scheduler, and independent Monitor lifecycle.
 
 The independent Monitor is implemented for the default Material Event path,
 including one burst projection and independently replayable attempts.

@@ -29,6 +29,47 @@ pub enum SubmissionMode {
     Send,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AmountSelectionConfig {
+    Fixed {
+        wsol_amount_in: u64,
+    },
+    Dynamic {
+        min_wsol_amount_in: u64,
+        max_wsol_amount_in: u64,
+    },
+}
+
+impl AmountSelectionConfig {
+    #[must_use]
+    pub const fn minimum(self) -> u64 {
+        match self {
+            Self::Fixed { wsol_amount_in } => wsol_amount_in,
+            Self::Dynamic {
+                min_wsol_amount_in, ..
+            } => min_wsol_amount_in,
+        }
+    }
+
+    #[must_use]
+    pub const fn maximum(self) -> u64 {
+        match self {
+            Self::Fixed { wsol_amount_in } => wsol_amount_in,
+            Self::Dynamic {
+                max_wsol_amount_in, ..
+            } => max_wsol_amount_in,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Fixed { .. } => "fixed",
+            Self::Dynamic { .. } => "dynamic",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AtaPreparerConfig {
     pub min_idle: Duration,
@@ -64,7 +105,7 @@ pub struct ExecutorConfig {
     pub lookup_table: Pubkey,
     pub profile_id: ExecutionProfileId,
     pub mode: ExecutionMode,
-    pub wsol_amount_in: u64,
+    pub amount_selection: AmountSelectionConfig,
     pub min_profit_lamports: u64,
     pub compute_unit_limit: u32,
     pub compute_unit_price_micro_lamports: u64,
@@ -104,10 +145,7 @@ impl ExecutorConfig {
         if max_in_flight == 0 {
             bail!("SENDER_MAX_IN_FLIGHT must be greater than zero");
         }
-        let wsol_amount_in = required_parse("WSOL_AMOUNT_IN")?;
-        if wsol_amount_in == 0 {
-            bail!("WSOL_AMOUNT_IN must be greater than zero");
-        }
+        let amount_selection = amount_selection_config()?;
         let min_profit_lamports = parse("MIN_PROFIT_LAMPORTS", "10000")?;
         if min_profit_lamports == 0 {
             bail!("MIN_PROFIT_LAMPORTS must be greater than zero");
@@ -121,6 +159,7 @@ impl ExecutorConfig {
         {
             bail!("material-event scheduling requires EXECUTION_MODE=best-direction");
         }
+        validate_amount_selection_execution(amount_selection, mode)?;
         let burst = validate_burst_policy(
             parse("EXECUTOR_BURST_DURATION_MS", "60000")?,
             parse("EXECUTOR_MAX_BURST_TX", "60")?,
@@ -170,7 +209,7 @@ impl ExecutorConfig {
             lookup_table: required_parse("ADDRESS_LOOKUP_TABLE")?,
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),
             mode,
-            wsol_amount_in,
+            amount_selection,
             min_profit_lamports,
             compute_unit_limit,
             compute_unit_price_micro_lamports: parse("COMPUTE_UNIT_PRICE_MICRO_LAMPORTS", "300")?,
@@ -187,6 +226,45 @@ impl ExecutorConfig {
             ata_preparer,
         })
     }
+}
+
+fn amount_selection_config() -> Result<AmountSelectionConfig> {
+    match env::var("AMOUNT_SELECTION_MODE")
+        .unwrap_or_else(|_| "fixed".to_owned())
+        .as_str()
+    {
+        "fixed" => {
+            let wsol_amount_in = required_parse("WSOL_AMOUNT_IN")?;
+            if wsol_amount_in == 0 {
+                bail!("WSOL_AMOUNT_IN must be greater than zero");
+            }
+            Ok(AmountSelectionConfig::Fixed { wsol_amount_in })
+        }
+        "dynamic" => {
+            let min_wsol_amount_in = parse("WSOL_MIN_AMOUNT_IN", "5000000")?;
+            let max_wsol_amount_in = parse("WSOL_MAX_AMOUNT_IN", "250000000")?;
+            if min_wsol_amount_in == 0 || max_wsol_amount_in < min_wsol_amount_in {
+                bail!("dynamic WSOL amount range must have a positive minimum no greater than its maximum");
+            }
+            Ok(AmountSelectionConfig::Dynamic {
+                min_wsol_amount_in,
+                max_wsol_amount_in,
+            })
+        }
+        _ => bail!("AMOUNT_SELECTION_MODE must be fixed or dynamic"),
+    }
+}
+
+fn validate_amount_selection_execution(
+    amount_selection: AmountSelectionConfig,
+    mode: ExecutionMode,
+) -> Result<()> {
+    if matches!(amount_selection, AmountSelectionConfig::Dynamic { .. })
+        && mode != ExecutionMode::BestDirection
+    {
+        bail!("AMOUNT_SELECTION_MODE=dynamic requires EXECUTION_MODE=best-direction");
+    }
+    Ok(())
 }
 
 fn validate_burst_policy(
@@ -409,5 +487,45 @@ mod tests {
         assert!(validate_burst_policy(1_000, 20, 2_000, 200).is_err());
         assert!(validate_burst_policy(20_000, 0, 2_000, 200).is_err());
         assert!(validate_burst_policy(20_000, 20, 2_000, 0).is_err());
+    }
+
+    #[test]
+    fn amount_selection_accessors_keep_fixed_and_dynamic_bounds_distinct() {
+        let fixed = AmountSelectionConfig::Fixed {
+            wsol_amount_in: 5_000_000,
+        };
+        assert_eq!(fixed.minimum(), 5_000_000);
+        assert_eq!(fixed.maximum(), 5_000_000);
+        assert_eq!(fixed.name(), "fixed");
+
+        let dynamic = AmountSelectionConfig::Dynamic {
+            min_wsol_amount_in: 5_000_000,
+            max_wsol_amount_in: 250_000_000,
+        };
+        assert_eq!(dynamic.minimum(), 5_000_000);
+        assert_eq!(dynamic.maximum(), 250_000_000);
+        assert_eq!(dynamic.name(), "dynamic");
+    }
+
+    #[test]
+    fn dynamic_amount_selection_requires_best_direction() {
+        let dynamic = AmountSelectionConfig::Dynamic {
+            min_wsol_amount_in: 5_000_000,
+            max_wsol_amount_in: 250_000_000,
+        };
+        assert!(validate_amount_selection_execution(dynamic, ExecutionMode::BestDirection).is_ok());
+        assert!(
+            validate_amount_selection_execution(dynamic, ExecutionMode::PumpToMeteora).is_err()
+        );
+        assert!(
+            validate_amount_selection_execution(dynamic, ExecutionMode::MeteoraToPump).is_err()
+        );
+        assert!(validate_amount_selection_execution(
+            AmountSelectionConfig::Fixed {
+                wsol_amount_in: 5_000_000,
+            },
+            ExecutionMode::PumpToMeteora,
+        )
+        .is_ok());
     }
 }

@@ -40,14 +40,22 @@ transaction construction.
 
 - `best-forward`
 - `best-reverse`
+- `best-dynamic-forward`
+- `best-dynamic-reverse`
 - `fixed-forward`
 - `fixed-reverse`
 
-Each invocation runs exactly one atomic transaction and then stops. Run all
-four values to cover both fixed paths and both outcomes of on-chain direction
-selection. Every scenario supplies the same bounded bidirectional BinArray
-coverage superset to the direction-neutral candidate; fixed scenarios still
-execute only their explicitly selected direction.
+Each invocation runs exactly one atomic transaction and then stops. Run the four
+fixed-amount values to cover both fixed paths and both outcomes of on-chain
+direction selection. Run both dynamic values when bounded amount search or its
+client ABI changes. Every scenario supplies the same bounded bidirectional
+BinArray coverage superset to the direction-neutral candidate; fixed-direction
+scenarios still execute only their explicitly selected direction.
+
+Dynamic scenarios read `SURFPOOL_DYNAMIC_MIN_WSOL_INPUT` and
+`SURFPOOL_DYNAMIC_MAX_WSOL_INPUT`. They assert the same atomic profit/residual
+balance invariants and 300,000-CU ceiling as fixed scenarios. The ordinary
+`SURFPOOL_WSOL_INPUT` remains the exact amount for fixed scenarios.
 
 For the best-direction scenarios, `SURFPOOL_ACTIVE_ID_DRIFT_BINS` may be set
 from `-32` through `32`. The harness first captures the Searcher's T0 fixture,

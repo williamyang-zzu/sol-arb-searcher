@@ -81,8 +81,10 @@ deferred choices, and minimum verification requirements.
    both processes explicitly select `historical-spam`.
 5. Each burst attempt uses a fresh cached blockhash, a distinct submission
    nonce/signature, the pre-created reusable ALT,
-   compute-budget instructions, and the pinned executor ABI. Broadcast runs in
-   a bounded background task and never waits for the preceding confirmation.
+   compute-budget instructions, and the pinned executor ABI. Fixed amount is
+   the default; opt-in dynamic amount mode delegates a configured bounded range
+   to the Program and requires best-direction execution. Broadcast runs in a
+   bounded background task and never waits for the preceding confirmation.
 6. When explicitly enabled, Searcher and Executor copy only bounded public
    lifecycle events into an in-process `try_send` queue. A background delivery
    worker retries the local Unix socket until SQLite commit acknowledgement.
@@ -104,6 +106,14 @@ wallet material are excluded.
 The execution mode may be `best-direction`, `pump-to-meteora`, or
 `meteora-to-pump`. Searcher selection and executor direction remain separate;
 the first mode leaves direction selection to the on-chain Program.
+
+Amount selection is independently configured. `AMOUNT_SELECTION_MODE=fixed`
+uses the existing `WSOL_AMOUNT_IN`. `dynamic` uses
+`WSOL_MIN_AMOUNT_IN`/`WSOL_MAX_AMOUNT_IN`, is accepted only with
+`EXECUTION_MODE=best-direction`, and leaves the actual amount to the on-chain
+Program's current-state bounded optimizer. This does not alter Material Event
+selection, burst cadence, Feed contracts, CU envelope settings, or minimum
+profit enforcement.
 
 ## Configuration and safe startup
 
@@ -162,6 +172,10 @@ Searcher candidate construction and the Rust Executor Client's atomic v0
 submission. It accepts only a hash-matched Executor `.so`, generates an
 ephemeral local trader, passes only loopback RPC to Rust, executes one
 controlled transaction, and tears all local state down afterward.
+
+The scenario matrix includes both fixed directions, both fixed-amount
+best-direction outcomes, and dynamic best-direction forward/reverse outcomes.
+All use the same direction-neutral one-to-four BinArray coverage contract.
 
 See [the Surfpool harness guide](tests/surfpool/README.md). The ignored Rust E2E
 is never executed by ordinary `cargo test --workspace`; the outer gated harness

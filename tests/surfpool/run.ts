@@ -52,6 +52,8 @@ const METEORA_ACTIVE_ID_OFFSET = 76;
 type Scenario =
   | "best-forward"
   | "best-reverse"
+  | "best-dynamic-forward"
+  | "best-dynamic-reverse"
   | "fixed-forward"
   | "fixed-reverse";
 
@@ -128,6 +130,8 @@ function scenarioFromEnvironment(): Scenario {
   if (
     value !== "best-forward" &&
     value !== "best-reverse" &&
+    value !== "best-dynamic-forward" &&
+    value !== "best-dynamic-reverse" &&
     value !== "fixed-forward" &&
     value !== "fixed-reverse"
   ) {
@@ -252,10 +256,18 @@ async function setTokenAccountAmount(
   const account = await connection.getAccountInfo(address, "processed");
   if (!account) throw new Error("controlled token account was not found");
   const data = Buffer.from(account.data);
+  const currentAmount = data.readBigUInt64LE(64);
+  const controlledLamports = BigInt(account.lamports) + amount - currentAmount;
+  if (
+    controlledLamports < 0n ||
+    controlledLamports > BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    throw new Error("controlled native token account lamports are out of range");
+  }
   data.writeBigUInt64LE(amount, 64);
   surfnet.setAccount(
     address.toBase58(),
-    account.lamports,
+    Number(controlledLamports),
     data,
     account.owner.toBase58(),
   );
@@ -333,6 +345,19 @@ async function run(): Promise<void> {
     throw new Error("active-id drift fixture requires a best-direction scenario");
   }
   const wsolAmountIn = positiveSafeInteger("SURFPOOL_WSOL_INPUT", "1000000");
+  const minWsolAmountIn = positiveSafeInteger(
+    "SURFPOOL_DYNAMIC_MIN_WSOL_INPUT",
+    "5000000",
+  );
+  const maxWsolAmountIn = positiveSafeInteger(
+    "SURFPOOL_DYNAMIC_MAX_WSOL_INPUT",
+    "250000000",
+  );
+  if (maxWsolAmountIn < minWsolAmountIn) {
+    throw new Error(
+      "SURFPOOL_DYNAMIC_MAX_WSOL_INPUT must not be below SURFPOOL_DYNAMIC_MIN_WSOL_INPUT",
+    );
+  }
   const minProfitLamports = positiveSafeInteger("SURFPOOL_MIN_PROFIT", "1");
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "sol-arb-surfpool-"));
   let surfnet: Surfnet | undefined;
@@ -586,10 +611,15 @@ async function run(): Promise<void> {
         : scenario === "fixed-forward"
           ? "pump-to-meteora"
           : "meteora-to-pump",
+      amountSelectionMode: scenario.startsWith("best-dynamic")
+        ? "dynamic"
+        : "fixed",
       expectedFirstProgram: scenario.endsWith("forward")
         ? PUMP_AMM_PROGRAM_ID.toBase58()
         : METEORA_PROGRAM_ID.toBase58(),
       wsolAmountIn,
+      minWsolAmountIn,
+      maxWsolAmountIn,
       minProfitLamports,
       legacyAtaProbeMint: legacyAtaProbeMint.toBase58(),
       token2022AtaProbeMint: token2022AtaProbeMint.toBase58(),

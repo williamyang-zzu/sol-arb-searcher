@@ -14,7 +14,10 @@ mod tests {
 
     use crate::{
         accounts::{ExecutorAccounts, ProgramIds, FIXED_ACCOUNT_COUNT},
-        instruction::{build_instruction, ExecutionArgs, EXECUTE_BEST_DIRECTION_DISCRIMINATOR},
+        instruction::{
+            build_instruction, DynamicExecutionArgs, ExecutionArgs, FixedExecutionArgs,
+            EXECUTE_BEST_DIRECTION_DISCRIMINATOR, EXECUTE_BEST_DIRECTION_DYNAMIC_DISCRIMINATOR,
+        },
     };
 
     fn update() -> CandidateUpdate {
@@ -59,10 +62,10 @@ mod tests {
             ExecutorAccounts::derive(Pubkey::new_from_array([21; 32]), &update(), &program_ids);
         let instruction = build_instruction(
             ExecutionMode::BestDirection,
-            ExecutionArgs {
+            ExecutionArgs::Fixed(FixedExecutionArgs {
                 wsol_amount_in: 5_000_000,
                 min_profit_lamports: 10_000,
-            },
+            }),
             &accounts,
             &program_ids,
         )
@@ -109,10 +112,10 @@ mod tests {
                 .unwrap();
             let built = build_instruction(
                 mode,
-                ExecutionArgs {
+                ExecutionArgs::Fixed(FixedExecutionArgs {
                     wsol_amount_in: 1,
                     min_profit_lamports: 2,
-                },
+                }),
                 &accounts,
                 &program_ids,
             )
@@ -137,5 +140,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dynamic_best_direction_matches_pinned_idl() {
+        let program_ids = ProgramIds::default();
+        let accounts =
+            ExecutorAccounts::derive(Pubkey::new_from_array([21; 32]), &update(), &program_ids);
+        let instruction = build_instruction(
+            ExecutionMode::BestDirection,
+            ExecutionArgs::Dynamic(DynamicExecutionArgs {
+                min_wsol_amount_in: 5_000_000,
+                max_wsol_amount_in: 250_000_000,
+                min_profit_lamports: 10_000,
+            }),
+            &accounts,
+            &program_ids,
+        )
+        .unwrap();
+        assert_eq!(
+            &instruction.data[..8],
+            &EXECUTE_BEST_DIRECTION_DYNAMIC_DISCRIMINATOR
+        );
+        assert_eq!(instruction.data.len(), 32);
+        assert_eq!(instruction.accounts.len(), FIXED_ACCOUNT_COUNT + 2);
+    }
+
+    #[test]
+    fn dynamic_amount_rejects_fixed_direction_modes() {
+        let program_ids = ProgramIds::default();
+        let accounts =
+            ExecutorAccounts::derive(Pubkey::new_from_array([21; 32]), &update(), &program_ids);
+        let error = build_instruction(
+            ExecutionMode::PumpToMeteora,
+            ExecutionArgs::Dynamic(DynamicExecutionArgs {
+                min_wsol_amount_in: 5_000_000,
+                max_wsol_amount_in: 250_000_000,
+                min_profit_lamports: 10_000,
+            }),
+            &accounts,
+            &program_ids,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("requires best-direction execution"));
     }
 }

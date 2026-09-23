@@ -54,6 +54,12 @@ account superset. The Program still uses execution-time state for every attempt 
 supported directions, choose an eligible direction, require complete fill and
 coverage, execute both legs atomically, and enforce final WSOL profit.
 
+Executor Client amount selection is an independent execution-envelope choice:
+`fixed` remains the default and preserves the historical instruction bytes;
+`dynamic` is opt-in, requires best-direction execution, and delegates a bounded
+minimum/maximum range to the pinned Program. It does not change Material Event
+admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
+
 ## Runtime mode matrix
 
 ### `material-event` — accepted default
@@ -137,6 +143,18 @@ coverage, execute both legs atomically, and enforce final WSOL profit.
   account readiness.
 - It is not equivalent to Surfpool: simulation uses the selected live RPC state,
   while Surfpool is an isolated controlled state clone.
+
+### Amount-selection matrix
+
+- `AMOUNT_SELECTION_MODE=fixed`: uses `WSOL_AMOUNT_IN` and supports either
+  fixed-direction or best-direction execution.
+- `AMOUNT_SELECTION_MODE=dynamic`: uses `WSOL_MIN_AMOUNT_IN` and
+  `WSOL_MAX_AMOUNT_IN`, and is accepted only with
+  `EXECUTION_MODE=best-direction`.
+- `MIN_PROFIT_LAMPORTS`, CU limit/price, ALT, signer, transport and burst cadence
+  retain their existing responsibilities in both modes.
+- The Program caps dynamic maximum by the user's WSOL balance and complete
+  account coverage. Searcher does not estimate or publish an amount.
 
 ### bounded smoke mode — explicit live-send gate
 
@@ -252,6 +270,9 @@ off-chain adapter.
 - Test legacy SPL, supported Token-2022, cashback accounts, account readiness,
   one/both quote-incomplete directions, no profit, rollback, expiry and uncertain
   RPC acknowledgement.
+- When amount selection changes, verify fixed instruction bytes remain pinned,
+  reject dynamic plus fixed direction, check dynamic range validation, v0 packet
+  size, and controlled dynamic forward/reverse CU below the configured ceiling.
 
 ### Monitor or operations change
 
@@ -298,8 +319,10 @@ bash -n ops/scripts/deploy.sh \
 Use the explicitly gated Surfpool harness documented in
 `tests/surfpool/README.md`. It requires an operator-prepared untracked
 configuration and hash-matched executor artifact. Codex must not read those
-values. Run all four route scenarios when ABI, account order, coverage, token
-compatibility, cashback, or transaction construction changes.
+values. Run all four fixed-amount route scenarios when ABI, account order,
+coverage, token compatibility, cashback, or transaction construction changes.
+When dynamic sizing changes, also run `best-dynamic-forward` and
+`best-dynamic-reverse`.
 
 ### Gate 3 — read-only external data plane
 
@@ -325,8 +348,9 @@ guarantee.
 
 - Deterministic Rust tests and strict Clippy cover the primary state machines,
   protocol boundaries, account coverage, sender, Monitor and feed semantics.
-- Four controlled real-protocol Surfpool directions and the Material Event to
-  simulation boundary have passed with the pinned executor artifact.
+- Six controlled real-protocol Surfpool direction/mode combinations and the
+  Material Event to simulation boundary have passed with the pinned executor
+  artifact; the two dynamic paths remain below 300,000 CU.
 - Bounded read-only Yellowstone observations validated compact cold start,
   successful-Swap ingestion and on-demand route materialization without global
   execution-state hydration.
@@ -339,7 +363,8 @@ rewrite merely because a new Codex session lacks conversation history.
 
 ## Explicitly deferred
 
-- Dynamic optimal-size search.
+- Unbounded or cross-pool/global dynamic optimal-size search beyond the pinned
+  Program's bounded supplied-account range.
 - Jito, direct TPU, durable nonce and multi-machine rebroadcast transports.
 - Arbitrary DEX support and arbitrary Token-2022 extensions/hooks.
 - A distributed Monitor backend or cross-host production transport.

@@ -20,6 +20,7 @@ RoroSC7cukdtr1WFantguWKcZ9KTwqjnMRJYo9EcL51
 | `execute_pump_to_meteora` | Client fixes PumpSwap buy, then Meteora sell | `wsol_amount_in: u64`, `min_profit_lamports: u64` |
 | `execute_meteora_to_pump` | Client fixes Meteora buy, then PumpSwap sell | `wsol_amount_in: u64`, `min_profit_lamports: u64` |
 | `execute_best_direction` | Program evaluates the two supported directions for the supplied amount and executes an eligible one | `wsol_amount_in: u64`, `min_profit_lamports: u64` |
+| `execute_best_direction_dynamic` | Program evaluates both directions and a bounded WSOL input range, then executes the complete candidate with greatest absolute gross profit | `min_wsol_amount_in: u64`, `max_wsol_amount_in: u64`, `min_profit_lamports: u64` |
 
 Both arguments must be greater than zero. Amounts use integer token base units;
 for WSOL, one SOL equals 1,000,000,000 lamports.
@@ -32,9 +33,16 @@ actual target-token increase from the first leg as the second-leg input.
 base transaction fees, priority fees, Jito tips, RPC costs, and other costs paid
 outside the user's WSOL token account.
 
+For the dynamic instruction, the minimum must be positive and no greater than
+the maximum. The configured maximum is capped by the user's current WSOL token
+balance and then by the largest amount each direction can quote completely
+inside the supplied BinArray coverage. The Program maximizes absolute quoted
+WSOL profit, not percentage return. Equal-profit choices prefer the smaller
+input; an equal final direction choice retains Pump-to-Meteora precedence.
+
 ## Fixed account interface
 
-All three instructions use the same `ExecuteRoute` account layout. The IDL
+All four instructions use the same `ExecuteRoute` account layout. The IDL
 contains exact ordering, signer, writable, and fixed-address metadata. Client
 implementations should generate or verify account metas from the IDL instead of
 maintaining an independent hand-written order.
@@ -63,8 +71,10 @@ pinned Meteora DLMM Program, and belong to the supplied LB pair.
 
 - Fixed-direction instructions accept the route arrays required by the Meteora
   CPI: at least one and at most eight validated Bin Arrays.
-- `execute_best_direction` accepts at most four candidate Bin Arrays and orders
-  the arrays used by the selected direction before executing the CPI.
+- `execute_best_direction` and `execute_best_direction_dynamic` accept at most
+  four candidate Bin Arrays and order the arrays used by the selected direction
+  before executing the CPI. Each direction's quote remains bounded to two
+  arrays and 16 visited bins.
 
 Transfer-hook accounts must not be appended to this list. The current executor
 rejects Transfer Hook mints.
@@ -95,8 +105,9 @@ executor behavior and deterministic derivation tests.
 For a cashback pool, the Meteora-to-Pump direction requires the trader's
 UserVolumeAccumulator and its WSOL ATA to already exist with the expected owner,
 discriminator, trader, mint, and token-account authority relationships. If
-those accounts are not ready, `execute_best_direction` treats that reverse
-direction as unavailable rather than selecting a sell path that cannot execute.
+those accounts are not ready, both best-direction instructions treat that
+reverse direction as unavailable rather than selecting a sell path that cannot
+execute.
 
 ## Best-direction quote outcomes
 
@@ -116,6 +127,13 @@ The best-direction instruction evaluates each direction independently:
 The searcher should classify these outcomes separately. Missing or stale Bin
 Arrays may cause quote incompleteness; increasing retry frequency does not fix
 an incorrectly constructed account set.
+
+The dynamic instruction uses the same independent-direction semantics, with one
+additional rule: an incomplete larger size does not invalidate smaller complete
+candidates. `BestDirectionQuoteIncomplete` still means that neither direction
+could produce any complete amount at or above the configured minimum.
+`NoProfitableDirection` means that at least one amount/direction was complete,
+but none met `min_profit_lamports`.
 
 ## Atomic invariants
 
@@ -142,11 +160,17 @@ The IDL exposes these Anchor events:
 - `FirstLegCompleted`
 - `SecondLegCompleted`
 - `RouteCompleted`
+- `DynamicAmountSelected`
 
 `RouteCompleted` includes the selected direction, trader, target mint, initial
 and final WSOL balances, first-leg target delta, and second-leg WSOL delta.
 Failed transactions may contain logs from execution attempts but do not emit a
 committed successful state transition.
+
+`DynamicAmountSelected` reports the configured bounds, balance-capped maximum,
+largest complete amount for the selected direction, actual selected input,
+expected output/profit, and bounded-search counters. The existing
+`RouteCompleted` balance fields remain the authority for realized gross profit.
 
 ## Errors relevant to the searcher
 
@@ -177,5 +201,7 @@ separately by `protocol-versions.lock` and described in
 The current account-heavy transaction is expected to use a versioned v0 message
 with a reusable, activated Address Lookup Table. A 300,000 CU limit has been
 used as a validated integration baseline for representative fixed-direction and
-best-direction success paths, but the client must simulate after ABI, protocol,
-account-layout, or runtime changes and retain an explicit safety margin.
+fixed-amount best-direction success paths. The pinned dynamic forward/reverse
+artifact has also completed isolated real-protocol execution within this limit;
+future artifact changes must repeat that acceptance before being treated as
+production-ready.

@@ -153,7 +153,10 @@ mod tests {
     use arb_contracts::{
         Address, CandidateKey, ExecutionProfileId, MarketExecutionContext, SnapshotRef,
     };
-    use arb_executor_program_client::accounts::{ExecutorAccounts, ProgramIds};
+    use arb_executor_program_client::{
+        accounts::{ExecutorAccounts, ProgramIds},
+        instruction::{DynamicExecutionArgs, FixedExecutionArgs},
+    };
     use solana_pubkey::Pubkey;
 
     use super::*;
@@ -237,10 +240,10 @@ mod tests {
         let prepared = build_and_sign(
             candidate,
             ExecutionMode::BestDirection,
-            ExecutionArgs {
+            ExecutionArgs::Fixed(FixedExecutionArgs {
                 wsol_amount_in: 5_000_000,
                 min_profit_lamports: 10_000,
-            },
+            }),
             EnvelopeConfig {
                 compute_unit_limit: 300_000,
                 compute_unit_price_micro_lamports: 300,
@@ -285,10 +288,10 @@ mod tests {
             build_and_sign(
                 candidate.clone(),
                 ExecutionMode::BestDirection,
-                ExecutionArgs {
+                ExecutionArgs::Fixed(FixedExecutionArgs {
                     wsol_amount_in: 5_000_000,
                     min_profit_lamports: 10_000,
-                },
+                }),
                 EnvelopeConfig {
                     compute_unit_limit: 300_000,
                     compute_unit_price_micro_lamports: 300,
@@ -335,10 +338,10 @@ mod tests {
             let prepared = build_and_sign(
                 candidate,
                 ExecutionMode::BestDirection,
-                ExecutionArgs {
+                ExecutionArgs::Fixed(FixedExecutionArgs {
                     wsol_amount_in: 5_000_000,
                     min_profit_lamports: 10_000,
-                },
+                }),
                 EnvelopeConfig {
                     compute_unit_limit: 300_000,
                     compute_unit_price_micro_lamports: 300,
@@ -365,5 +368,36 @@ mod tests {
             assert!(prepared.wire_bytes.len() >= prior_wire_size);
             prior_wire_size = prepared.wire_bytes.len();
         }
+    }
+
+    #[test]
+    fn dynamic_amount_instruction_fits_the_same_v0_account_budget() {
+        let candidate = candidate();
+        let signer = SigningKey::from_test_seed([42; 32]);
+        let alt = reusable_alt(&candidate, &signer);
+        let prepared = build_and_sign(
+            candidate,
+            ExecutionMode::BestDirection,
+            ExecutionArgs::Dynamic(DynamicExecutionArgs {
+                min_wsol_amount_in: 5_000_000,
+                max_wsol_amount_in: 250_000_000,
+                min_profit_lamports: 10_000,
+            }),
+            EnvelopeConfig {
+                compute_unit_limit: 300_000,
+                compute_unit_price_micro_lamports: 300,
+                submission_nonce: SubmissionNonce::new(1),
+            },
+            &alt,
+            &BlockhashSnapshot {
+                blockhash: Hash::new_from_array([7; 32]),
+                context_slot: 110,
+                last_valid_block_height: 200,
+                fetched_at: Instant::now(),
+            },
+            &signer,
+        )
+        .unwrap();
+        assert!(prepared.wire_bytes.len() <= 1_232);
     }
 }

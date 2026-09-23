@@ -48,7 +48,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 ## ADR-005: Keep amount fixed for the initial on-chain selection path
 
-- Status: accepted for the first milestones
+- Status: superseded by ADR-062 for opt-in dynamic execution; retained as the
+  default compatibility mode
 - Decision: pass one `wsol_amount_in`; do not search for an optimal amount in
   the current Program/client contract.
 - Rationale: dynamic amount optimization adds quote work, implementation risk,
@@ -1399,6 +1400,43 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   replay gap, accept the configured boundary, and tolerate an event arriving
   just ahead of the slot watch. Workspace tests, warnings-denied Clippy, and
   formatting remain release gates.
+
+## ADR-062: Add opt-in bounded dynamic sizing without changing Searcher policy
+
+- Status: accepted
+- Date: 2026-09-22
+- Supersedes: ADR-005 only for the new opt-in execution mode. Fixed amount
+  remains the default and all prior fixed-direction/best-direction paths remain
+  supported.
+- Decision: Executor Client exposes `AMOUNT_SELECTION_MODE=fixed|dynamic`.
+  Fixed mode constructs the unchanged pinned instructions with one
+  `WSOL_AMOUNT_IN`. Dynamic mode is valid only with
+  `EXECUTION_MODE=best-direction` and constructs the separately pinned
+  `execute_best_direction_dynamic` instruction with explicit minimum, maximum,
+  and minimum-profit arguments.
+- Decision: Searcher Material Event admission, Trigger/Candidate Feed schemas,
+  burst scheduling, target/pool selection, and account-coverage planning are
+  unchanged. Searcher continues to supply a direction-neutral one-to-four
+  BinArray superset; the Program remains the execution-time quote, direction,
+  amount, full-fill, and final-profit authority.
+- Decision: the Program's dynamic range is bounded first by the user's WSOL
+  token-account balance and then independently by complete quote coverage. A
+  larger incomplete amount does not erase a smaller complete candidate. The
+  winning candidate maximizes absolute gross WSOL profit with deterministic
+  lower-amount and direction tie-breaks.
+- Rationale: fixed 0.005-SOL attempts can leave material absolute profit unused
+  during larger dislocations. Keeping the optimizer behind a new ABI preserves
+  the established fast path and allows direct CU/behavior comparison.
+- Consequence: `executor-version.lock`, the vendored IDL, Program Client, and
+  client configuration form one compatibility update. A 300,000-CU controlled
+  forward/reverse acceptance is the optimization target; exceeding it requires
+  explicit review and may justify up to 350,000 CU, but must not be hidden by
+  weakening coverage, quote accuracy, or post-trade safety. Deterministic tests
+  alone do not authorize mainnet deployment or sending.
+- Verification: the hash-pinned artifact completed controlled dynamic forward
+  and reverse public-state executions at 219,961 CU and 215,963 CU. The full
+  Searcher candidate/ATA/Trigger Feed harness completed the same directions at
+  218,263 CU and 214,248 CU. Both remained under the current target.
 
 ## Decision update rule
 

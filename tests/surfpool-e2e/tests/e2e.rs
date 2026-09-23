@@ -17,7 +17,7 @@ use arb_contracts::{
 };
 use arb_executor_program_client::{
     accounts::{ExecutorAccounts, ProgramIds},
-    instruction::ExecutionArgs,
+    instruction::{DynamicExecutionArgs, ExecutionArgs, FixedExecutionArgs},
 };
 use arb_protocol_adapters::{meteora, pump, token, AccountSnapshot};
 use arb_trigger_feed::{pb::trigger_feed_server::TriggerFeedServer, server::TriggerFeedService};
@@ -67,8 +67,11 @@ struct RuntimeFixture {
     meteora_bin_arrays: Vec<AccountFixture>,
     meteora_bitmap_extension: Option<AccountFixture>,
     execution_mode: String,
+    amount_selection_mode: String,
     expected_first_program: String,
     wsol_amount_in: u64,
+    min_wsol_amount_in: u64,
+    max_wsol_amount_in: u64,
     min_profit_lamports: u64,
     legacy_ata_probe_mint: String,
     token2022_ata_probe_mint: String,
@@ -119,10 +122,7 @@ async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
     let prepared = build_and_sign(
         candidate,
         mode,
-        ExecutionArgs {
-            wsol_amount_in: fixture.wsol_amount_in,
-            min_profit_lamports: fixture.min_profit_lamports,
-        },
+        execution_args(&fixture)?,
         EnvelopeConfig {
             compute_unit_limit: CU_LIMIT,
             compute_unit_price_micro_lamports: 300,
@@ -473,10 +473,7 @@ async fn simulate_ready_candidate(
     let route_transaction = build_and_sign(
         ready,
         execution_mode(&fixture.execution_mode)?,
-        ExecutionArgs {
-            wsol_amount_in: fixture.wsol_amount_in,
-            min_profit_lamports: fixture.min_profit_lamports,
-        },
+        execution_args(fixture)?,
         EnvelopeConfig {
             compute_unit_limit: CU_LIMIT,
             compute_unit_price_micro_lamports: 300,
@@ -487,8 +484,11 @@ async fn simulate_ready_candidate(
         signer,
     )?;
     let simulation = transport.simulate(&route_transaction).await?;
-    if simulation.program_error.is_some() {
-        bail!("prepared-candidate Surfpool simulation reverted");
+    if let Some(program_error) = simulation.program_error {
+        bail!(
+            "prepared-candidate Surfpool simulation reverted: {program_error}; cu_consumed={:?}",
+            simulation.units_consumed,
+        );
     }
     let consumed = simulation
         .units_consumed
@@ -653,6 +653,24 @@ fn execution_mode(value: &str) -> Result<ExecutionMode> {
         "pump-to-meteora" => Ok(ExecutionMode::PumpToMeteora),
         "meteora-to-pump" => Ok(ExecutionMode::MeteoraToPump),
         _ => bail!("unsupported Surfpool execution mode"),
+    }
+}
+
+fn execution_args(fixture: &RuntimeFixture) -> Result<ExecutionArgs> {
+    match fixture.amount_selection_mode.as_str() {
+        "fixed" => Ok(ExecutionArgs::Fixed(FixedExecutionArgs {
+            wsol_amount_in: fixture.wsol_amount_in,
+            min_profit_lamports: fixture.min_profit_lamports,
+        })),
+        "dynamic" if fixture.execution_mode == "best-direction" => {
+            Ok(ExecutionArgs::Dynamic(DynamicExecutionArgs {
+                min_wsol_amount_in: fixture.min_wsol_amount_in,
+                max_wsol_amount_in: fixture.max_wsol_amount_in,
+                min_profit_lamports: fixture.min_profit_lamports,
+            }))
+        }
+        "dynamic" => bail!("dynamic amount selection requires best-direction execution"),
+        _ => bail!("unsupported Surfpool amount selection mode"),
     }
 }
 

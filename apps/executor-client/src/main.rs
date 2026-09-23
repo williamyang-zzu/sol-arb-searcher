@@ -12,7 +12,9 @@ use arb_contracts::{
     AttemptId, ExecutionTrigger, MonitorBurstEndReason, MonitorErrorClass, MonitorEventPayload,
     MonitorProducer, MonitorStage, TriggerId,
 };
-use arb_executor_program_client::instruction::ExecutionArgs;
+use arb_executor_program_client::instruction::{
+    DynamicExecutionArgs, ExecutionArgs, FixedExecutionArgs,
+};
 use arb_monitor_client::MonitorClient;
 use serde::Serialize;
 use sol_arb_executor_client::{
@@ -22,7 +24,7 @@ use sol_arb_executor_client::{
         BurstAction, BurstController, BurstEndReason, ContextRefreshOutcome, OfferOutcome,
     },
     candidate_selector::{self, CandidateQuoteKey},
-    config::{ExecutorConfig, SchedulingMode, SmokeLimits, SubmissionMode},
+    config::{AmountSelectionConfig, ExecutorConfig, SchedulingMode, SmokeLimits, SubmissionMode},
     failure::{classify_transaction_failure, is_best_direction_quote_incomplete},
     intake::CandidateIntake,
     outcome_feedback::{self, MonitoredAttempt, QuoteIncompleteFeedback},
@@ -68,6 +70,25 @@ struct MaterialExecutionRuntime {
 
 fn candidate_validity(candidate: &arb_contracts::CandidateUpdate) -> (u64, u64) {
     (candidate.snapshot.source_slot, candidate.valid_until_slot)
+}
+
+fn execution_args(config: &ExecutorConfig) -> ExecutionArgs {
+    match config.amount_selection {
+        AmountSelectionConfig::Fixed { wsol_amount_in } => {
+            ExecutionArgs::Fixed(FixedExecutionArgs {
+                wsol_amount_in,
+                min_profit_lamports: config.min_profit_lamports,
+            })
+        }
+        AmountSelectionConfig::Dynamic {
+            min_wsol_amount_in,
+            max_wsol_amount_in,
+        } => ExecutionArgs::Dynamic(DynamicExecutionArgs {
+            min_wsol_amount_in,
+            max_wsol_amount_in,
+            min_profit_lamports: config.min_profit_lamports,
+        }),
+    }
 }
 
 struct SubmissionNonceSequence {
@@ -185,7 +206,9 @@ async fn run() -> Result<()> {
             max_duration_secs = limits.duration.as_secs(),
             max_broadcasts = limits.max_broadcasts,
             max_new_target_atas = limits.max_new_target_atas,
-            wsol_amount_in = config.wsol_amount_in,
+            amount_selection_mode = config.amount_selection.name(),
+            min_wsol_amount_in = config.amount_selection.minimum(),
+            max_wsol_amount_in = config.amount_selection.maximum(),
             execution_mode = ?config.mode,
             compute_unit_limit = config.compute_unit_limit,
             compute_unit_price_micro_lamports = config.compute_unit_price_micro_lamports,
@@ -225,7 +248,9 @@ async fn run_material_mode(
             max_duration_secs = limits.duration.as_secs(),
             max_broadcasts = limits.max_broadcasts,
             max_new_target_atas = limits.max_new_target_atas,
-            wsol_amount_in = config.wsol_amount_in,
+            amount_selection_mode = config.amount_selection.name(),
+            min_wsol_amount_in = config.amount_selection.minimum(),
+            max_wsol_amount_in = config.amount_selection.maximum(),
             execution_mode = ?config.mode,
             compute_unit_limit = config.compute_unit_limit,
             compute_unit_price_micro_lamports = config.compute_unit_price_micro_lamports,
@@ -682,10 +707,7 @@ fn build_material_transaction(
     build_and_sign(
         trigger.candidate,
         config.mode,
-        ExecutionArgs {
-            wsol_amount_in: config.wsol_amount_in,
-            min_profit_lamports: config.min_profit_lamports,
-        },
+        execution_args(config),
         EnvelopeConfig {
             compute_unit_limit: config.compute_unit_limit,
             compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
@@ -1225,10 +1247,7 @@ async fn run_continuous(
         let prepared = match build_and_sign(
             candidate,
             config.mode,
-            ExecutionArgs {
-                wsol_amount_in: config.wsol_amount_in,
-                min_profit_lamports: config.min_profit_lamports,
-            },
+            execution_args(&config),
             EnvelopeConfig {
                 compute_unit_limit: config.compute_unit_limit,
                 compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
@@ -1407,10 +1426,7 @@ async fn run_smoke(
         let prepared = match build_and_sign(
             candidate,
             config.mode,
-            ExecutionArgs {
-                wsol_amount_in: config.wsol_amount_in,
-                min_profit_lamports: config.min_profit_lamports,
-            },
+            execution_args(&config),
             EnvelopeConfig {
                 compute_unit_limit: config.compute_unit_limit,
                 compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
@@ -1775,10 +1791,7 @@ async fn run_one_shot(
     let route_transaction = build_and_sign(
         candidate,
         config.mode,
-        ExecutionArgs {
-            wsol_amount_in: config.wsol_amount_in,
-            min_profit_lamports: config.min_profit_lamports,
-        },
+        execution_args(config),
         EnvelopeConfig {
             compute_unit_limit: config.compute_unit_limit,
             compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
