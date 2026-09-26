@@ -1,10 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -96,7 +91,10 @@ function safeErrorSummary(error: unknown): string {
   return message
     .split("\n", 1)[0]
     .replace(/https?:\/\/[^\s"'`]+/giu, "[redacted-url]")
-    .replace(/(?:api[-_]?key|token|authorization)\s*[=:]\s*[^\s,;]+/giu, "$1=[redacted]")
+    .replace(
+      /(?:api[-_]?key|token|authorization)\s*[=:]\s*[^\s,;]+/giu,
+      "$1=[redacted]",
+    )
     .replace(/[A-Za-z0-9_-]{24,}/gu, "[redacted-value]")
     .slice(0, 240);
 }
@@ -157,10 +155,14 @@ function verifyExecutorArtifact(path: string): void {
   const artifact = readFileSync(path);
   const actualHash = createHash("sha256").update(artifact).digest("hex");
   if (actualHash !== lockValue(lock, "executor_so_sha256")) {
-    throw new Error("Executor artifact hash does not match executor-version.lock");
+    throw new Error(
+      "Executor artifact hash does not match executor-version.lock",
+    );
   }
   if (artifact.byteLength !== lockNumber(lock, "executor_so_size_bytes")) {
-    throw new Error("Executor artifact size does not match executor-version.lock");
+    throw new Error(
+      "Executor artifact size does not match executor-version.lock",
+    );
   }
 }
 
@@ -172,7 +174,8 @@ async function captureAccount(
     address,
     "processed",
   );
-  if (!response.value) throw new Error("required protocol account was not found");
+  if (!response.value)
+    throw new Error("required protocol account was not found");
   return {
     address: address.toBase58(),
     owner: response.value.owner.toBase58(),
@@ -262,7 +265,9 @@ async function setTokenAccountAmount(
     controlledLamports < 0n ||
     controlledLamports > BigInt(Number.MAX_SAFE_INTEGER)
   ) {
-    throw new Error("controlled native token account lamports are out of range");
+    throw new Error(
+      "controlled native token account lamports are out of range",
+    );
   }
   data.writeBigUInt64LE(amount, 64);
   surfnet.setAccount(
@@ -309,6 +314,7 @@ function childEnvironment(runtimeFixture: string): NodeJS.ProcessEnv {
     "RUSTC_WRAPPER",
     "CARGO_TARGET_DIR",
     "TERM",
+    "SURFPOOL_E2E_CU_LIMIT",
   ]) {
     if (process.env[name]) child[name] = process.env[name];
   }
@@ -342,7 +348,9 @@ async function run(): Promise<void> {
   const scenario = scenarioFromEnvironment();
   const activeIdDriftBins = boundedActiveIdDrift();
   if (activeIdDriftBins !== 0 && !scenario.startsWith("best")) {
-    throw new Error("active-id drift fixture requires a best-direction scenario");
+    throw new Error(
+      "active-id drift fixture requires a best-direction scenario",
+    );
   }
   const wsolAmountIn = positiveSafeInteger("SURFPOOL_WSOL_INPUT", "1000000");
   const minWsolAmountIn = positiveSafeInteger(
@@ -380,16 +388,20 @@ async function run(): Promise<void> {
     currentStage = "pump-state-load";
     const pumpProgram = getPumpAmmProgram(connection);
     const pumpPool = await pumpProgram.account.pool.fetch(pumpPoolAddress);
-    const pumpGlobal = await pumpProgram.account.globalConfig.fetch(
-      GLOBAL_CONFIG_PDA,
-    );
+    const pumpGlobal =
+      await pumpProgram.account.globalConfig.fetch(GLOBAL_CONFIG_PDA);
     if (
       !pumpPool.baseMint.equals(targetMint) ||
       !pumpPool.quoteMint.equals(NATIVE_MINT)
     ) {
-      throw new Error("Pump pool does not match the requested target/WSOL market");
+      throw new Error(
+        "Pump pool does not match the requested target/WSOL market",
+      );
     }
-    const mintAccount = await connection.getAccountInfo(targetMint, "processed");
+    const mintAccount = await connection.getAccountInfo(
+      targetMint,
+      "processed",
+    );
     if (!mintAccount) throw new Error("target mint was not found");
     const targetTokenProgram = mintAccount.owner;
     if (
@@ -410,7 +422,9 @@ async function run(): Promise<void> {
       "processed",
     );
     if (!token2022ProbeMint?.owner.equals(TOKEN_2022_PROGRAM_ID)) {
-      throw new Error("Token-2022 ATA probe mint is unavailable or incompatible");
+      throw new Error(
+        "Token-2022 ATA probe mint is unavailable or incompatible",
+      );
     }
     currentStage = "local-token-setup";
     surfnet.fundToken(
@@ -467,7 +481,9 @@ async function run(): Promise<void> {
       ? dlmm.lbPair.tokenYMint
       : dlmm.lbPair.tokenXMint;
     if (!otherMint.equals(NATIVE_MINT)) {
-      throw new Error("Meteora pool does not match the requested target/WSOL market");
+      throw new Error(
+        "Meteora pool does not match the requested target/WSOL market",
+      );
     }
     const forwardArrays = await dlmm.getBinArrayForSwap(targetIsX, 2);
     const reverseArrays = await dlmm.getBinArrayForSwap(!targetIsX, 2);

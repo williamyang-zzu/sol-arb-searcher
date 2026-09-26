@@ -68,6 +68,8 @@ struct ActiveBurst {
     next_send_at: Instant,
     submitted_count: u32,
     forced_end: Option<BurstEndReason>,
+    context_refresh_retry_used: bool,
+    context_failure_terminal: bool,
 }
 
 pub struct BurstController {
@@ -145,6 +147,11 @@ impl BurstController {
             .or_else(|| {
                 (active.submitted_count >= self.policy.max_transactions)
                     .then_some(BurstEndReason::MaxTransactions)
+            })
+            .or_else(|| {
+                active
+                    .context_failure_terminal
+                    .then_some(BurstEndReason::ExecutionContextFailure)
             });
         if let Some(reason) = reason {
             let Some(previous) = self.active.take() else {
@@ -232,6 +239,12 @@ impl BurstController {
             .as_mut()
             .filter(|active| active.trigger.trigger_id == burst_id)
         {
+            if active.forced_end == Some(BurstEndReason::ExecutionContextFailure) {
+                return;
+            }
+            if active.context_refresh_retry_used {
+                active.context_failure_terminal = true;
+            }
             active.forced_end = Some(BurstEndReason::ExecutionContextFailure);
         }
     }
@@ -307,6 +320,9 @@ impl BurstController {
 }
 
 fn replace_context_if_newer(active: &mut ActiveBurst, candidate: CandidateUpdate) -> bool {
+    if active.context_failure_terminal {
+        return false;
+    }
     let current_context_version = (
         active.trigger.candidate.snapshot.source_slot,
         active.trigger.candidate.candidate_version,
@@ -321,6 +337,9 @@ fn replace_context_if_newer(active: &mut ActiveBurst, candidate: CandidateUpdate
     // transactions own their clone.
     active.trigger.valid_until_slot = candidate.valid_until_slot;
     active.trigger.candidate = candidate;
+    if active.forced_end == Some(BurstEndReason::ExecutionContextFailure) {
+        active.context_refresh_retry_used = true;
+    }
     active.forced_end = None;
     true
 }
@@ -340,6 +359,8 @@ fn start_burst(
         next_send_at: now,
         submitted_count: 0,
         forced_end: None,
+        context_refresh_retry_used: false,
+        context_failure_terminal: false,
     }
 }
 
@@ -611,6 +632,45 @@ mod tests {
             controller.poll(now, 10_100, 110),
             BurstAction::Send { .. }
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_context_refresh_retry_is_allowed_then_the_burst_ends() {
+        let now = Instant::now();
+        let mut controller = BurstController::new(policy(), Duration::from_secs(1));
+        let burst_id = TriggerId([1; 32]);
+        controller.offer_ready(trigger(1, 1, 700, 50, 10_000), now, 10_000, 100);
+
+        controller.mark_execution_context_failure(burst_id);
+        // Duplicate outcomes from the same in-flight context do not consume
+        // the single refresh retry.
+        controller.mark_execution_context_failure(burst_id);
+        assert!(matches!(
+            controller.poll(now, 10_000, 100),
+            BurstAction::ContextUnavailable { .. }
+        ));
+
+        let mut refreshed = trigger(2, 1, 900, 50, 10_100).candidate;
+        refreshed.snapshot.source_slot = 110;
+        refreshed.valid_until_slot = 240;
+        assert_eq!(
+            controller.refresh_context(refreshed, 110),
+            ContextRefreshOutcome::Refreshed
+        );
+        assert!(matches!(
+            controller.poll(now + Duration::from_secs(1), 11_000, 110),
+            BurstAction::Send { .. }
+        ));
+
+        controller.mark_execution_context_failure(burst_id);
+        assert!(matches!(
+            controller.poll(now + Duration::from_secs(1), 11_000, 110),
+            BurstAction::Ended {
+                reason: BurstEndReason::ExecutionContextFailure,
+                ..
+            }
+        ));
+        assert!(!controller.has_active());
     }
 
     #[tokio::test(start_paused = true)]

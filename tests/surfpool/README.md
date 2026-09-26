@@ -54,8 +54,11 @@ scenarios still execute only their explicitly selected direction.
 
 Dynamic scenarios read `SURFPOOL_DYNAMIC_MIN_WSOL_INPUT` and
 `SURFPOOL_DYNAMIC_MAX_WSOL_INPUT`. They assert the same atomic profit/residual
-balance invariants and 300,000-CU ceiling as fixed scenarios. The ordinary
-`SURFPOOL_WSOL_INPUT` remains the exact amount for fixed scenarios.
+balance invariants and a 300,000-CU ceiling by default. For protocol fixtures
+that legitimately exceed that target, `SURFPOOL_E2E_CU_LIMIT` may raise only
+the isolated acceptance ceiling, with a hard maximum of 350,000 CU, so the
+actual requirement can be measured without weakening production defaults. The
+ordinary `SURFPOOL_WSOL_INPUT` remains the exact amount for fixed scenarios.
 
 For the best-direction scenarios, `SURFPOOL_ACTIVE_ID_DRIFT_BINS` may be set
 from `-32` through `32`. The harness first captures the Searcher's T0 fixture,

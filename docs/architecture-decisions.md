@@ -1433,10 +1433,34 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   explicit review and may justify up to 350,000 CU, but must not be hidden by
   weakening coverage, quote accuracy, or post-trade safety. Deterministic tests
   alone do not authorize mainnet deployment or sending.
-- Verification: the hash-pinned artifact completed controlled dynamic forward
-  and reverse public-state executions at 219,961 CU and 215,963 CU. The full
-  Searcher candidate/ATA/Trigger Feed harness completed the same directions at
-  218,263 CU and 214,248 CU. Both remained under the current target.
+- Verification update (2026-09-26): after strict minimum enforcement and
+  monotonic boundary-inversion optimization, the hash-pinned full Searcher
+  candidate/ATA/Trigger Feed harness completed an active Token-2022 fixture at
+  298,860 CU forward and 260,051 CU reverse. Fixed forward/reverse regressions
+  completed at 181,724 and 169,910 CU. All remained under the 300,000-CU target.
+
+## ADR-063: Bound quote-incomplete recovery to one newer context per burst
+
+- Status: accepted
+- Date: 2026-09-26
+- Decision: the first quote-incomplete result for an active Material Event
+  burst invalidates its current execution context and pauses later send ticks.
+  One strictly newer Candidate Feed context may resume that same burst without
+  changing its trigger identity, deadline, cadence or submitted count. If the
+  refreshed context also returns quote-incomplete, the burst ends with
+  `ExecutionContextFailure`.
+- Decision: duplicate terminal outcomes from transactions already in flight on
+  the same invalidated context do not consume the retry. Ordinary
+  `NoProfitableDirection` remains a probability-path result and does not pause
+  or terminate a burst.
+- Rationale: context refresh is necessary for a short active-id/account race,
+  but an unbounded sequence of newer versions with the same unusable coverage
+  can repeatedly pay fees without changing the structural result. One bounded
+  retry separates a recoverable stale snapshot from a route shape that should
+  wait for an independent later Material Event.
+- Consequence: Searcher publication and feed schemas are unchanged. Already
+  built/submitted transactions are never cancelled, and a pending stronger
+  trigger may start after the failed burst ends.
 
 ## Decision update rule
 

@@ -51,7 +51,19 @@ use tokio::{
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 
-const CU_LIMIT: u32 = 300_000;
+const DEFAULT_CU_LIMIT: u32 = 300_000;
+const MAX_TEST_CU_LIMIT: u32 = 350_000;
+
+fn configured_cu_limit() -> Result<u32> {
+    let value = env::var("SURFPOOL_E2E_CU_LIMIT")
+        .unwrap_or_else(|_| DEFAULT_CU_LIMIT.to_string())
+        .parse::<u32>()
+        .context("SURFPOOL_E2E_CU_LIMIT must be an unsigned integer")?;
+    if !(DEFAULT_CU_LIMIT..=MAX_TEST_CU_LIMIT).contains(&value) {
+        bail!("SURFPOOL_E2E_CU_LIMIT must be between {DEFAULT_CU_LIMIT} and {MAX_TEST_CU_LIMIT}");
+    }
+    Ok(value)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,7 +136,7 @@ async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
         mode,
         execution_args(&fixture)?,
         EnvelopeConfig {
-            compute_unit_limit: CU_LIMIT,
+            compute_unit_limit: configured_cu_limit()?,
             compute_unit_price_micro_lamports: 300,
             submission_nonce: SubmissionNonce::new(1),
         },
@@ -146,7 +158,7 @@ async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
     let consumed = meta["computeUnitsConsumed"]
         .as_u64()
         .context("Surfpool transaction CU value is missing")?;
-    if consumed == 0 || consumed > u64::from(CU_LIMIT) {
+    if consumed == 0 || consumed > u64::from(configured_cu_limit()?) {
         bail!("Surfpool transaction exceeded the CU acceptance range");
     }
     let final_wsol = token_balance(&fixture.rpc_url, accounts.user_wsol).await?;
@@ -475,7 +487,7 @@ async fn simulate_ready_candidate(
         execution_mode(&fixture.execution_mode)?,
         execution_args(fixture)?,
         EnvelopeConfig {
-            compute_unit_limit: CU_LIMIT,
+            compute_unit_limit: configured_cu_limit()?,
             compute_unit_price_micro_lamports: 300,
             submission_nonce: SubmissionNonce::new(u128::from(submission_nonce)),
         },
@@ -493,7 +505,7 @@ async fn simulate_ready_candidate(
     let consumed = simulation
         .units_consumed
         .context("prepared-candidate simulation CU value is missing")?;
-    if consumed == 0 || consumed > u64::from(CU_LIMIT) {
+    if consumed == 0 || consumed > u64::from(configured_cu_limit()?) {
         bail!("prepared-candidate simulation exceeded the CU acceptance range");
     }
     Ok(consumed)

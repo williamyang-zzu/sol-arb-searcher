@@ -113,7 +113,10 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
   context is fenced at or after the event slot.
 - If active context expires or receives quote-incomplete feedback before a
   replacement is ready, Executor skips that send tick. It does not build with
-  known-stale coverage or extend the original burst deadline.
+  known-stale coverage or extend the original burst deadline. Quote-incomplete
+  feedback permits one strictly newer execution-context retry for that burst;
+  the same failure after that refresh ends the burst as an execution-context
+  failure instead of paying repeatedly for structurally incomplete attempts.
 - Trader-side account readiness is control-plane state. Within one Executor
   process, an ATA or cashback prerequisite that has been validated or created
   is reused from a bounded in-memory readiness cache. Persisted entries receive
