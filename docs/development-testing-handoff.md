@@ -352,8 +352,12 @@ guarantee.
 - Deterministic Rust tests and strict Clippy cover the primary state machines,
   protocol boundaries, account coverage, sender, Monitor and feed semantics.
 - Six controlled real-protocol Surfpool direction/mode combinations and the
-  Material Event to simulation boundary have passed with the pinned executor
-  artifact; the two dynamic paths remain below 300,000 CU.
+  Material Event to simulation boundary have passed on the baseline route with
+  the pinned executor artifact. Multi-pool pressure testing found that dynamic
+  CU remains state-sensitive: the A13 route stays below 300,000 CU, while a
+  denser DD3A route still exceeds the reviewed 350,000-CU ceiling after
+  conservative Pump-boundary inversion. Treat the dynamic multi-pool CU release
+  gate as open; fixed execution remains the compatibility path.
 - Bounded read-only Yellowstone observations validated compact cold start,
   successful-Swap ingestion and on-demand route materialization without global
   execution-state hydration.

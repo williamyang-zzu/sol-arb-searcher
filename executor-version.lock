@@ -3,7 +3,7 @@
 # is not, by itself, proof that the same binary is deployed on-chain.
 
 format_version = 1
-captured_date = "2026-09-26"
+captured_date = "2026-09-27"
 
 [executor]
 repository = "../sol-arb-executor"
@@ -16,8 +16,8 @@ anchor_program_version = "0.1.0"
 [artifacts]
 idl_path = "idl/sol_arb_executor.json"
 idl_sha256 = "f67e161cebf005fdf5fd11d19108d98dbd6adc9c979c4d8cd960a4eed0026a58"
-executor_so_sha256 = "477899704fb7b9d803ec33880f64147f9e232f17b7431d1f43e97b96ba5b4988"
-executor_so_size_bytes = 472464
+executor_so_sha256 = "5181a5f66f9d3390d76307ae470edf352e0a90f310d8b4956ffa0eb2ea54665a"
+executor_so_size_bytes = 471136
 
 [protocol_sources]
 pump_public_docs_commit = "9c82f61cb711b044a17f770ab8ce9f9bdf78f333"
