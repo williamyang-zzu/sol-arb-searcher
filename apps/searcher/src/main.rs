@@ -625,6 +625,8 @@ async fn main() -> Result<()> {
         config.snapshot_rpc_url.clone(),
         config.rpc_timeout,
         config.snapshot_rpc_timeout,
+        config.snapshot_rpc_mode,
+        config.snapshot_page_size,
     )?;
     let (sender, mut receiver) = mpsc::channel(config.event_channel_capacity);
     let (swap_sender, mut swap_receiver) = mpsc::channel(config.swap_event_channel_capacity);

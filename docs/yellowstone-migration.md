@@ -359,6 +359,37 @@ The reopened local/read-only scale gate is therefore closed; first physical
 systemd Linux deployment remains the active operational gate. No live-send
 authority follows from this acceptance.
 
+### Cursor-paginated directory snapshots
+
+Large standard `getProgramAccounts` responses are not a portable cold-start
+contract: one provider rejected the request at HTTP policy level and another
+rejected the large response through JSON-RPC. Searcher therefore exposes an
+explicit snapshot RPC mode. The default `helius-v2` mode uses the provider's
+cursor-paginated `getProgramAccountsV2` method for both Pump and Meteora
+directories; `standard` remains available for endpoints that can serve the
+ordinary Solana method.
+
+Every page keeps the pinned discriminator, WSOL-mint memcmp and prefix-only
+`dataSlice`. It intentionally does not restore an exact `dataSize` filter,
+because compatible pool accounts may append fields. Pagination terminates only
+when the response omits its continuation key, not when a page contains fewer
+than the configured limit. Page responses are context-fenced, merged by public
+account address and bounded against repeated cursors and excessive page count.
+A failed or malformed page invalidates the whole reconciliation; Searcher does
+not publish a partially discovered universe. Yellowstone still subscribes
+before the snapshot and its bounded recovery buffer remains responsible for
+account writes observed while all pages are being collected.
+
+A full paginated directory can take longer than one Yellowstone connection.
+Completing all pages therefore installs an in-process directory baseline before
+the recovery generation is accepted. If a stream discontinuity invalidates
+that generation, the next recovery overlaps the baseline context by one slot,
+uses `changedSinceSlot` to fetch only changed relationship accounts, merges by
+address, and re-runs the complete Pump/Meteora join. The cached baseline never
+becomes publishable state by itself; the current recovery generation must still
+pass the ordinary buffer, source-readiness and continuity gates. A process
+restart without an accepted checkpoint still performs a new full snapshot.
+
 ## Probe command
 
 The endpoint must be supplied explicitly. Do not place a real authorization

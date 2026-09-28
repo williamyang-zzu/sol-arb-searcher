@@ -17,6 +17,24 @@ pub enum IngestionTransport {
     Wss,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotRpcMode {
+    Standard,
+    HeliusV2,
+}
+
+impl FromStr for SnapshotRpcMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "standard" => Ok(Self::Standard),
+            "helius-v2" => Ok(Self::HeliusV2),
+            _ => bail!("SEARCHER_SNAPSHOT_RPC_MODE must be standard or helius-v2"),
+        }
+    }
+}
+
 impl FromStr for IngestionTransport {
     type Err = anyhow::Error;
 
@@ -49,6 +67,8 @@ impl fmt::Debug for SecretString {
 pub struct SearcherConfig {
     pub rpc_url: String,
     pub snapshot_rpc_url: String,
+    pub snapshot_rpc_mode: SnapshotRpcMode,
+    pub snapshot_page_size: usize,
     pub ingestion_transport: IngestionTransport,
     pub grpc_url: Option<String>,
     pub grpc_x_token: Option<SecretString>,
@@ -97,6 +117,13 @@ impl SearcherConfig {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| rpc_url.clone());
+        let snapshot_rpc_mode = SnapshotRpcMode::from_str(
+            &env::var("SEARCHER_SNAPSHOT_RPC_MODE").unwrap_or_else(|_| "helius-v2".to_owned()),
+        )?;
+        let snapshot_page_size = parse("SEARCHER_SNAPSHOT_PAGE_SIZE", "5000")?;
+        if !(1..=10_000).contains(&snapshot_page_size) {
+            bail!("SEARCHER_SNAPSHOT_PAGE_SIZE must be between 1 and 10000");
+        }
         let ingestion_transport = IngestionTransport::from_str(
             &env::var("SEARCHER_INGESTION_TRANSPORT").unwrap_or_else(|_| "yellowstone".to_owned()),
         )?;
@@ -273,6 +300,8 @@ impl SearcherConfig {
         Ok(Self {
             rpc_url,
             snapshot_rpc_url,
+            snapshot_rpc_mode,
+            snapshot_page_size,
             ingestion_transport,
             grpc_url,
             grpc_x_token,

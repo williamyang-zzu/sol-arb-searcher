@@ -1462,6 +1462,46 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   built/submitted transactions are never cancelled, and a pending stronger
   trigger may start after the failed burst ends.
 
+## ADR-064: Page large directory snapshots without weakening discovery filters
+
+- Status: accepted
+- Date: 2026-09-28
+- Decision: Searcher supports an explicit snapshot RPC mode. `helius-v2` uses
+  cursor-paginated `getProgramAccountsV2` for the Pump and Meteora directories;
+  `standard` preserves the ordinary Solana `getProgramAccounts` compatibility
+  path. The selected mode and endpoint fail closed and never trigger a silent
+  provider fallback.
+- Decision: every page retains the pinned discriminator, WSOL relationship
+  memcmp and prefix-only data slice. Exact account-size filtering remains
+  forbidden for these append-compatible pool layouts. Pagination continues
+  until the provider returns no continuation key, even when an intermediate
+  page is empty or smaller than the configured limit.
+- Decision: each page must satisfy the startup slot fence. Accounts are merged
+  deterministically by address, continuation keys may not repeat, the total
+  page count is bounded, and a page failure invalidates the complete snapshot.
+  The existing subscription-first recovery buffer continues to replay writes
+  received while pagination is in progress.
+- Decision: after all pages and the cross-DEX join complete, the relationship
+  directory is retained as an in-process baseline even if a concurrent
+  Yellowstone discontinuity invalidates that recovery generation. A subsequent
+  recovery overlaps the baseline context by one slot, requests V2
+  `changedSinceSlot` pages, merges changed accounts by address and repeats the
+  complete join. The baseline is never published without the new generation's
+  normal source-readiness, buffer and continuity acceptance.
+- Rationale: full standard GPA responses for large pool programs exceeded the
+  practical response policy of tested providers. Truncating the directory,
+  restoring a fixed `dataSize`, or silently accepting partial pages would hide
+  viable markets and violate recovery completeness; provider pagination solves
+  the transport scale problem without changing target selection or on-chain
+  execution authority.
+- Verification: deterministic tests cover request filters, cursor propagation,
+  terminal and empty continuation pages, malformed cursors and context fences.
+  Incremental merge tests cover deterministic replacement and insertion for
+  both protocol directories.
+  A secret-safe one-page provider contract probe confirmed the expected nested
+  context/accounts/pagination response shape. Workspace quality gates and a
+  separately authorized read-only cold-start observation remain required.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

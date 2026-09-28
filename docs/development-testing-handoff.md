@@ -175,6 +175,16 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
   snapshot context, replays ordered writes, and publishes only synchronized
   state. A checkpoint is used only when its schema, protocol pins, replay range,
   and continuity checks all pass.
+- Large Pump/Meteora directory reads use the explicitly selected snapshot RPC
+  mode. `helius-v2` follows the provider cursor until no pagination key remains;
+  `standard` retains ordinary Solana GPA compatibility. A failed, malformed or
+  cyclic page fails the entire reconciliation rather than publishing a partial
+  universe.
+- A completed Helius V2 directory is retained as an in-process recovery
+  baseline even when a concurrent Yellowstone discontinuity invalidates that
+  recovery generation. The next generation overlaps `changedSinceSlot`, merges
+  only changed relationship accounts, and still remains unpublished until the
+  new live-stream generation passes its continuity checks.
 - The checkpoint stores compact public relationship/continuity state, not
   private ranking inputs or every route's execution accounts.
 - The complete cross-DEX universe is cheap directory state. Expensive token
