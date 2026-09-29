@@ -1502,6 +1502,31 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   context/accounts/pagination response shape. Workspace quality gates and a
   separately authorized read-only cold-start observation remain required.
 
+## ADR-065: Bound asynchronous quote-incomplete feedback by account shape
+
+- Status: accepted
+- Date: 2026-09-28
+- Decision: quote-incomplete feedback applies to the active Burst when its
+  Trigger identity and execution-account shape still match, even if Searcher
+  published a newer source slot/version before the older transaction outcome
+  arrived. The already-installed newer context counts as the Burst's one
+  permitted retry. A quote-incomplete result from a later distinct context
+  terminates the Burst with `ExecutionContextFailure`.
+- Decision: duplicate or out-of-order feedback from the same/older context is
+  ignored. Feedback for an inactive Trigger or a genuinely replaced account
+  shape remains stale and cannot terminate the active Burst.
+- Rationale: at high send frequency, asynchronous confirmation can lag behind
+  periodic same-shape context refresh. Requiring an exact source version made
+  every failure appear stale and allowed a structurally unquotable route to run
+  until timeout, defeating ADR-063's one-retry bound.
+- Consequence: Trigger/Candidate Feed schemas, chain instruction contracts and
+  profitability behavior do not change. Already submitted transactions are
+  not cancelled; the change only bounds subsequent scheduling after distinct
+  execution contexts return the same structural quote failure.
+- Verification: Burst Controller tests cover proactive refresh before the
+  first failure, duplicate failure delivery, one newer retry, continued refresh
+  and deterministic termination after the next distinct failed context.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

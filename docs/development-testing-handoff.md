@@ -117,6 +117,10 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
   feedback permits one strictly newer execution-context retry for that burst;
   the same failure after that refresh ends the burst as an execution-context
   failure instead of paying repeatedly for structurally incomplete attempts.
+  Feedback matching the same Trigger and execution-account shape remains
+  relevant when confirmation arrives after a newer source version was already
+  installed: that newer version is counted as the one retry, preventing
+  continuous same-shape refresh from hiding every asynchronous failure.
 - Trader-side account readiness is control-plane state. Within one Executor
   process, an ATA or cashback prerequisite that has been validated or created
   is reused from a bounded in-memory readiness cache. Persisted entries receive

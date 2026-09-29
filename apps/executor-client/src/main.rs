@@ -919,20 +919,20 @@ async fn run_material_burst_loop(
             feedback = feedback_receiver.recv() => {
                 if let Some(feedback) = feedback {
                     if let Some(trigger_id) = feedback.trigger_id {
-                        let applies_to_active_context = controller.active_trigger().is_some_and(|active| {
+                        let applies_to_active_shape = controller.active_trigger().is_some_and(|active| {
                             active.trigger_id == trigger_id
                                 && CandidateQuoteKey::from(&active.candidate) == feedback.quote_key
-                                && active.candidate.snapshot.source_slot
-                                    == feedback.candidate_source_slot
-                                && active.candidate.candidate_version
-                                    == feedback.candidate_version
                         });
-                        if applies_to_active_context {
-                            controller.mark_execution_context_failure(trigger_id);
+                        if applies_to_active_shape {
+                            controller.mark_execution_context_failure_for_version(
+                                trigger_id,
+                                feedback.candidate_source_slot,
+                                feedback.candidate_version,
+                            );
                         } else {
                             tracing::debug!(
                                 ?trigger_id,
-                                "stale quote-incomplete feedback ignored after execution-context refresh"
+                                "quote-incomplete feedback ignored for an inactive or replaced account shape"
                             );
                         }
                     }

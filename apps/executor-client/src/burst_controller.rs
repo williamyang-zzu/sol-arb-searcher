@@ -70,6 +70,7 @@ struct ActiveBurst {
     forced_end: Option<BurstEndReason>,
     context_refresh_retry_used: bool,
     context_failure_terminal: bool,
+    latest_quote_incomplete_version: Option<(u64, u64)>,
 }
 
 pub struct BurstController {
@@ -234,16 +235,51 @@ impl BurstController {
     }
 
     pub fn mark_execution_context_failure(&mut self, burst_id: TriggerId) {
+        let Some(version) = self.active.as_ref().and_then(|active| {
+            (active.trigger.trigger_id == burst_id).then_some((
+                active.trigger.candidate.snapshot.source_slot,
+                active.trigger.candidate.candidate_version,
+            ))
+        }) else {
+            return;
+        };
+        self.mark_execution_context_failure_for_version(burst_id, version.0, version.1);
+    }
+
+    pub fn mark_execution_context_failure_for_version(
+        &mut self,
+        burst_id: TriggerId,
+        candidate_source_slot: u64,
+        candidate_version: u64,
+    ) {
         if let Some(active) = self
             .active
             .as_mut()
             .filter(|active| active.trigger.trigger_id == burst_id)
         {
-            if active.forced_end == Some(BurstEndReason::ExecutionContextFailure) {
+            let failed_version = (candidate_source_slot, candidate_version);
+            if active
+                .latest_quote_incomplete_version
+                .is_some_and(|latest| failed_version <= latest)
+            {
                 return;
             }
+            active.latest_quote_incomplete_version = Some(failed_version);
             if active.context_refresh_retry_used {
                 active.context_failure_terminal = true;
+            } else {
+                let active_version = (
+                    active.trigger.candidate.snapshot.source_slot,
+                    active.trigger.candidate.candidate_version,
+                );
+                if active_version > failed_version {
+                    // A newer context was already installed before this
+                    // asynchronous failure arrived. Count that context as the
+                    // one permitted retry so continuously refreshed versions
+                    // cannot make every failure look stale forever.
+                    active.context_refresh_retry_used = true;
+                    return;
+                }
             }
             active.forced_end = Some(BurstEndReason::ExecutionContextFailure);
         }
@@ -361,6 +397,7 @@ fn start_burst(
         forced_end: None,
         context_refresh_retry_used: false,
         context_failure_terminal: false,
+        latest_quote_incomplete_version: None,
     }
 }
 
@@ -671,6 +708,46 @@ mod tests {
             }
         ));
         assert!(!controller.has_active());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn asynchronous_failures_cannot_be_hidden_by_continuous_context_refresh() {
+        let now = Instant::now();
+        let mut controller = BurstController::new(policy(), Duration::from_secs(1));
+        let burst_id = TriggerId([1; 32]);
+        controller.offer_ready(trigger(1, 1, 700, 50, 10_000), now, 10_000, 100);
+
+        // The feed installs version 2 before version 1's landed failure is
+        // observed. Version 2 is therefore the single permitted retry.
+        let mut version_two = trigger(2, 1, 900, 50, 10_100).candidate;
+        version_two.snapshot.source_slot = 110;
+        version_two.valid_until_slot = 240;
+        assert_eq!(
+            controller.refresh_context(version_two, 110),
+            ContextRefreshOutcome::Refreshed
+        );
+        controller.mark_execution_context_failure_for_version(burst_id, 100, 1);
+        assert!(matches!(
+            controller.poll(now + Duration::from_secs(1), 11_000, 110),
+            BurstAction::Send { .. }
+        ));
+
+        // A later feed refresh cannot make version 2's failure stale forever.
+        let mut version_three = trigger(3, 1, 900, 50, 10_200).candidate;
+        version_three.snapshot.source_slot = 120;
+        version_three.valid_until_slot = 250;
+        assert_eq!(
+            controller.refresh_context(version_three, 120),
+            ContextRefreshOutcome::Refreshed
+        );
+        controller.mark_execution_context_failure_for_version(burst_id, 110, 2);
+        assert!(matches!(
+            controller.poll(now + Duration::from_secs(2), 12_000, 120),
+            BurstAction::Ended {
+                reason: BurstEndReason::ExecutionContextFailure,
+                ..
+            }
+        ));
     }
 
     #[tokio::test(start_paused = true)]

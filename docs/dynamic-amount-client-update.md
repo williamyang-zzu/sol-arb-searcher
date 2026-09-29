@@ -34,6 +34,19 @@ The Program—not Searcher or Executor Client—caps the maximum by available WS
 requires complete current-state quote coverage, selects the actual amount and
 direction, and enforces final gross profit atomically.
 
+The pinned Program first quotes the exact configured minimum in both directions.
+It expands the bounded amount search only for a direction whose minimum quote has
+positive gross spread. Candidate amounts are still re-quoted exactly and the same
+final profit check remains authoritative. This avoids paying the full dynamic
+search cost for directions that cannot improve at the minimum without moving
+selection or safety into the client.
+
+`BestDirectionQuoteIncomplete` remains a route-coverage failure, not a signal to
+increase the Program's internal visited-bin limit. Executor Client allows one
+newer execution-context retry for a burst and then terminates repeated failures
+for the same account shape. Asynchronous feedback from an older send therefore
+cannot be hidden indefinitely by continuously refreshed context versions.
+
 ## Verification boundary
 
 Required gates are:
@@ -47,9 +60,12 @@ Required gates are:
    may be explicitly reviewed up to 350,000 CU instead of weakening correctness
    solely to meet the target.
 
-The accepted public-state fixture completed direct dynamic forward and reverse
-transactions at 219,961 CU and 215,963 CU. The repository-owned end-to-end
-candidate/ATA/Trigger Feed paths completed at 218,263 CU and 214,248 CU.
+The established public-state fixture completed direct dynamic forward and
+reverse transactions at 258,926 CU and 221,307 CU under a 300,000-CU limit. A
+denser public-state route completed at 321,796 CU and 281,947 CU under the
+documented 350,000-CU review ceiling. These measurements justify retaining the
+300,000-CU ordinary target while allowing a separately simulated 350,000-CU
+budget for dense dynamic routes; they do not justify a blanket limit increase.
 
 No documentation or deterministic test result authorizes a mainnet deployment
 or transaction broadcast.
