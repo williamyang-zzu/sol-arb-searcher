@@ -33,6 +33,7 @@ use yellowstone_grpc_proto::prelude::{
 use crate::ingestion::{
     ChainEvent, ContinuityFailure, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan,
 };
+use crate::recovery::{runtime_resume_request, AppliedReplayCursor};
 use crate::swap_observation::{
     decode_successful_swap_logs_isolated, decode_swap_cpi_event, prefer_meteora_swap2_per_call,
     EventDecodeFailure, SwapDecodeBatch, SwapObservation, ANCHOR_EVENT_CPI_TAG,
@@ -42,6 +43,10 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const FILTER_DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_ACCOUNT_PREFIX_LEN: u64 = meteora::SUPPORT_ACCOUNT_PREFIX_LEN as u64;
 const REPLAY_SETTLE_SLOTS: u64 = 2;
+
+#[cfg(test)]
+#[path = "yellowstone_recovery_tests.rs"]
+mod recovery_tests;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FailureStage {
@@ -56,6 +61,7 @@ enum FailureStage {
     TransactionDecode,
     EventQueue,
     SwapQueue,
+    SlotContinuity,
 }
 
 impl FailureStage {
@@ -72,6 +78,7 @@ impl FailureStage {
             Self::TransactionDecode => "transaction_decode",
             Self::EventQueue => "event_queue",
             Self::SwapQueue => "swap_queue",
+            Self::SlotContinuity => "slot_continuity",
         }
     }
 }
@@ -102,6 +109,8 @@ enum LocalFailure {
     EventReceiverClosed,
     SwapReceiverClosed,
     SubscriptionControlClosed,
+    DeadSlot,
+    ReplayTimeout,
 }
 
 impl fmt::Display for LocalFailure {
@@ -129,6 +138,8 @@ enum FailureReason {
     ConnectTimeout,
     Transport,
     ProtocolDecode,
+    ChainContinuity,
+    ReplayTimeout,
     Unknown,
 }
 
@@ -150,6 +161,8 @@ impl FailureReason {
             Self::ConnectTimeout => "connect_timeout",
             Self::Transport => "transport",
             Self::ProtocolDecode => "protocol_decode",
+            Self::ChainContinuity => "chain_continuity",
+            Self::ReplayTimeout => "replay_timeout",
             Self::Unknown => "unknown",
         }
     }
@@ -282,6 +295,11 @@ pub struct YellowstoneSource {
     endpoint: String,
     x_token: Option<String>,
     connect_timeout: Duration,
+    runtime_cursor: Option<watch::Receiver<Option<AppliedReplayCursor>>>,
+    connection_epoch: Option<watch::Sender<u64>>,
+    replay_overlap_slots: u64,
+    max_replay_slots: u64,
+    replay_timeout: Duration,
 }
 
 impl YellowstoneSource {
@@ -296,7 +314,30 @@ impl YellowstoneSource {
             endpoint: normalize_endpoint(endpoint)?,
             x_token,
             connect_timeout,
+            runtime_cursor: None,
+            connection_epoch: None,
+            replay_overlap_slots: 32,
+            max_replay_slots: 4096,
+            replay_timeout: Duration::from_secs(30),
         })
+    }
+
+    /// Enables consumer-fenced runtime replay without changing the wire schema.
+    #[must_use]
+    pub fn with_runtime_replay(
+        mut self,
+        cursor: watch::Receiver<Option<AppliedReplayCursor>>,
+        connection_epoch: watch::Sender<u64>,
+        overlap_slots: u64,
+        max_replay_slots: u64,
+        timeout: Duration,
+    ) -> Self {
+        self.runtime_cursor = Some(cursor);
+        self.connection_epoch = Some(connection_epoch);
+        self.replay_overlap_slots = overlap_slots;
+        self.max_replay_slots = max_replay_slots;
+        self.replay_timeout = timeout;
+        self
     }
 
     #[allow(clippy::too_many_lines)] // Keep one connection's replay and stream state transitions together.
@@ -310,6 +351,7 @@ impl YellowstoneSource {
         subscriptions: &mut watch::Receiver<SubscriptionPlan>,
         startup_mode: &watch::Sender<StartupMode>,
         resume: Option<ResumeRequest>,
+        connection_id: u64,
     ) -> Result<()> {
         let mut client = self
             .connect()
@@ -379,7 +421,7 @@ impl YellowstoneSource {
             }
             Err(error) => return Err(staged(FailureStage::Subscribe, error)),
         };
-        startup_mode.send_replace(match replay_decision {
+        let mode = match replay_decision {
             ReplayDecision::Snapshot => StartupMode::Snapshot,
             ReplayDecision::Replay {
                 from_slot,
@@ -391,13 +433,31 @@ impl YellowstoneSource {
                 from_slot,
                 target_slot,
             },
-        });
+        };
+        startup_mode.send_replace(mode);
+        if let Some(epoch) = &self.connection_epoch {
+            epoch.send_replace(connection_id);
+        }
+        events
+            .send(ChainEvent::ConnectionStarted {
+                connection_id,
+                mode,
+            })
+            .await
+            .map_err(|_| {
+                staged(
+                    FailureStage::EventQueue,
+                    anyhow!(LocalFailure::EventReceiverClosed),
+                )
+            })?;
         ready.send_replace(true);
 
         let mut replay_target = match replay_decision {
             ReplayDecision::Replay { target_slot, .. } => Some(target_slot),
             ReplayDecision::Snapshot => None,
         };
+        let replay_live_floor = replay_target;
+        let replay_deadline = tokio::time::Instant::now() + self.replay_timeout;
 
         let mut keepalive = interval(KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -470,39 +530,40 @@ impl YellowstoneSource {
                                     "Yellowstone protocol event rejected without interrupting stream"
                                 );
                             }
-                            for observation in normalized.observations {
+                            // Historical replay repairs account state only. It
+                            // cannot authorize a new activation in another lane.
+                            for observation in normalized.observations.into_iter().filter(|observation| {
+                                replay_allows_swap(replay_target, replay_live_floor, observation.slot())
+                            }) {
                                 try_emit_swap(swaps, observation)
                                     .map_err(|error| staged(FailureStage::SwapQueue, error))?;
                             }
                         }
                         Some(UpdateOneof::Slot(slot)) => {
-                            if let Some(failure) = slot_continuity_failure(slot.status) {
-                                try_emit(
-                                    events,
-                                    ChainEvent::GapDetected(failure),
-                                )
-                                .map_err(|error| staged(FailureStage::EventQueue, error))?;
-                            } else {
-                                slots.send_if_modified(|current| {
-                                    if slot.slot > *current {
-                                        *current = slot.slot;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                });
-                                if replay_target.is_some_and(|target| {
-                                    slot.slot >= target.saturating_add(REPLAY_SETTLE_SLOTS)
-                                }) {
-                                    let target_slot = replay_target
-                                        .take()
-                                        .expect("checked replay target must be present");
-                                    try_emit(
-                                        events,
-                                        ChainEvent::ReplayComplete { target_slot },
-                                    )
-                                    .map_err(|error| staged(FailureStage::EventQueue, error))?;
+                            if slot_continuity_failure(slot.status).is_some() {
+                                return Err(staged(FailureStage::SlotContinuity, LocalFailure::DeadSlot));
+                            }
+                            slots.send_if_modified(|current| {
+                                if slot.slot > *current {
+                                    *current = slot.slot;
+                                    true
+                                } else {
+                                    false
                                 }
+                            });
+                            if slot.status == SlotStatus::SlotCompleted as i32 {
+                                try_emit(events, ChainEvent::AppliedSlotFence {
+                                    connection_id, completed_slot: slot.slot,
+                                }).map_err(|error| staged(FailureStage::EventQueue, error))?;
+                            }
+                            if slot.status == SlotStatus::SlotCompleted as i32 && replay_target.is_some_and(|target| {
+                                slot.slot >= target.saturating_add(REPLAY_SETTLE_SLOTS)
+                            }) {
+                                let target_slot = replay_target
+                                    .take()
+                                    .expect("checked replay target must be present");
+                                try_emit(events, ChainEvent::ReplayComplete { target_slot })
+                                    .map_err(|error| staged(FailureStage::EventQueue, error))?;
                             }
                         }
                         Some(UpdateOneof::Ping(_)) => {
@@ -513,6 +574,9 @@ impl YellowstoneSource {
                         }
                         Some(_) | None => {}
                     }
+                }
+                () = tokio::time::sleep_until(replay_deadline), if replay_target.is_some() => {
+                    return Err(staged(FailureStage::ReplayCapability, LocalFailure::ReplayTimeout));
                 }
             }
         }
@@ -566,14 +630,33 @@ impl RealtimeSource for YellowstoneSource {
                     &mut subscriptions,
                     &startup_mode,
                     resume,
+                    connection_attempt,
                 )
                 .await
             {
-                if *startup_mode.borrow() != StartupMode::Pending {
-                    resume = None;
+                if connection_started_at.elapsed() >= Duration::from_secs(30) {
+                    reconnect_delay = Duration::from_millis(250);
                 }
-                ready.send_replace(false);
+                // Only an ordinary failure of a fully synchronized connection
+                // can use its consumer-acknowledged cursor. Replay failures,
+                // decoding/control failures and queue overflow use snapshots.
                 let diagnostic = diagnose_failure(&error);
+                resume = if diagnostic.stage == FailureStage::StreamReceive
+                    || diagnostic.stage == FailureStage::KeepaliveSend
+                    || diagnostic.stage == FailureStage::PingResponseSend
+                {
+                    runtime_resume_request(
+                        self.runtime_cursor
+                            .as_ref()
+                            .and_then(|cursor| *cursor.borrow()),
+                        connection_attempt,
+                        self.replay_overlap_slots,
+                        self.max_replay_slots,
+                    )
+                } else {
+                    None
+                };
+                ready.send_replace(false);
                 tracing::warn!(
                     stage = diagnostic.stage.as_str(),
                     reason = diagnostic.reason.as_str(),
@@ -626,6 +709,10 @@ fn decide_replay(
     }
 }
 
+fn replay_allows_swap(target: Option<u64>, live_floor: Option<u64>, slot: u64) -> bool {
+    target.is_none() && live_floor.is_none_or(|floor| slot > floor)
+}
+
 fn normalize_endpoint(value: &str) -> Result<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -671,7 +758,7 @@ fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
             "slots".to_owned(),
             SubscribeRequestFilterSlots {
                 filter_by_commitment: Some(false),
-                interslot_updates: Some(false),
+                interslot_updates: Some(true),
             },
         )]),
         transactions: HashMap::from([
@@ -953,6 +1040,8 @@ fn diagnose_failure(error: &anyhow::Error) -> FailureDiagnostic {
                 (FailureReason::LocalControlClosed, "control_closed")
             }
             LocalFailure::StreamEnded => (FailureReason::RemoteStreamEnded, "end_of_stream"),
+            LocalFailure::DeadSlot => (FailureReason::ChainContinuity, "dead_slot"),
+            LocalFailure::ReplayTimeout => (FailureReason::ReplayTimeout, "catch_up_deadline"),
         };
         return FailureDiagnostic {
             stage,
@@ -1146,10 +1235,10 @@ fn slot_continuity_failure(status: i32) -> Option<ContinuityFailure> {
 }
 
 fn continuity_failure_for_error(error: &anyhow::Error) -> ContinuityFailure {
-    if diagnose_failure(error).reason == FailureReason::LocalQueueOverflow {
-        ContinuityFailure::QueueOverflow
-    } else {
-        ContinuityFailure::StreamDisconnected
+    match diagnose_failure(error).reason {
+        FailureReason::LocalQueueOverflow => ContinuityFailure::QueueOverflow,
+        FailureReason::ChainContinuity => ContinuityFailure::DeadSlot,
+        _ => ContinuityFailure::StreamDisconnected,
     }
 }
 
@@ -1844,5 +1933,14 @@ mod tests {
             decide_replay(request, Some(900), 999),
             ReplayDecision::Snapshot
         );
+    }
+
+    #[test]
+    fn replay_never_admits_historical_swaps_even_after_completion() {
+        assert!(!replay_allows_swap(Some(1100), Some(1100), 1102));
+        assert!(!replay_allows_swap(None, Some(1100), 1099));
+        assert!(!replay_allows_swap(None, Some(1100), 1100));
+        assert!(replay_allows_swap(None, Some(1100), 1101));
+        assert!(replay_allows_swap(None, None, 100));
     }
 }

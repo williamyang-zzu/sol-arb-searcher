@@ -1527,6 +1527,57 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   first failure, duplicate failure delivery, one newer retry, continued refresh
   and deterministic termination after the next distinct failed context.
 
+## ADR-066: Prefer consumer-fenced runtime replay and discard stale activations
+
+- Status: accepted
+- Date: 2026-10-07
+- Decision: ordinary runtime Yellowstone transport failures prefer retained
+  full in-process relationship directories plus provider-verified bounded
+  replay. This supersedes unconditional snapshot recovery for that case only;
+  startup checkpoint handling and the existing snapshot fallback remain.
+- Decision: a runtime cursor is a consumer acknowledgement of a completed-slot
+  marker on the FIFO account lane, belonging to the failed connection and
+  advanced only in synchronized state with a complete baseline. Latest observed
+  slots, transaction timestamps, and blockhash contexts are not recovery cursors.
+  Connection epoch checks additionally fence the independent Swap/readiness lanes.
+- Decision: replay must cover the full overlap interval and complete within a
+  configured finite deadline. Missing capability, retention gaps, replay
+  failures, queue overflow, dead slots, or absence of a complete baseline select
+  the existing fail-closed snapshot path. A compact checkpoint does not replace
+  the full runtime directory; optimizing that disk format is deferred.
+- Decision: replayed transactions repair state only and cannot generate burst
+  activations. Recovery drops pending activations, invalidates old materializer
+  generations and execution state, retains cheap market relationships, and
+  publishes nothing until synchronized. New execution contexts are hydrated on
+  demand after recovery; old BinArray contents are not treated as fresh.
+- Decision: rebuilding the intersection merges the retained full directory with
+  replay-applied relationships, preserving unchanged previously unjoined pools.
+  Newly observed unjoined pools are retained in the refreshed full baseline too,
+  so future recoveries can join them when the other venue appears. This is a
+  local merge, not another full RPC scan.
+- Decision: Searcher prunes expired pending work before preparation and again
+  before publication with the existing shared activation-age setting. Executor
+  retains its independent deadline validation. Process-level overrides must
+  agree. An expired pending event is journaled as `TriggerExpired` with the
+  redacted reason `searcher-pending-age-expired`.
+- Rationale: a transport interruption should not force minutes of directory
+  pagination when continuity can be repaired safely. Recovery latency must never
+  turn historical market events into fresh triggers.
+- Consequence: no chain Program, ABI, Trigger/Candidate wire format, signing,
+  amount selection, burst policy, or wallet permissions change. Tests use local
+  controlled gRPC failures; provider capability acceptance is read-only.
+- Verification (2026-10-07): controlled transport tests cover ordinary
+  disconnect/replay, unavailable capability, insufficient retention, rejected
+  replay subscription, timeout and dead-slot fallback. Pending-age boundaries,
+  account FIFO fences and two-stage joins across recoveries are deterministic
+  regressions. The configured provider's read-only probe observed all core
+  streams, historical replay and completed-slot catch-up; its optional health
+  RPC was unavailable. No wallet operation or transaction was performed.
+- Remaining live gate: the capability probe is not a full Searcher reconnect
+  soak test. Measure actual directory/dependency recovery latency and stale
+  activation counts in a follow-up read-only production observation before
+  claiming long-running operational acceptance.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

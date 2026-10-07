@@ -40,7 +40,7 @@ use sol_arb_searcher::{
         WarmRouteDiagnostics,
     },
     publisher::CandidatePublisher,
-    recovery::RecoveryBuffer,
+    recovery::{AppliedReplayCursor, RecoveryBuffer},
     rpc::{ReconciliationSnapshot, RpcReconciler, SupportReconciliationSnapshot},
     swap_observation::SwapObservation,
     universe::MarketUniverse,
@@ -103,6 +103,7 @@ struct MaterialDiagnostics {
     route_changed: u64,
     published: u64,
     no_subscriber: u64,
+    expired_pending: u64,
 }
 
 struct PendingMaterialEvent {
@@ -295,6 +296,21 @@ impl MaterialRuntime {
     fn prune_context_leases(&mut self, now_unix_ms: u64) {
         self.context_leases
             .retain(|_, lease| lease.expires_at_unix_ms >= now_unix_ms);
+    }
+
+    fn prune_pending(&mut self, now_unix_ms: u64, maximum_age: Duration) {
+        let maximum_ms = u64::try_from(maximum_age.as_millis()).unwrap_or(u64::MAX);
+        self.pending.retain(|pending| {
+            if now_unix_ms.saturating_sub(pending.signal.observed_at_unix_ms) <= maximum_ms {
+                return true;
+            }
+            let mut payload =
+                material_event_monitor_payload(&pending.signal, MonitorStage::TriggerExpired);
+            payload.normalized_error = Some("searcher-pending-age-expired".to_owned());
+            let _ = self.monitor.try_emit(payload);
+            self.diagnostics.expired_pending = self.diagnostics.expired_pending.saturating_add(1);
+            false
+        });
     }
 
     fn clear_market_state(&mut self) {
@@ -630,18 +646,30 @@ async fn main() -> Result<()> {
     )?;
     let (sender, mut receiver) = mpsc::channel(config.event_channel_capacity);
     let (swap_sender, mut swap_receiver) = mpsc::channel(config.swap_event_channel_capacity);
+    let (runtime_cursor_sender, runtime_cursor_receiver) =
+        watch::channel(None::<AppliedReplayCursor>);
+    let (connection_epoch_sender, connection_epoch_receiver) = watch::channel(0_u64);
     let source: Arc<dyn RealtimeSource> = match config.ingestion_transport {
-        IngestionTransport::Yellowstone => Arc::new(YellowstoneSource::new(
-            config
-                .grpc_url
-                .as_deref()
-                .context("Yellowstone ingestion endpoint is missing")?,
-            config
-                .grpc_x_token
-                .as_ref()
-                .map(|token| token.expose().to_owned()),
-            config.grpc_connect_timeout,
-        )?),
+        IngestionTransport::Yellowstone => Arc::new(
+            YellowstoneSource::new(
+                config
+                    .grpc_url
+                    .as_deref()
+                    .context("Yellowstone ingestion endpoint is missing")?,
+                config
+                    .grpc_x_token
+                    .as_ref()
+                    .map(|token| token.expose().to_owned()),
+                config.grpc_connect_timeout,
+            )?
+            .with_runtime_replay(
+                runtime_cursor_receiver,
+                connection_epoch_sender,
+                config.replay_overlap_slots,
+                config.max_replay_slots,
+                config.runtime_replay_timeout,
+            ),
+        ),
         IngestionTransport::Wss => Arc::new(WssRealtimeSource::new(
             config
                 .wss_url
@@ -712,6 +740,8 @@ async fn main() -> Result<()> {
     let mut materialization_state = MaterializationState::default();
     let mut materialization_diagnostics = MaterializationRunDiagnostics::default();
     let mut recovery_generation = 0_u64;
+    let mut source_connection_id = 0_u64;
+    let mut runtime_replay_active = false;
     let mut replay_active = matches!(startup_mode, StartupMode::Replay { .. });
     let mut accept_swap_metrics = !replay_active;
     let mut replay_checkpoint_support = loaded_checkpoint.as_ref().map(|_| Vec::new());
@@ -788,7 +818,11 @@ async fn main() -> Result<()> {
                     ingestion_diagnostics.meteora_swaps_received =
                         ingestion_diagnostics.meteora_swaps_received.saturating_add(1);
                 }
-                if accept_swap_metrics {
+                if accept_swap_metrics && registry.health() == RegistryHealth::Synced
+                    && *source_ready_receiver.borrow()
+                    && (config.ingestion_transport != IngestionTransport::Yellowstone
+                        || *connection_epoch_receiver.borrow() == source_connection_id)
+                {
                     let live_head_slot = (*slot_receiver.borrow()).max(registry.latest_slot());
                     registry.observe_slot(live_head_slot);
                     registry.observe_slot(swap.slot());
@@ -975,12 +1009,13 @@ async fn main() -> Result<()> {
                     registry.reset_rolling_metrics(Instant::now());
                     ingestion_diagnostics.reset_swap_funnel();
                     metrics_were_warm = false;
-                    accept_swap_metrics = true;
+                    accept_swap_metrics = registry.health() == RegistryHealth::Synced;
                     material_runtime.clear_market_state();
                 }
                 if source_ready
                     && recovery_needed
                     && !recovery_active
+                    && config.ingestion_transport != IngestionTransport::Yellowstone
                 {
                     spawn_recovery(
                         reconciler.clone(),
@@ -1290,6 +1325,92 @@ async fn main() -> Result<()> {
                 let Some(event) = event else {
                     break;
                 };
+                // These markers use the same FIFO as accounts. Watch-based
+                // readiness or the live slot clock must never overtake them.
+                match event {
+                    ChainEvent::ConnectionStarted { connection_id, mode } => {
+                        let is_initial = source_connection_id == 0;
+                        source_connection_id = connection_id;
+                        if is_initial { continue; }
+                        while swap_receiver.try_recv().is_ok() {}
+                        accept_swap_metrics = false;
+                        publisher.clear();
+                        material_runtime.clear_market_state();
+                        match mode {
+                            StartupMode::Replay { .. } => {
+                                replay_active = true;
+                                runtime_replay_active = true;
+                                recovery_active = false;
+                                recovery_needed = false;
+                                support_refresh_active = false;
+                                recovery_buffer.clear();
+                                registry.retain_materialized_scopes(&BTreeSet::new());
+                                replay_checkpoint_support = Some(Vec::new());
+                                registry.set_health(RegistryHealth::Recovering);
+                                tracing::info!(connection_id, "runtime account replay started");
+                            }
+                            StartupMode::Snapshot | StartupMode::Pending => {
+                                replay_active = false;
+                                runtime_replay_active = false;
+                                if !recovery_active {
+                                    spawn_recovery(reconciler.clone(), recovery_sender.clone(), recovery_generation);
+                                    recovery_active = true;
+                                    recovery_needed = false;
+                                }
+                                tracing::info!(connection_id, "runtime snapshot fallback started");
+                            }
+                        }
+                        continue;
+                    }
+                    ChainEvent::AppliedSlotFence { connection_id, completed_slot } => {
+                        if connection_id == source_connection_id
+                            && registry.health() == RegistryHealth::Synced
+                            && *source_ready_receiver.borrow()
+                            && reconciler.has_directory_baseline(completed_slot)
+                        {
+                            runtime_cursor_sender.send_if_modified(|cursor| {
+                                if cursor.is_some_and(|old| old.connection_id == connection_id && old.completed_slot >= completed_slot) {
+                                    return false;
+                                }
+                                *cursor = Some(AppliedReplayCursor { connection_id, completed_slot });
+                                true
+                            });
+                        }
+                        continue;
+                    }
+                    ChainEvent::GapDetected(failure) => {
+                        ingestion_diagnostics.gaps = ingestion_diagnostics.gaps.saturating_add(1);
+                        replay_active = false;
+                        runtime_replay_active = false;
+                        if failure != sol_arb_searcher::ingestion::ContinuityFailure::StreamDisconnected {
+                            runtime_cursor_sender.send_replace(None);
+                        }
+                        accept_swap_metrics = false;
+                        registry.reset_rolling_metrics(Instant::now());
+                        metrics_were_warm = false;
+                        replay_checkpoint_support = None;
+                        recovery_generation = recovery_generation.saturating_add(1);
+                        let _ = checkpoint.recovering().await;
+                        subscription_sender.send_replace(SubscriptionPlan::targeted(recovery_generation, Vec::new()));
+                        publisher.clear();
+                        material_runtime.clear_market_state();
+                        materialization_state.invalidate_removed(&BTreeSet::new());
+                        materialization_state.cache.clear();
+                        while swap_receiver.try_recv().is_ok() {}
+                        support_refresh_active = false;
+                        registry.set_health(RegistryHealth::Recovering);
+                        recovery_buffer.clear();
+                        recovery_needed = true;
+                        if config.ingestion_transport != IngestionTransport::Yellowstone
+                            && !recovery_active && *source_ready_receiver.borrow() {
+                            spawn_recovery(reconciler.clone(), recovery_sender.clone(), recovery_generation);
+                            recovery_active = true;
+                            recovery_needed = false;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 let event_time = unix_ms()?;
                 if recovery_active || recovery_needed || support_refresh_active {
                     let buffered = match event {
@@ -1303,11 +1424,8 @@ async fn main() -> Result<()> {
                             true
                         }
                         ChainEvent::ReplayComplete { .. } => true,
-                        ChainEvent::GapDetected(_) => {
-                            ingestion_diagnostics.gaps =
-                                ingestion_diagnostics.gaps.saturating_add(1);
-                            false
-                        }
+                        ChainEvent::ConnectionStarted { .. } | ChainEvent::AppliedSlotFence { .. } => unreachable!("handled FIFO control marker"),
+                        ChainEvent::GapDetected(_) => unreachable!("handled FIFO gap marker"),
                         ChainEvent::TokenProgramLookupFailed => {
                             ingestion_diagnostics.token_owner_lookup_failed = ingestion_diagnostics
                                 .token_owner_lookup_failed
@@ -1378,6 +1496,30 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         registry.observe_slot(target_slot);
+                        if runtime_replay_active {
+                            let merged = reconciler.merge_replayed_directory(
+                                registry.universe().pump_directory(),
+                                registry.universe().meteora_directory(),
+                                target_slot,
+                            );
+                            let Ok(universe) = merged else {
+                                runtime_cursor_sender.send_replace(None);
+                                replay_active = false;
+                                runtime_replay_active = false;
+                                accept_swap_metrics = false;
+                                replay_checkpoint_support = None;
+                                recovery_generation = recovery_generation.saturating_add(1);
+                                let _ = checkpoint.recovering().await;
+                                spawn_recovery(reconciler.clone(), recovery_sender.clone(), recovery_generation);
+                                recovery_active = true;
+                                recovery_needed = false;
+                                tracing::warn!("runtime directory merge unavailable; snapshot fallback selected");
+                                continue;
+                            };
+                            registry.replace_universe(universe);
+                            runtime_replay_active = false;
+                            tracing::info!(target_slot, "runtime directory replay applied without snapshot RPC");
+                        }
                         let current_support_accounts = registry.support_account_addresses();
                         let previous_support_accounts =
                             replay_checkpoint_support.take().unwrap_or_default();
@@ -1436,35 +1578,7 @@ async fn main() -> Result<()> {
                             "bounded checkpoint replay completed"
                         );
                     }
-                    ChainEvent::GapDetected(_) => {
-                        ingestion_diagnostics.gaps = ingestion_diagnostics.gaps.saturating_add(1);
-                        replay_active = false;
-                        accept_swap_metrics = false;
-                        registry.reset_rolling_metrics(Instant::now());
-                        metrics_were_warm = false;
-                        replay_checkpoint_support = None;
-                        recovery_generation = recovery_generation.saturating_add(1);
-                        let _ = checkpoint.recovering().await;
-                        subscription_sender.send_replace(SubscriptionPlan::targeted(
-                            recovery_generation,
-                            Vec::new(),
-                        ));
-                        registry.set_health(RegistryHealth::Degraded);
-                        publisher.clear();
-                        registry.set_health(RegistryHealth::Recovering);
-                        recovery_buffer.clear();
-                        recovery_needed = true;
-                        if !recovery_active && *source_ready_receiver.borrow() {
-                            spawn_recovery(
-                                reconciler.clone(),
-                                recovery_sender.clone(),
-                                recovery_generation,
-                            );
-                            recovery_active = true;
-                            recovery_needed = false;
-                        }
-                        continue;
-                    }
+                    ChainEvent::GapDetected(_) => unreachable!("handled FIFO gap marker"),
                     ChainEvent::TokenProgram { mint, program } => {
                         ingestion_diagnostics.token_programs =
                             ingestion_diagnostics.token_programs.saturating_add(1);
@@ -1491,11 +1605,13 @@ async fn main() -> Result<()> {
                         // This compatibility event contributes liveness only.
                         drop((signature, program));
                     }
+                    ChainEvent::ConnectionStarted { .. } | ChainEvent::AppliedSlotFence { .. } => unreachable!("handled FIFO control marker"),
                 }
             }
         }
         if config.selection_mode == SelectionMode::MaterialEvent {
             material_runtime.prune_context_leases(unix_ms()?);
+            material_runtime.prune_pending(unix_ms()?, config.material_activation_max_age);
         }
         let material_preparation_due = config.selection_mode == SelectionMode::MaterialEvent
             && (!material_runtime.pending.is_empty()
@@ -1503,6 +1619,9 @@ async fn main() -> Result<()> {
         if evaluation_due
             && (dirty_candidates.is_dirty() || material_preparation_due)
             && registry.health() == RegistryHealth::Synced
+            && *source_ready_receiver.borrow()
+            && (config.ingestion_transport != IngestionTransport::Yellowstone
+                || *connection_epoch_receiver.borrow() == source_connection_id)
             && (config.selection_mode == SelectionMode::MaterialEvent
                 || registry.rolling_metrics_are_warm(Instant::now()))
         {
@@ -1521,7 +1640,19 @@ async fn main() -> Result<()> {
                 },
             );
         }
-        if config.selection_mode == SelectionMode::MaterialEvent {
+        if config.selection_mode == SelectionMode::MaterialEvent
+            && (!*source_ready_receiver.borrow()
+                || (config.ingestion_transport == IngestionTransport::Yellowstone
+                    && *connection_epoch_receiver.borrow() != source_connection_id))
+        {
+            publisher.clear();
+            continue;
+        }
+        if config.selection_mode == SelectionMode::MaterialEvent
+            && *source_ready_receiver.borrow()
+            && (config.ingestion_transport != IngestionTransport::Yellowstone
+                || *connection_epoch_receiver.borrow() == source_connection_id)
+        {
             let now_unix_ms = unix_ms()?;
             publish_ready_material_triggers(&registry, &config, &mut material_runtime, now_unix_ms);
             publish_material_contexts(
@@ -1536,6 +1667,7 @@ async fn main() -> Result<()> {
                     registry_health = ?registry.health(),
                     latest_slot = registry.latest_slot(),
                     pending_material_events = material_runtime.pending.len(),
+                    pending_material_events_expired = material_runtime.diagnostics.expired_pending,
                     material_events_detected = material_runtime.diagnostics.detected,
                     pump_buy_swaps_received = ingestion_diagnostics.pump_buy_swaps_received,
                     pump_sell_swaps_received = ingestion_diagnostics.pump_sell_swaps_received,
@@ -1894,12 +2026,17 @@ fn reconcile_materialization_scope(
     });
 }
 
+#[allow(clippy::too_many_lines)] // Keep validation, publication and journaling in one auditable path.
 fn publish_ready_material_triggers(
     registry: &PoolRegistry,
     config: &SearcherConfig,
     runtime: &mut MaterialRuntime,
     now_unix_ms: u64,
 ) {
+    runtime.prune_pending(now_unix_ms, config.material_activation_max_age);
+    if registry.health() != RegistryHealth::Synced {
+        return;
+    }
     let current_slot = registry.latest_slot();
     let mut retained = VecDeque::with_capacity(runtime.pending.len());
     while let Some(mut pending) = runtime.pending.pop_front() {
@@ -2011,6 +2148,10 @@ fn publish_material_contexts(
     publisher: &mut CandidatePublisher,
     now_unix_ms: u64,
 ) {
+    if registry.health() != RegistryHealth::Synced {
+        publisher.clear();
+        return;
+    }
     runtime.prune_context_leases(now_unix_ms);
     let current_slot = registry.latest_slot();
     let mut next_candidate_version = runtime.next_candidate_version;
@@ -2333,6 +2474,44 @@ fn material_event_is_fresh_at_ingest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_material_work_is_removed_before_hydration_and_publication() {
+        let (sender, _) = broadcast::channel(4);
+        let mut runtime = MaterialRuntime::new(sender, 1, 4);
+        let key = CandidateKey {
+            target_mint: Address::new([1; 32]),
+            pump_pool: Address::new([2; 32]),
+            meteora_pool: Address::new([3; 32]),
+        };
+        let selection = MaterialRouteSelection {
+            key,
+            scope: MaterializationScope::Exact(key),
+        };
+        let signal = MaterialSignal {
+            trigger_id: TriggerId([4; 32]),
+            trigger_venue: TriggerVenue::Pump,
+            target_mint: key.target_mint,
+            trigger_pool: key.pump_pool,
+            trigger_slot: 100,
+            observed_at: Instant::now(),
+            observed_at_unix_ms: 1_000,
+            trigger_signature: "fixture-signature".to_owned(),
+            trigger_trade_quote_lamports: 50_000_000,
+            trigger_trade_side: MaterialTradeSide::Buy,
+            price_move_bps: 700,
+        };
+        runtime.enqueue(selection, signal);
+        runtime.prune_pending(11_000, Duration::from_secs(10));
+        assert_eq!(runtime.pending.len(), 1); // inclusive boundary matches Executor
+        runtime.prune_pending(11_001, Duration::from_secs(10));
+        assert!(runtime.pending.is_empty());
+        assert!(runtime.pinned_scopes().is_empty());
+        assert!(runtime.minimum_context_slots().is_empty());
+        assert_eq!(runtime.diagnostics.expired_pending, 1);
+        runtime.prune_pending(20_000, Duration::from_secs(10));
+        assert_eq!(runtime.diagnostics.expired_pending, 1);
+    }
 
     #[test]
     fn material_event_ingest_freshness_rejects_replayed_backlog() {

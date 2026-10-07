@@ -189,6 +189,24 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
   recovery generation. The next generation overlaps `changedSinceSlot`, merges
   only changed relationship accounts, and still remains unpublished until the
   new live-stream generation passes its continuity checks.
+- Ordinary runtime Yellowstone transport disconnects prefer a bounded replay
+  over that retained full directory. The cursor is acknowledged only after a
+  completed-slot marker passes through the same FIFO as account application,
+  while the registry is synchronized. The live slot watch is not a cursor.
+  Replay support must cover the entire overlap range and catch up within
+  `SEARCHER_RUNTIME_REPLAY_TIMEOUT_MS`; unsupported/expired replay, replay
+  failure, overflow, and dead slots select snapshot recovery. A compact-only
+  checkpoint restore has no full in-process baseline and cannot yet take this
+  runtime fast path; it falls back once before subsequent reconnects can reuse
+  the resulting complete baseline. Disk checkpoint semantics are unchanged.
+- Replay is state repair only: no replayed Swap can activate a burst. New
+  connection markers and account updates share a FIFO, while connection epoch
+  checks prevent readiness-watch changes from authorizing old-generation work.
+  Material publication remains disabled until the directory/dependency fence is
+  synchronized. Recovery invalidates pending events and in-flight materialization
+  generations; normal pending work also expires before preparation/publication
+  using the shared `EXECUTOR_MATERIAL_ACTIVATION_MAX_AGE_MS`. Apply an override to
+  both Searcher and Executor, not just the Executor command.
 - The checkpoint stores compact public relationship/continuity state, not
   private ranking inputs or every route's execution accounts.
 - The complete cross-DEX universe is cheap directory state. Expensive token
@@ -375,6 +393,13 @@ guarantee.
 - Bounded read-only Yellowstone observations validated compact cold start,
   successful-Swap ingestion and on-demand route materialization without global
   execution-state hydration.
+- Runtime recovery verification (2026-10-07): 274 workspace tests pass; the
+  three externally orchestrated Surfpool tests remain explicitly ignored in
+  this offline run. Controlled gRPC reconnect/fallback tests and strict Clippy
+  pass. The configured provider reports replay capability and emits historical
+  events plus completed-slot catch-up fences. A full production Searcher
+  disconnect/recovery soak remains distinct and is the next read-only gate;
+  this change does not authorize live trading or require a Program upgrade.
 - Deployment scripts pass offline orchestration tests but not yet a physical
   systemd Linux acceptance.
 

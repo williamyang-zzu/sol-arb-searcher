@@ -227,6 +227,13 @@ closed into a new recovery rather than publishing partial state. G3 is also
 complete: a versioned public-state checkpoint enables bounded `from_slot`
 replay only when the provider covers the full interval; incompatible, stale,
 incomplete, or discontinuous recovery falls back to a fenced full snapshot.
+ADR-066 adds runtime short-disconnect recovery: reuse the complete in-process
+directory with consumer-fenced bounded replay when the provider covers the
+entire interval; otherwise retain snapshot recovery. Recovery transactions cannot
+activate bursts, and expired pending work is dropped before preparation/publication.
+The compact disk checkpoint format remains unchanged and is not a full runtime
+baseline. Actual production reconnect latency remains a read-only observation
+gate, distinct from deterministic transport tests and provider capability probing.
 G4 read-only operational parity is complete: deterministic tests, four
 controlled Surfpool paths, Yellowstone cold start, bounded replay, checkpoint
 persistence, capability probing, and account-state parity all passed. Searcher

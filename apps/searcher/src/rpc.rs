@@ -267,6 +267,46 @@ impl RpcReconciler {
             .map_err(|_| anyhow!("directory baseline cache lock is poisoned"))
     }
 
+    #[must_use]
+    pub fn has_directory_baseline(&self, completed_slot: u64) -> bool {
+        self.directory_baseline.read().is_ok_and(|baseline| {
+            baseline
+                .as_ref()
+                .is_some_and(|baseline| baseline.context_slot <= completed_slot)
+        })
+    }
+
+    /// Rebuild the intersection from the complete cached directory and applied
+    /// updates. Unchanged, previously unjoined pools must not be forgotten.
+    ///
+    /// # Errors
+    /// Returns an error when a full in-process baseline is unavailable.
+    pub fn merge_replayed_directory(
+        &self,
+        pumps: Vec<pump::PumpPoolDirectorySnapshot>,
+        pairs: Vec<meteora::MeteoraPairDirectorySnapshot>,
+        context_slot: u64,
+    ) -> Result<crate::universe::MarketUniverse> {
+        let baseline = self
+            .directory_baseline()?
+            .ok_or_else(|| anyhow!("complete runtime directory baseline unavailable"))?;
+        let pump_pools = merge_pump_directory(&baseline.pump_pools, pumps);
+        let meteora_pairs = merge_meteora_directory(&baseline.meteora_pairs, pairs);
+        let universe = crate::universe::MarketUniverse::from_directories(
+            &pump_pools,
+            &meteora_pairs,
+            wsol_address(),
+        );
+        // Keep newly observed unjoined pools in the full baseline too. The
+        // compact universe alone cannot preserve a partner for a future join.
+        self.replace_directory_baseline(DirectoryBaseline {
+            pump_pools,
+            meteora_pairs,
+            context_slot,
+        })?;
+        Ok(universe)
+    }
+
     fn replace_directory_baseline(&self, baseline: DirectoryBaseline) -> Result<()> {
         *self
             .directory_baseline
@@ -1187,6 +1227,82 @@ fn parse_account(address: Address, account: &Value, slot: u64) -> Result<Account
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_merge_preserves_unchanged_non_intersection_partner() {
+        let reconciler = RpcReconciler::new(
+            "http://127.0.0.1:1".to_owned(),
+            "http://127.0.0.1:1".to_owned(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            SnapshotRpcMode::Standard,
+            5000,
+        )
+        .unwrap();
+        assert!(!reconciler.has_directory_baseline(100));
+        assert!(reconciler
+            .merge_replayed_directory(Vec::new(), Vec::new(), 100)
+            .is_err());
+        let mint = Address::new([2; 32]);
+        let pump = pump::PumpPoolDirectorySnapshot {
+            address: Address::new([1; 32]),
+            base_mint: mint,
+            quote_mint: wsol_address(),
+        };
+        reconciler
+            .replace_directory_baseline(DirectoryBaseline {
+                pump_pools: vec![pump],
+                meteora_pairs: Vec::new(),
+                context_slot: 100,
+            })
+            .unwrap();
+        assert!(!reconciler.has_directory_baseline(99));
+        assert!(reconciler.has_directory_baseline(100));
+        let pair = meteora::MeteoraPairDirectorySnapshot {
+            address: Address::new([3; 32]),
+            token_x_mint: mint,
+            token_y_mint: wsol_address(),
+            bin_step: 10,
+        };
+        let unjoined_pump = pump::PumpPoolDirectorySnapshot {
+            address: Address::new([4; 32]),
+            base_mint: Address::new([5; 32]),
+            quote_mint: wsol_address(),
+        };
+        let universe = reconciler
+            .merge_replayed_directory(vec![unjoined_pump], vec![pair], 110)
+            .unwrap();
+        assert_eq!(universe.len(), 1);
+        assert_eq!(universe.entry(mint).unwrap().pump_pools, vec![pump.address]);
+        assert_eq!(
+            universe.entry(mint).unwrap().meteora_pairs,
+            vec![pair.address]
+        );
+        // A second recovery must still find the new, previously unjoined Pump
+        // partner even though it was absent from the published intersection.
+        let new_pair = meteora::MeteoraPairDirectorySnapshot {
+            address: Address::new([6; 32]),
+            token_x_mint: unjoined_pump.base_mint,
+            token_y_mint: wsol_address(),
+            bin_step: 20,
+        };
+        let next = reconciler
+            .merge_replayed_directory(universe.pump_directory(), vec![new_pair], 120)
+            .unwrap();
+        assert_eq!(next.len(), 2);
+        assert_eq!(
+            next.entry(unjoined_pump.base_mint).unwrap().pump_pools,
+            vec![unjoined_pump.address]
+        );
+        assert_eq!(
+            reconciler
+                .directory_baseline()
+                .unwrap()
+                .unwrap()
+                .context_slot,
+            120
+        );
+    }
 
     #[test]
     fn parses_account_without_endpoint_data() {

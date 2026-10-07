@@ -73,12 +73,14 @@ pub struct SearcherConfig {
     pub grpc_url: Option<String>,
     pub grpc_x_token: Option<SecretString>,
     pub grpc_connect_timeout: Duration,
+    pub runtime_replay_timeout: Duration,
     pub wss_url: Option<String>,
     pub feed_bind: SocketAddr,
     pub profile_id: ExecutionProfileId,
     pub selection_mode: SelectionMode,
     pub material_event: MaterialEventPolicy,
     pub material_event_max_ingest_lag_slots: u64,
+    pub material_activation_max_age: Duration,
     pub trigger_feed_capacity: usize,
     pub event_channel_capacity: usize,
     pub swap_event_channel_capacity: usize,
@@ -173,6 +175,13 @@ impl SearcherConfig {
         }
         let material_event_max_ingest_lag_slots =
             parse("SEARCHER_MATERIAL_EVENT_MAX_INGEST_LAG_SLOTS", "32")?;
+        // Both processes use the same non-secret activation policy. Overrides
+        // must be passed to Searcher as well as Executor Client.
+        let material_activation_max_age =
+            Duration::from_millis(parse("EXECUTOR_MATERIAL_ACTIVATION_MAX_AGE_MS", "10000")?);
+        if material_activation_max_age.is_zero() {
+            bail!("material activation maximum age must be nonzero");
+        }
         let trigger_feed_capacity = parse("TRIGGER_FEED_CAPACITY", "64")?;
         if !(2..=4096).contains(&trigger_feed_capacity) {
             bail!("TRIGGER_FEED_CAPACITY must be between 2 and 4096");
@@ -200,6 +209,11 @@ impl SearcherConfig {
         let rpc_timeout = Duration::from_millis(parse("SEARCHER_RPC_TIMEOUT_MS", "15000")?);
         let grpc_connect_timeout =
             Duration::from_millis(parse("SEARCHER_GRPC_CONNECT_TIMEOUT_MS", "10000")?);
+        let runtime_replay_timeout =
+            Duration::from_millis(parse("SEARCHER_RUNTIME_REPLAY_TIMEOUT_MS", "30000")?);
+        if runtime_replay_timeout.is_zero() || runtime_replay_timeout > Duration::from_secs(120) {
+            bail!("runtime replay timeout must be between 1 and 120000 milliseconds");
+        }
         let snapshot_rpc_timeout =
             Duration::from_millis(parse("SEARCHER_SNAPSHOT_RPC_TIMEOUT_MS", "300000")?);
         let checkpoint_path = PathBuf::from(
@@ -306,12 +320,14 @@ impl SearcherConfig {
             grpc_url,
             grpc_x_token,
             grpc_connect_timeout,
+            runtime_replay_timeout,
             wss_url,
             feed_bind,
             profile_id: ExecutionProfileId(parse("EXECUTION_PROFILE_ID", "1")?),
             selection_mode,
             material_event,
             material_event_max_ingest_lag_slots,
+            material_activation_max_age,
             trigger_feed_capacity,
             event_channel_capacity,
             swap_event_channel_capacity,

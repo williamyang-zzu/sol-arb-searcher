@@ -5,6 +5,31 @@ use std::collections::BTreeMap;
 use arb_contracts::Address;
 use arb_protocol_adapters::AccountSnapshot;
 
+/// A FIFO account-consumer acknowledgement, not the live slot clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AppliedReplayCursor {
+    pub connection_id: u64,
+    pub completed_slot: u64,
+}
+
+/// Ordinary transport reconnects may reuse only the preceding connection's
+/// acknowledged state. A failed replay / overflow must not reuse that cursor.
+#[must_use]
+pub fn runtime_resume_request(
+    cursor: Option<AppliedReplayCursor>,
+    previous_connection: u64,
+    overlap_slots: u64,
+    max_replay_slots: u64,
+) -> Option<crate::ingestion::ResumeRequest> {
+    cursor
+        .filter(|cursor| cursor.connection_id == previous_connection)
+        .map(|cursor| crate::ingestion::ResumeRequest {
+            checkpoint_slot: cursor.completed_slot,
+            overlap_slots,
+            max_replay_slots,
+        })
+}
+
 pub struct RecoveryBuffer {
     capacity: usize,
     accounts: BTreeMap<Address, AccountSnapshot>,
@@ -85,6 +110,60 @@ impl RecoveryBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_resume_requires_a_consumer_ack_from_the_failed_connection() {
+        let cursor = AppliedReplayCursor {
+            connection_id: 7,
+            completed_slot: 1_000,
+        };
+        let request = runtime_resume_request(Some(cursor), 7, 32, 4096).unwrap();
+        assert_eq!(request.checkpoint_slot, 1_000);
+        assert_eq!(request.overlap_slots, 32);
+        assert_eq!(request.max_replay_slots, 4096);
+        assert!(runtime_resume_request(None, 7, 32, 4096).is_none());
+        // A failed replay on connection 8 cannot reuse connection 7's cursor.
+        assert!(runtime_resume_request(Some(cursor), 8, 32, 4096).is_none());
+    }
+
+    #[tokio::test]
+    async fn account_fifo_fence_cannot_overtake_application() {
+        use crate::ingestion::ChainEvent;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(3);
+        sender
+            .send(ChainEvent::Account(account(1, 100, 1, 5)))
+            .await
+            .unwrap();
+        sender
+            .send(ChainEvent::AppliedSlotFence {
+                connection_id: 2,
+                completed_slot: 100,
+            })
+            .await
+            .unwrap();
+        let mut applied = false;
+        let mut cursor = None;
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                ChainEvent::Account(_) => {
+                    applied = true;
+                    assert!(cursor.is_none());
+                }
+                ChainEvent::AppliedSlotFence {
+                    connection_id,
+                    completed_slot,
+                } => {
+                    assert!(applied);
+                    cursor = Some(AppliedReplayCursor {
+                        connection_id,
+                        completed_slot,
+                    });
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(cursor.unwrap().completed_slot, 100);
+    }
 
     fn account(address: u8, slot: u64, sequence: u64, marker: u8) -> AccountSnapshot {
         AccountSnapshot {

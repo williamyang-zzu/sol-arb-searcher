@@ -36,6 +36,16 @@ pub enum ChainEvent {
     ReplayComplete {
         target_slot: u64,
     },
+    /// Connection/replay boundaries share the FIFO account lane so a watch
+    /// notification cannot overtake account application.
+    ConnectionStarted {
+        connection_id: u64,
+        mode: StartupMode,
+    },
+    AppliedSlotFence {
+        connection_id: u64,
+        completed_slot: u64,
+    },
     GapDetected(ContinuityFailure),
     TokenProgramLookupFailed,
     TokenProgramOwnerMissing,

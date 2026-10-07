@@ -15,7 +15,7 @@ use yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcClient};
 use yellowstone_grpc_proto::prelude::{
     subscribe_request_filter_accounts_filter::Filter as AccountFilter,
     subscribe_request_filter_accounts_filter_memcmp::Data as MemcmpData,
-    subscribe_update::UpdateOneof, CommitmentLevel, SubscribeRequest,
+    subscribe_update::UpdateOneof, CommitmentLevel, SlotStatus, SubscribeRequest,
     SubscribeRequestAccountsDataSlice, SubscribeRequestFilterAccounts,
     SubscribeRequestFilterAccountsFilter, SubscribeRequestFilterAccountsFilterMemcmp,
     SubscribeRequestFilterSlots, SubscribeRequestFilterTransactions,
@@ -28,6 +28,7 @@ const REPLAY_TIMEOUT: Duration = Duration::from_secs(8);
 struct StreamCounters {
     accounts: u64,
     slots: u64,
+    completed_slots: u64,
     transactions: u64,
     pings: u64,
     pongs: u64,
@@ -48,6 +49,7 @@ struct ProbeReport {
     dynamic_filter_observed: Capability,
     from_slot_accepted: Capability,
     replay_event_observed: Capability,
+    replay_completed_fence_observed: Capability,
     counters: StreamCounters,
     core_streams_observed: bool,
 }
@@ -155,6 +157,18 @@ async fn main() -> Result<()> {
         }
     }
 
+    let current_slot = if current_slot.is_some() {
+        client
+            .get_slot(Some(CommitmentLevel::Processed))
+            .await
+            .ok()
+            .map(|response| response.slot)
+    } else {
+        None
+    };
+    if let Ok(response) = client.subscribe_replay_info().await {
+        report.replay_first_available = response.first_available;
+    }
     if let Some(current_slot) = current_slot {
         let requested_slot = current_slot.saturating_sub(32);
         if report
@@ -180,10 +194,24 @@ async fn main() -> Result<()> {
                         };
                         if slot >= requested_slot && slot <= current_slot {
                             report.replay_event_observed = Capability::Supported;
+                        }
+                        if matches!(update.update_oneof.as_ref(), Some(UpdateOneof::Slot(update))
+                            if update.status == SlotStatus::SlotCompleted as i32 && update.slot >= current_slot.saturating_add(2))
+                        {
+                            report.replay_completed_fence_observed = Capability::Supported;
+                        }
+                        if report.replay_event_observed == Capability::Supported
+                            && report.replay_completed_fence_observed == Capability::Supported
+                        {
                             break;
                         }
                     } else {
-                        report.replay_event_observed = Capability::Unsupported;
+                        if report.replay_event_observed != Capability::Supported {
+                            report.replay_event_observed = Capability::Unsupported;
+                        }
+                        if report.replay_completed_fence_observed != Capability::Supported {
+                            report.replay_completed_fence_observed = Capability::Unsupported;
+                        }
                         break;
                     }
                 }
@@ -238,7 +266,7 @@ fn subscription_request(protocol: Protocol, from_slot: Option<u64>) -> Subscribe
             "slots".to_owned(),
             SubscribeRequestFilterSlots {
                 filter_by_commitment: Some(false),
-                interslot_updates: Some(false),
+                interslot_updates: Some(true),
             },
         )]),
         transactions: HashMap::from([(
@@ -273,7 +301,12 @@ fn observe_update(update: Option<&UpdateOneof>, counters: &mut StreamCounters) {
     }
     match update {
         Some(UpdateOneof::Account(_)) => counters.accounts = counters.accounts.saturating_add(1),
-        Some(UpdateOneof::Slot(_)) => counters.slots = counters.slots.saturating_add(1),
+        Some(UpdateOneof::Slot(update)) => {
+            counters.slots = counters.slots.saturating_add(1);
+            if update.status == SlotStatus::SlotCompleted as i32 {
+                counters.completed_slots = counters.completed_slots.saturating_add(1);
+            }
+        }
         Some(UpdateOneof::Transaction(_)) => {
             counters.transactions = counters.transactions.saturating_add(1);
         }
