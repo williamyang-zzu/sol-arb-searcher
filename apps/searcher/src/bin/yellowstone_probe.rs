@@ -34,10 +34,16 @@ struct StreamCounters {
     pongs: u64,
     unknown: u64,
     highest_slot: u64,
+    static_account_updates: u64,
+    valid_static_payloads: u64,
+    invalid_static_payloads: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
 struct ProbeReport {
+    production_subscription: bool,
+    provider_head_slot: Option<u64>,
+    stream_lag_slots: Option<u64>,
     health: Capability,
     ping: Capability,
     version: Capability,
@@ -82,12 +88,24 @@ async fn main() -> Result<()> {
         .ok()
         .filter(|value| !value.trim().is_empty());
     let probe_secs = parse_u64("SEARCHER_GRPC_PROBE_SECS", DEFAULT_PROBE_SECS)?;
+    let production_subscription =
+        env::var("SEARCHER_GRPC_PROBE_PRODUCTION").as_deref() == Ok("true");
+    let replay_timeout = if production_subscription {
+        let milliseconds = parse_u64("SEARCHER_RUNTIME_REPLAY_TIMEOUT_MS", 30_000)?;
+        if !(1..=120_000).contains(&milliseconds) {
+            bail!("SEARCHER_RUNTIME_REPLAY_TIMEOUT_MS must be between 1 and 120000");
+        }
+        Duration::from_millis(milliseconds)
+    } else {
+        REPLAY_TIMEOUT
+    };
     if !(4..=120).contains(&probe_secs) {
         bail!("SEARCHER_GRPC_PROBE_SECS must be between 4 and 120");
     }
 
     let mut client = connect(endpoint.clone(), token.clone()).await?;
     let mut report = ProbeReport {
+        production_subscription,
         health: client.health_check().await.is_ok().into(),
         ping: client.ping(1).await.is_ok().into(),
         version: client.get_version().await.is_ok().into(),
@@ -109,7 +127,11 @@ async fn main() -> Result<()> {
     }
 
     let Ok((mut request_sink, mut stream)) = client
-        .subscribe_with_request(Some(subscription_request(Protocol::Pump, None)))
+        .subscribe_with_request(Some(if production_subscription {
+            sol_arb_searcher::yellowstone::subscription_request(None)
+        } else {
+            subscription_request(Protocol::Pump, None)
+        }))
         .await
     else {
         report.stream_opened = Capability::Unsupported;
@@ -126,7 +148,7 @@ async fn main() -> Result<()> {
 
     loop {
         tokio::select! {
-            () = &mut dynamic_sleep, if report.dynamic_filter_sent != Capability::Supported => {
+            () = &mut dynamic_sleep, if !production_subscription && report.dynamic_filter_sent != Capability::Supported => {
                 if request_sink
                     .send(subscription_request(Protocol::Meteora, None))
                     .await
@@ -153,6 +175,14 @@ async fn main() -> Result<()> {
                     report.dynamic_filter_observed = Capability::Supported;
                 }
                 observe_update(update.update_oneof.as_ref(), &mut report.counters);
+                if let Some(UpdateOneof::Account(account)) = update.update_oneof.as_ref() {
+                    if update.filters.iter().any(|filter| matches!(filter.as_str(), "pump_pool" | "pump_global" | "meteora_pair")) {
+                        report.counters.static_account_updates += 1;
+                        if sol_arb_searcher::yellowstone::validate_subscribed_payload(&update.filters, account).is_ok() {
+                            report.counters.valid_static_payloads += 1;
+                        } else {report.counters.invalid_static_payloads += 1;}
+                    }
+                }
             }
         }
     }
@@ -169,6 +199,9 @@ async fn main() -> Result<()> {
     if let Ok(response) = client.subscribe_replay_info().await {
         report.replay_first_available = response.first_available;
     }
+    report.provider_head_slot = current_slot;
+    report.stream_lag_slots =
+        current_slot.map(|head| head.saturating_sub(report.counters.highest_slot));
     if let Some(current_slot) = current_slot {
         let requested_slot = current_slot.saturating_sub(32);
         if report
@@ -177,14 +210,15 @@ async fn main() -> Result<()> {
         {
             let mut replay_client = connect(endpoint, token).await?;
             if let Ok((_sink, mut replay_stream)) = replay_client
-                .subscribe_with_request(Some(subscription_request(
-                    Protocol::Pump,
-                    Some(requested_slot),
-                )))
+                .subscribe_with_request(Some(if production_subscription {
+                    sol_arb_searcher::yellowstone::subscription_request(Some(requested_slot))
+                } else {
+                    subscription_request(Protocol::Pump, Some(requested_slot))
+                }))
                 .await
             {
                 report.from_slot_accepted = Capability::Supported;
-                let replay_deadline = Instant::now() + REPLAY_TIMEOUT;
+                let replay_deadline = Instant::now() + replay_timeout;
                 loop {
                     if let Ok(Some(Ok(update))) =
                         timeout_at(replay_deadline, replay_stream.next()).await

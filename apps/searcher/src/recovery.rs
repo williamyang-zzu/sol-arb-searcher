@@ -12,6 +12,46 @@ pub struct AppliedReplayCursor {
     pub completed_slot: u64,
 }
 
+/// Completed-slot progress belongs to the FIFO consumer, including while a
+/// snapshot is loading. Readiness is evaluated separately, never inferred
+/// from the live slot watch.
+#[derive(Default)]
+pub struct ConsumerProgress {
+    pub connection_id: u64,
+    pub completed_slot: Option<u64>,
+}
+
+impl ConsumerProgress {
+    pub fn begin_connection(&mut self, connection_id: u64) {
+        self.connection_id = connection_id;
+        self.completed_slot = None;
+    }
+
+    pub fn observe(&mut self, connection_id: u64, slot: u64) {
+        if connection_id == self.connection_id {
+            self.completed_slot = Some(self.completed_slot.unwrap_or_default().max(slot));
+        }
+    }
+
+    #[must_use]
+    pub fn cursor(
+        &self,
+        minimum_slot: u64,
+        ready: bool,
+        live_connection: u64,
+    ) -> Option<AppliedReplayCursor> {
+        if !ready || self.connection_id == 0 || live_connection != self.connection_id {
+            return None;
+        }
+        self.completed_slot
+            .filter(|slot| *slot >= minimum_slot)
+            .map(|completed_slot| AppliedReplayCursor {
+                connection_id: self.connection_id,
+                completed_slot,
+            })
+    }
+}
+
 /// Ordinary transport reconnects may reuse only the preceding connection's
 /// acknowledged state. A failed replay / overflow must not reuse that cursor.
 #[must_use]
@@ -110,6 +150,22 @@ impl RecoveryBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_ahead_waits_for_consumer_and_never_uses_a_watch_head() {
+        let mut progress = ConsumerProgress::default();
+        progress.begin_connection(4);
+        progress.observe(4, 1000);
+        assert!(progress.cursor(1100, true, 4).is_none());
+        progress.observe(3, 2000); // stale connection cannot authorize readiness
+        assert!(progress.cursor(1100, true, 4).is_none());
+        progress.observe(4, 1100);
+        assert_eq!(progress.cursor(1100, true, 4).unwrap().completed_slot, 1100);
+        assert!(progress.cursor(1100, false, 4).is_none());
+        assert!(progress.cursor(1100, true, 5).is_none());
+        progress.begin_connection(5);
+        assert!(progress.cursor(1100, true, 5).is_none());
+    }
 
     #[test]
     fn runtime_resume_requires_a_consumer_ack_from_the_failed_connection() {

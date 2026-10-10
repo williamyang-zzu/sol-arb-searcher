@@ -17,6 +17,13 @@ does not construct, sign, or broadcast Solana transactions.
   published request.
 - Keep private eligibility, ranking, and target-selection rules out of public
   documentation, fixture names, logs, and shared contracts.
+- Snapshot application alone must not mark the registry Synced. On Yellowstone,
+  require the current connection's Completed-slot fence to be consumed through
+  the account FIFO at or beyond the snapshot/dependency context. The live slot
+  watch cannot authorize publication or a runtime Replay cursor.
+- Preserve the pinned provider's account slicing semantics: oversized slices
+  are skipped, not clamped. Mixed-layout subscription changes must retain all
+  required prefixes, field offsets and bounded support-account payloads.
 
 ## Deferred choices
 
@@ -28,4 +35,9 @@ Introduce them behind local interfaces only after review.
 
 Use Rust unit and replay tests for normalization, out-of-order updates,
 freshness handling, pool-registry transitions, and publication idempotency.
+
+Run `cargo test --locked -p sol-arb-searcher --test runtime_recovery` when
+changing snapshot completion, FIFO control markers or runtime Replay assembly.
+This test starts the actual Searcher binary against loopback mocks without
+loading operator configuration or accessing a wallet.
 

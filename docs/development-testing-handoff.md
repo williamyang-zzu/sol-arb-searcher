@@ -179,6 +179,17 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
   snapshot context, replays ordered writes, and publishes only synchronized
   state. A checkpoint is used only when its schema, protocol pins, replay range,
   and continuity checks all pass.
+- Snapshot application is not synchronization completion. Yellowstone must
+  consume a Completed-slot fence through the account FIFO at or beyond the
+  snapshot/dependency context, on the current ready connection. Only then may
+  Searcher mark Synced, restart live metrics and publish. With a complete
+  in-process directory baseline, that same consumer fence authorizes the runtime
+  Replay cursor. See ADR-067.
+- The pinned provider slicing implementation skips a slice whose end exceeds
+  account length; it does not clamp it. A contiguous, layout-derived staircase
+  preserves small directory/Pool prefixes and bounds large support payloads.
+  Known labelled accounts with missing required data, ownership or discriminator
+  fail continuity before their slot can be acknowledged.
 - Large Pump/Meteora directory reads use the explicitly selected snapshot RPC
   mode. `helius-v2` follows the provider cursor until no pagination key remains;
   `standard` retains ordinary Solana GPA compatibility. A failed, malformed or
@@ -365,6 +376,32 @@ Use the explicitly selected Yellowstone and snapshot providers. Verify cold
 start/replay, continuity, mapped Swap flow, bounded queues, on-demand
 materialization, Feed output and redacted diagnostics without signing or
 broadcasting. Provider changes are not silent fallbacks.
+
+For production-subscription slicing and Replay capability acceptance:
+
+```bash
+SEARCHER_GRPC_PROBE_PRODUCTION=true SEARCHER_GRPC_PROBE_SECS=60 \
+  ./target/debug/yellowstone_probe
+```
+
+This probe uses the configured Yellowstone endpoint internally and reports only
+aggregate counters/capabilities, not endpoint credentials. It does not start
+Executor or use a wallet. Its Replay deadline in this mode follows
+`SEARCHER_RUNTIME_REPLAY_TIMEOUT_MS`. Successful provider Replay is not proof
+that the full Searcher runtime has synchronized; use the real-process loopback
+test and `searcher consumer catch-up completed; synchronized` log for that gate:
+
+```bash
+cargo test --locked -p sol-arb-searcher --test runtime_recovery
+```
+
+During recovery, compare `baseline_slot`, `pending_sync_slot`,
+`consumer_completed_slot`, `consumer_lag_slots` and runtime cursor connection.
+Disconnect logs explain whether the cursor is absent, belongs to another
+connection, or the failure stage disallows Replay. Eligibility logs distinguish
+retention gaps, absent watermarks and exceeded replay ranges. None of these logs
+claim to distinguish local VPN failure from provider transport failure without
+additional evidence.
 
 ### Gate 4 — simulate-only
 

@@ -40,7 +40,7 @@ use sol_arb_searcher::{
         WarmRouteDiagnostics,
     },
     publisher::CandidatePublisher,
-    recovery::{AppliedReplayCursor, RecoveryBuffer},
+    recovery::{AppliedReplayCursor, ConsumerProgress, RecoveryBuffer},
     rpc::{ReconciliationSnapshot, RpcReconciler, SupportReconciliationSnapshot},
     swap_observation::SwapObservation,
     universe::MarketUniverse,
@@ -741,6 +741,9 @@ async fn main() -> Result<()> {
     let mut materialization_diagnostics = MaterializationRunDiagnostics::default();
     let mut recovery_generation = 0_u64;
     let mut source_connection_id = 0_u64;
+    let mut consumer_progress = ConsumerProgress::default();
+    let mut pending_sync_slot = None::<u64>;
+    let mut recovery_started_at = Instant::now();
     let mut runtime_replay_active = false;
     let mut replay_active = matches!(startup_mode, StartupMode::Replay { .. });
     let mut accept_swap_metrics = !replay_active;
@@ -1105,11 +1108,14 @@ async fn main() -> Result<()> {
                 };
                 recovery_active = false;
                 if generation == recovery_generation {
-                    if !*source_ready_receiver.borrow() {
+                    if !*source_ready_receiver.borrow()
+                        || (config.ingestion_transport == IngestionTransport::Yellowstone
+                            && *connection_epoch_receiver.borrow() != source_connection_id) {
                         recovery_needed = true;
                         continue;
                     }
                     let recovery_diagnostics = snapshot.diagnostics;
+                    let snapshot_sync_slot = snapshot.context_slot;
                     let snapshot_support_accounts = Vec::new();
                     apply_reconciliation(&mut registry, &snapshot, unix_ms()?);
                     if !checkpoint
@@ -1137,16 +1143,7 @@ async fn main() -> Result<()> {
                     for (mint, program) in token_programs {
                         registry.set_token_program(mint, program);
                     }
-                    restart_rolling_warmup_after_reconciliation(
-                        &mut registry,
-                        &mut accept_swap_metrics,
-                        &mut metrics_were_warm,
-                        Instant::now(),
-                    );
-                    ingestion_diagnostics.reset_swap_funnel();
-                    tracing::info!(
-                        "searcher rolling market warm-up restarted after reconciliation"
-                    );
+                    accept_swap_metrics = false;
                     let current_support_accounts = registry.support_account_addresses();
                     if config.ingestion_transport == IngestionTransport::Yellowstone
                         && current_support_accounts != snapshot_support_accounts
@@ -1176,19 +1173,14 @@ async fn main() -> Result<()> {
                         support_refresh_active = true;
                         continue;
                     }
-                    registry.set_health(RegistryHealth::Synced);
+                    registry.set_health(RegistryHealth::Recovering);
+                    pending_sync_slot = Some(snapshot_sync_slot);
                     recovery_needed = false;
                     dirty_candidates.merge(DirtyImpact::All);
                     subscription_sender.send_replace(SubscriptionPlan::targeted(
                         recovery_generation,
                         current_support_accounts.clone(),
                     ));
-                    if !checkpoint
-                        .synced(registry.latest_slot(), current_support_accounts)
-                        .await
-                    {
-                        tracing::warn!("checkpoint writer stopped before synchronized state");
-                    }
                     tracing::info!(
                         context_slot = registry.latest_slot(),
                         pump_pools = recovery_diagnostics.pump_pools,
@@ -1198,7 +1190,7 @@ async fn main() -> Result<()> {
                         matched_pairs = recovery_diagnostics.matched_pairs,
                         support_accounts_requested = recovery_diagnostics.support_accounts,
                         buffered_updates,
-                        "searcher cold-start reconciliation completed"
+                        "searcher snapshot applied; waiting for consumer catch-up"
                     );
                 } else {
                     recovery_needed = true;
@@ -1222,7 +1214,9 @@ async fn main() -> Result<()> {
                     continue;
                 }
                 support_refresh_active = false;
-                if !*source_ready_receiver.borrow() {
+                if !*source_ready_receiver.borrow()
+                    || (config.ingestion_transport == IngestionTransport::Yellowstone
+                        && *connection_epoch_receiver.borrow() != source_connection_id) {
                     subscription_sender.send_replace(SubscriptionPlan::targeted(
                         recovery_generation,
                         Vec::new(),
@@ -1296,23 +1290,14 @@ async fn main() -> Result<()> {
                     support_refresh_active = true;
                     continue;
                 }
-                registry.set_health(RegistryHealth::Synced);
-                if !accept_swap_metrics {
-                    registry.reset_rolling_metrics(Instant::now());
-                    metrics_were_warm = false;
-                    accept_swap_metrics = true;
-                }
+                registry.set_health(RegistryHealth::Recovering);
+                pending_sync_slot = Some(context_slot);
+                accept_swap_metrics = false;
                 dirty_candidates.merge(DirtyImpact::All);
                 subscription_sender.send_replace(SubscriptionPlan::targeted(
                     recovery_generation,
                     current_support_accounts.clone(),
                 ));
-                if !checkpoint
-                    .synced(registry.latest_slot(), current_support_accounts)
-                    .await
-                {
-                    tracing::warn!("checkpoint writer stopped before support refresh commit");
-                }
                 tracing::info!(
                     context_slot = registry.latest_slot(),
                     support_accounts_requested = snapshot_support_accounts.len(),
@@ -1331,7 +1316,9 @@ async fn main() -> Result<()> {
                     ChainEvent::ConnectionStarted { connection_id, mode } => {
                         let is_initial = source_connection_id == 0;
                         source_connection_id = connection_id;
+                        consumer_progress.begin_connection(connection_id);
                         if is_initial { continue; }
+                        pending_sync_slot = None;
                         while swap_receiver.try_recv().is_ok() {}
                         accept_swap_metrics = false;
                         publisher.clear();
@@ -1363,7 +1350,9 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     ChainEvent::AppliedSlotFence { connection_id, completed_slot } => {
+                        consumer_progress.observe(connection_id, completed_slot);
                         if connection_id == source_connection_id
+                            && *connection_epoch_receiver.borrow() == connection_id
                             && registry.health() == RegistryHealth::Synced
                             && *source_ready_receiver.borrow()
                             && reconciler.has_directory_baseline(completed_slot)
@@ -1376,10 +1365,11 @@ async fn main() -> Result<()> {
                                 true
                             });
                         }
-                        continue;
                     }
                     ChainEvent::GapDetected(failure) => {
                         ingestion_diagnostics.gaps = ingestion_diagnostics.gaps.saturating_add(1);
+                        pending_sync_slot = None;
+                        recovery_started_at = Instant::now();
                         replay_active = false;
                         runtime_replay_active = false;
                         if failure != sol_arb_searcher::ingestion::ContinuityFailure::StreamDisconnected {
@@ -1423,8 +1413,8 @@ async fn main() -> Result<()> {
                             drop((signature, program));
                             true
                         }
-                        ChainEvent::ReplayComplete { .. } => true,
-                        ChainEvent::ConnectionStarted { .. } | ChainEvent::AppliedSlotFence { .. } => unreachable!("handled FIFO control marker"),
+                        ChainEvent::ReplayComplete { .. } | ChainEvent::AppliedSlotFence { .. } => true,
+                        ChainEvent::ConnectionStarted { .. } => unreachable!("handled FIFO control marker"),
                         ChainEvent::GapDetected(_) => unreachable!("handled FIFO gap marker"),
                         ChainEvent::TokenProgramLookupFailed => {
                             ingestion_diagnostics.token_owner_lookup_failed = ingestion_diagnostics
@@ -1440,6 +1430,8 @@ async fn main() -> Result<()> {
                         }
                     };
                     if !buffered {
+                        pending_sync_slot = None;
+                        runtime_cursor_sender.send_replace(None);
                         accept_swap_metrics = false;
                         registry.reset_rolling_metrics(Instant::now());
                         metrics_were_warm = false;
@@ -1556,22 +1548,14 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         replay_active = false;
-                        registry.reset_rolling_metrics(Instant::now());
-                        ingestion_diagnostics.reset_swap_funnel();
-                        metrics_were_warm = false;
-                        accept_swap_metrics = true;
-                        registry.set_health(RegistryHealth::Synced);
+                        accept_swap_metrics = false;
+                        registry.set_health(RegistryHealth::Recovering);
+                        pending_sync_slot = Some(target_slot);
                         dirty_candidates.merge(DirtyImpact::All);
                         subscription_sender.send_replace(SubscriptionPlan::targeted(
                             recovery_generation,
                             current_support_accounts.clone(),
                         ));
-                        if !checkpoint
-                            .synced(registry.latest_slot(), current_support_accounts)
-                            .await
-                        {
-                            tracing::warn!("checkpoint writer stopped before replay commit");
-                        }
                         tracing::info!(
                             replay_target_slot = target_slot,
                             context_slot = registry.latest_slot(),
@@ -1605,9 +1589,79 @@ async fn main() -> Result<()> {
                         // This compatibility event contributes liveness only.
                         drop((signature, program));
                     }
-                    ChainEvent::ConnectionStarted { .. } | ChainEvent::AppliedSlotFence { .. } => unreachable!("handled FIFO control marker"),
+                    ChainEvent::AppliedSlotFence { .. } => {},
+                    ChainEvent::ConnectionStarted { .. } => unreachable!("handled FIFO control marker"),
                 }
             }
+        }
+        if let Some(required_slot) = pending_sync_slot {
+            let baseline_slot = reconciler.directory_baseline_slot();
+            let minimum_slot = baseline_slot.unwrap_or(required_slot).max(required_slot);
+            let is_yellowstone = config.ingestion_transport == IngestionTransport::Yellowstone;
+            let cursor = consumer_progress.cursor(
+                minimum_slot,
+                *source_ready_receiver.borrow(),
+                *connection_epoch_receiver.borrow(),
+            );
+            if !recovery_active
+                && !recovery_needed
+                && !support_refresh_active
+                && !replay_active
+                && *source_ready_receiver.borrow()
+                && (!is_yellowstone || cursor.is_some())
+            {
+                // Cursor and publication readiness commit together; no account
+                // work is skipped or replaced by a watch notification.
+                if let Some(cursor) = cursor.filter(|_| baseline_slot.is_some()) {
+                    runtime_cursor_sender.send_replace(Some(cursor));
+                }
+                pending_sync_slot = None;
+                registry.set_health(RegistryHealth::Synced);
+                restart_rolling_warmup_after_reconciliation(
+                    &mut registry,
+                    &mut accept_swap_metrics,
+                    &mut metrics_were_warm,
+                    Instant::now(),
+                );
+                ingestion_diagnostics.reset_swap_funnel();
+                dirty_candidates.merge(DirtyImpact::All);
+                if !checkpoint
+                    .synced(
+                        cursor.map_or(required_slot, |c| c.completed_slot),
+                        registry.support_account_addresses(),
+                    )
+                    .await
+                {
+                    tracing::warn!("checkpoint writer stopped before consumer-fenced commit");
+                }
+                tracing::info!(
+                    connection_id = source_connection_id,
+                    required_slot,
+                    consumer_completed_slot = consumer_progress.completed_slot,
+                    baseline_slot,
+                    recovery_elapsed_ms = u64::try_from(recovery_started_at.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    runtime_replay_ready = runtime_cursor_sender
+                        .borrow()
+                        .is_some_and(|c| c.connection_id == source_connection_id),
+                    "searcher consumer catch-up completed; synchronized"
+                );
+            }
+        }
+        if emit_diagnostics {
+            tracing::info!(
+                connection_id = source_connection_id,
+                consumer_completed_slot = consumer_progress.completed_slot,
+                baseline_slot = reconciler.directory_baseline_slot(),
+                pending_sync_slot,
+                observed_slot = *slot_receiver.borrow(),
+                consumer_lag_slots = consumer_progress
+                    .completed_slot
+                    .map(|slot| (*slot_receiver.borrow()).saturating_sub(slot)),
+                runtime_cursor_connection = runtime_cursor_sender.borrow().map(|c| c.connection_id),
+                runtime_cursor_slot = runtime_cursor_sender.borrow().map(|c| c.completed_slot),
+                "searcher recovery progress"
+            );
         }
         if config.selection_mode == SelectionMode::MaterialEvent {
             material_runtime.prune_context_leases(unix_ms()?);

@@ -19,6 +19,7 @@ enum Scenario {
     RejectedSubscription,
     Timeout,
     DeadSlot,
+    EmptyAccountPayload,
 }
 
 #[derive(Clone)]
@@ -41,12 +42,15 @@ fn completed(slot: u64, status: SlotStatus) -> SubscribeUpdate {
 }
 
 fn account_update(slot: u64) -> SubscribeUpdate {
+    let mut data = vec![0; pump::POOL_PREFIX_LEN];
+    data[..8].copy_from_slice(&pump::POOL_DISCRIMINATOR);
     SubscribeUpdate {
+        filters: vec!["pump_pool".to_owned()],
         update_oneof: Some(UpdateOneof::Account(SubscribeUpdateAccount {
             account: Some(SubscribeUpdateAccountInfo {
                 pubkey: vec![1; 32],
                 owner: pump::program_id().to_bytes().to_vec(),
-                data: pump::POOL_DISCRIMINATOR.to_vec(),
+                data,
                 write_version: slot,
                 ..Default::default()
             }),
@@ -92,6 +96,13 @@ impl Geyser for Provider {
                     fail.notified().await;
                     if matches!(scenario, Scenario::DeadSlot) {
                         Ok(completed(1001, SlotStatus::SlotDead))
+                    } else if matches!(scenario, Scenario::EmptyAccountPayload) {
+                        let mut update = account_update(1001);
+                        update.filters = vec!["pump_pool".to_owned()];
+                        if let Some(UpdateOneof::Account(account)) = update.update_oneof.as_mut() {
+                            account.account.as_mut().unwrap().data.clear();
+                        }
+                        Ok(update)
                     } else {
                         Err(Status::unavailable("controlled transport disconnect"))
                     }
@@ -250,6 +261,7 @@ async fn exercise(scenario: Scenario) {
                 | Scenario::DeadSlot
                 | Scenario::RetentionGap
                 | Scenario::RejectedSubscription
+                | Scenario::EmptyAccountPayload
         ) {
             assert_eq!(mode, StartupMode::Snapshot);
             let expected = if matches!(scenario, Scenario::RejectedSubscription) {
@@ -334,4 +346,9 @@ async fn retention_gap_never_accepts_partial_replay() {
 #[tokio::test]
 async fn rejected_replay_subscription_falls_back_in_the_same_connection_attempt() {
     exercise(Scenario::RejectedSubscription).await;
+}
+
+#[tokio::test]
+async fn empty_known_account_invalidates_continuity_and_never_uses_old_cursor() {
+    exercise(Scenario::EmptyAccountPayload).await;
 }

@@ -12,6 +12,10 @@ pub const GLOBAL_CONFIG_DISCRIMINATOR: [u8; 8] = [149, 8, 156, 202, 160, 252, 17
 pub const BUY_EVENT_DISCRIMINATOR: [u8; 8] = [103, 244, 82, 31, 44, 245, 119, 119];
 pub const SELL_EVENT_DISCRIMINATOR: [u8; 8] = [62, 47, 55, 10, 165, 3, 220, 42];
 pub const POOL_PREFIX_LEN: usize = 261;
+/// Stable pool core, before append-only flags and virtual reserves.
+pub const POOL_CORE_PREFIX_LEN: usize = COIN_CREATOR_OFFSET + 32;
+/// Preserve the optional cashback flag on layouts without virtual reserves.
+pub const POOL_CASHBACK_PREFIX_LEN: usize = CASHBACK_OFFSET + 1;
 /// Immutable mint relationship required by the cold-start market directory.
 pub const POOL_DIRECTORY_PREFIX_LEN: usize = POOL_QUOTE_MINT_OFFSET + 32;
 pub const GLOBAL_CONFIG_PREFIX_LEN: usize = 675;

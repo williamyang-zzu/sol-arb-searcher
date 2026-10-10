@@ -1573,6 +1573,66 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   regressions. The configured provider's read-only probe observed all core
   streams, historical replay and completed-slot catch-up; its optional health
   RPC was unavailable. No wallet operation or transaction was performed.
+
+## ADR-067: Preserve mixed-layout slices and fence snapshot completion on consumption
+
+- Status: accepted
+- Date: 2026-10-10
+- Scope: minimal off-chain ingestion/recovery repair; supplements ADR-066.
+- Evidence: a single support-sized prefix slice returned empty payloads for
+  smaller Pool/Pair accounts. The pinned Yellowstone slicing implementation
+  skips an out-of-range slice instead of truncating it. Separately, snapshot
+  completion could precede the account consumer's completed-slot fence, leaving
+  runtime Replay without a qualified cursor.
+- Decision: keep the stable account/transaction/slot subscription and use
+  adjacent, layout-derived prefix slices. Their concatenation preserves field
+  offsets for supported small accounts; large accounts remain prefix-bounded.
+  Known provider-labelled account integrity failures invalidate continuity and
+  select snapshot recovery, never silently acknowledge lost required state.
+- Decision: record FIFO consumer Completed-slot progress while Recovering, but
+  do not authorize publication merely because a snapshot or live slot watch is
+  ahead. Snapshot/dependency completion stays Recovering until current-connection
+  consumption reaches its required context. Commit Synced and the eligible
+  baseline-backed runtime cursor together. Stale epochs and overflow cannot
+  authorize this transition. A compact checkpoint alone is still not a full
+  runtime directory baseline.
+- Decision: add bounded, secret-safe recovery evidence: required/baseline and
+  consumed slots, connection epochs, cursor eligibility, recovery elapsed time
+  and explicit fallback categories. Do not add provider migration or reconnect
+  tuning without evidence about the remaining transport failure.
+- Consequence: no chain Program/ABI change, no signing/broadcast change, no
+  strategy/amount change and no disk checkpoint schema change. No new production
+  configuration or dependency is required. `SEARCHER_GRPC_PROBE_PRODUCTION` is
+  an opt-in read-only probe mode, not a new production strategy switch.
+- Verification: unit fixtures reproduce pinned slicing semantics and preserve
+  current Pool execution fields. Controlled gRPC tests cover empty known
+  payload fallback as well as ordinary Replay, retention/capability failures,
+  rejected subscriptions, timeout and dead slots. The real Searcher subprocess
+  test with loopback RPC/Geyser proves no early Synced when the snapshot is
+  ahead, and successful consumer-fenced Replay without another directory scan.
+  External provider observations must be reported separately from this
+  deterministic runtime acceptance.
+- External verification (2026-10-10): a bounded read-only probe using the actual
+  production subscription observed 10,531 labelled static Pool/Pair updates;
+  all passed required-prefix/owner/discriminator validation, with zero invalid
+  payloads. Core streams, historical Replay and Completed-slot catch-up passed;
+  the ending stream/head gap was zero. Optional health RPC remained unavailable.
+  These aggregate counts do not establish the cause of earlier transport drops
+  or guarantee later provider/network availability. No Executor or wallet ran.
+- Runtime verification (2026-10-10): an isolated, bounded Searcher-only mainnet
+  cold start completed despite one pre-synchronization disconnect. It loaded
+  the full configured directory, waited for the current connection's consumer
+  fence, marked Synced and established a baseline-backed runtime cursor. At
+  commit the consumer was 44 slots beyond the required snapshot context; the
+  final consumer/live-watch gap was one slot. The run stopped after a further
+  45-second observation, with no ERROR log, Executor, wallet or transaction.
+  No post-Synced disconnect occurred, so this live run does not independently
+  prove runtime Replay recovery latency. That assembly is covered by the
+  loopback real-process test; the external probe separately proves provider
+  Replay capability. Cold-start pagination remains a separate latency concern.
+- Quality verification: workspace fmt and strict Clippy passed; all 281 normal
+  tests passed, three explicitly gated Surfpool cases were not started. All
+  workspace binaries were rebuilt. Transaction/Program code was unchanged.
 - Remaining live gate: the capability probe is not a full Searcher reconnect
   soak test. Measure actual directory/dependency recovery latency and stale
   activation counts in a follow-up read-only production observation before

@@ -276,6 +276,14 @@ impl RpcReconciler {
         })
     }
 
+    #[must_use]
+    pub fn directory_baseline_slot(&self) -> Option<u64> {
+        self.directory_baseline
+            .read()
+            .ok()
+            .and_then(|baseline| baseline.as_ref().map(|baseline| baseline.context_slot))
+    }
+
     /// Rebuild the intersection from the complete cached directory and applied
     /// updates. Unchanged, previously unjoined pools must not be forgotten.
     ///

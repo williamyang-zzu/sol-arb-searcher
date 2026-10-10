@@ -41,7 +41,6 @@ use crate::swap_observation::{
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const FILTER_DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
-const MAX_ACCOUNT_PREFIX_LEN: u64 = meteora::SUPPORT_ACCOUNT_PREFIX_LEN as u64;
 const REPLAY_SETTLE_SLOTS: u64 = 2;
 
 #[cfg(test)]
@@ -111,6 +110,7 @@ enum LocalFailure {
     SubscriptionControlClosed,
     DeadSlot,
     ReplayTimeout,
+    AccountPayloadIncomplete,
 }
 
 impl fmt::Display for LocalFailure {
@@ -374,6 +374,7 @@ impl YellowstoneSource {
                         current_slot = current.slot,
                         replay_first_available = info.first_available,
                         decision = ?decision,
+                        fallback_reason = replay_fallback_reason(resume, info.first_available, current.slot),
                         "Yellowstone replay eligibility evaluated"
                     );
                     decision
@@ -408,6 +409,10 @@ impl YellowstoneSource {
         let (mut request_sink, mut stream) = match subscription {
             Ok(subscription) => subscription,
             Err(_) if matches!(replay_decision, ReplayDecision::Replay { .. }) => {
+                tracing::warn!(
+                    reason = "replay_subscription_rejected",
+                    "Yellowstone snapshot fallback selected"
+                );
                 replay_decision = ReplayDecision::Snapshot;
                 local_filter.replace(&SubscriptionPlan::bootstrap(initial_plan.generation));
                 let mut fallback_client = self
@@ -507,6 +512,8 @@ impl YellowstoneSource {
                         .map_err(|error| staged(FailureStage::StreamReceive, error))?;
                     match update.update_oneof {
                         Some(UpdateOneof::Account(account)) => {
+                            validate_subscribed_payload(&update.filters, &account)
+                                .map_err(|error| staged(FailureStage::AccountDecode, error))?;
                             let account = normalize_account(account)
                                 .map_err(|error| staged(FailureStage::AccountDecode, error))?;
                             let delivery = local_filter.classify(&account);
@@ -641,14 +648,16 @@ impl RealtimeSource for YellowstoneSource {
                 // can use its consumer-acknowledged cursor. Replay failures,
                 // decoding/control failures and queue overflow use snapshots.
                 let diagnostic = diagnose_failure(&error);
+                let cursor = self
+                    .runtime_cursor
+                    .as_ref()
+                    .and_then(|cursor| *cursor.borrow());
                 resume = if diagnostic.stage == FailureStage::StreamReceive
                     || diagnostic.stage == FailureStage::KeepaliveSend
                     || diagnostic.stage == FailureStage::PingResponseSend
                 {
                     runtime_resume_request(
-                        self.runtime_cursor
-                            .as_ref()
-                            .and_then(|cursor| *cursor.borrow()),
+                        cursor,
                         connection_attempt,
                         self.replay_overlap_slots,
                         self.max_replay_slots,
@@ -670,6 +679,27 @@ impl RealtimeSource for YellowstoneSource {
                     event_queue_capacity = events.max_capacity(),
                     swap_queue_available = swaps.capacity(),
                     swap_queue_capacity = swaps.max_capacity(),
+                    consumer_cursor_slot = cursor.map(|c| c.completed_slot),
+                    consumer_cursor_connection = cursor.map(|c| c.connection_id),
+                    recovery_method = if resume.is_some() {
+                        "replay_requested"
+                    } else {
+                        "snapshot"
+                    },
+                    recovery_reason = if resume.is_some() {
+                        "eligible_consumer_cursor"
+                    } else if !matches!(
+                        diagnostic.stage,
+                        FailureStage::StreamReceive
+                            | FailureStage::KeepaliveSend
+                            | FailureStage::PingResponseSend
+                    ) {
+                        "unsafe_failure_stage"
+                    } else if cursor.is_none() {
+                        "consumer_cursor_absent"
+                    } else {
+                        "consumer_connection_mismatch"
+                    },
                     "Yellowstone stream disconnected"
                 );
                 let failure = continuity_failure_for_error(&error);
@@ -709,6 +739,29 @@ fn decide_replay(
     }
 }
 
+fn replay_fallback_reason(
+    request: ResumeRequest,
+    first_available: Option<u64>,
+    current: u64,
+) -> &'static str {
+    if current < request.checkpoint_slot {
+        "provider_head_behind_cursor"
+    } else if current.saturating_sub(request.checkpoint_slot) > request.max_replay_slots {
+        "replay_range_exceeded"
+    } else if first_available.is_none() {
+        "retention_watermark_unavailable"
+    } else if first_available.is_some_and(|first| {
+        first
+            > request
+                .checkpoint_slot
+                .saturating_sub(request.overlap_slots)
+    }) {
+        "retention_gap"
+    } else {
+        "none"
+    }
+}
+
 fn replay_allows_swap(target: Option<u64>, live_floor: Option<u64>, slot: u64) -> bool {
     target.is_none() && live_floor.is_none_or(|floor| slot > floor)
 }
@@ -728,7 +781,8 @@ fn normalize_endpoint(value: &str) -> Result<String> {
 }
 
 #[allow(clippy::zero_sized_map_values)] // Generated protobuf maps use empty message values.
-fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
+#[must_use]
+pub fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
     let accounts = HashMap::from([
         account_subscription("pump_pool", pump::program_id(), pump::POOL_DISCRIMINATOR),
         account_subscription(
@@ -770,13 +824,92 @@ fn subscription_request(from_slot: Option<u64>) -> SubscribeRequest {
         blocks_meta: HashMap::new(),
         entry: HashMap::new(),
         commitment: Some(CommitmentLevel::Processed as i32),
-        accounts_data_slice: vec![SubscribeRequestAccountsDataSlice {
-            offset: 0,
-            length: MAX_ACCOUNT_PREFIX_LEN,
-        }],
+        accounts_data_slice: account_prefix_slices(),
         ping: None,
         from_slot,
     }
+}
+
+/// Yellowstone skips an entire slice if its end exceeds account length. A
+/// contiguous staircase preserves offsets and small account prefixes without
+/// inflating every `BinArray` to its full on-chain length.
+pub(crate) fn account_prefix_slices() -> Vec<SubscribeRequestAccountsDataSlice> {
+    let mut ends = vec![
+        meteora::BIN_ARRAY_PREFIX_LEN,
+        pump::POOL_DIRECTORY_PREFIX_LEN,
+        meteora::LB_PAIR_DIRECTORY_PREFIX_LEN,
+        pump::POOL_CORE_PREFIX_LEN,
+        pump::POOL_CASHBACK_PREFIX_LEN,
+        pump::POOL_PREFIX_LEN,
+        pump::GLOBAL_CONFIG_PREFIX_LEN,
+        meteora::LB_PAIR_PREFIX_LEN,
+        meteora::SUPPORT_ACCOUNT_PREFIX_LEN,
+    ];
+    ends.sort_unstable();
+    ends.dedup();
+    let mut start = 0;
+    ends.into_iter()
+        .map(|end| {
+            let slice = SubscribeRequestAccountsDataSlice {
+                offset: start as u64,
+                length: (end - start) as u64,
+            };
+            start = end;
+            slice
+        })
+        .collect()
+}
+
+/// Validates provider-labelled pinned accounts before acknowledging their slot.
+///
+/// # Errors
+/// Returns a redacted integrity failure for missing/mismatched required data.
+pub fn validate_subscribed_payload(
+    filters: &[String],
+    update: &SubscribeUpdateAccount,
+) -> Result<()> {
+    let Some(account) = update.account.as_ref() else {
+        return Err(anyhow!(LocalFailure::AccountPayloadIncomplete));
+    };
+    for name in filters {
+        let expected = match name.as_str() {
+            "pump_pool" => Some((
+                pump::program_id(),
+                pump::POOL_DISCRIMINATOR,
+                pump::POOL_DIRECTORY_PREFIX_LEN,
+            )),
+            "pump_global" => Some((
+                pump::program_id(),
+                pump::GLOBAL_CONFIG_DISCRIMINATOR,
+                pump::GLOBAL_CONFIG_PREFIX_LEN,
+            )),
+            "meteora_pair" => Some((
+                meteora::program_id(),
+                meteora::LB_PAIR_DISCRIMINATOR,
+                meteora::LB_PAIR_DIRECTORY_PREFIX_LEN,
+            )),
+            "meteora_bin_array" => Some((
+                meteora::program_id(),
+                meteora::BIN_ARRAY_DISCRIMINATOR,
+                meteora::BIN_ARRAY_PREFIX_LEN,
+            )),
+            "meteora_bitmap" => Some((
+                meteora::program_id(),
+                meteora::BITMAP_EXTENSION_DISCRIMINATOR,
+                meteora::BITMAP_EXTENSION_PREFIX_LEN,
+            )),
+            _ => None,
+        };
+        if let Some((owner, discriminator, minimum)) = expected {
+            if account.owner != owner.to_bytes()
+                || account.data.len() < minimum
+                || account.data.get(..8) != Some(discriminator.as_slice())
+            {
+                return Err(anyhow!(LocalFailure::AccountPayloadIncomplete));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn transaction_subscription(
@@ -1042,6 +1175,9 @@ fn diagnose_failure(error: &anyhow::Error) -> FailureDiagnostic {
             LocalFailure::StreamEnded => (FailureReason::RemoteStreamEnded, "end_of_stream"),
             LocalFailure::DeadSlot => (FailureReason::ChainContinuity, "dead_slot"),
             LocalFailure::ReplayTimeout => (FailureReason::ReplayTimeout, "catch_up_deadline"),
+            LocalFailure::AccountPayloadIncomplete => {
+                (FailureReason::ProtocolDecode, "account_payload_incomplete")
+            }
         };
         return FailureDiagnostic {
             stage,
@@ -1322,12 +1458,156 @@ mod tests {
             vec![pump::program_id().to_string()]
         );
         assert_eq!(request.slots.len(), 1);
+        let slices = &request.accounts_data_slice;
+        assert_eq!(slices.first().unwrap().offset, 0);
+        for pair in slices.windows(2) {
+            assert_eq!(pair[0].offset + pair[0].length, pair[1].offset);
+        }
         assert_eq!(
-            request.accounts_data_slice[0].length,
-            MAX_ACCOUNT_PREFIX_LEN
+            slices.last().unwrap().offset + slices.last().unwrap().length,
+            meteora::SUPPORT_ACCOUNT_PREFIX_LEN as u64
         );
         assert!(request.accounts.contains_key("pump_pool"));
         assert!(request.accounts.contains_key("meteora_pair"));
+    }
+
+    // Exact pinned 6.1.0 FilterAccountsDataSlice::get_slice semantics. Keeping
+    // this tiny fixture avoids pulling the plugin/validator dependency tree
+    // into a client test. External acceptance also checks the real provider.
+    fn provider_slice(source: &[u8], slices: &[SubscribeRequestAccountsDataSlice]) -> Vec<u8> {
+        let mut data = Vec::new();
+        for slice in slices {
+            let start = usize::try_from(slice.offset).unwrap();
+            let end = usize::try_from(slice.offset + slice.length).unwrap();
+            if source.len() >= end {
+                data.extend_from_slice(&source[start..end]);
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn staircase_preserves_pinned_layouts_without_offset_holes() {
+        let slices = account_prefix_slices();
+        for length in [
+            meteora::BIN_ARRAY_PREFIX_LEN,
+            pump::POOL_DIRECTORY_PREFIX_LEN,
+            meteora::LB_PAIR_DIRECTORY_PREFIX_LEN,
+            pump::POOL_CORE_PREFIX_LEN,
+            pump::POOL_CASHBACK_PREFIX_LEN,
+            pump::POOL_PREFIX_LEN,
+            pump::GLOBAL_CONFIG_PREFIX_LEN,
+            meteora::LB_PAIR_PREFIX_LEN,
+            meteora::BITMAP_EXTENSION_PREFIX_LEN,
+        ] {
+            let source: Vec<u8> = (0..length)
+                .map(|n| u8::try_from(n % 251).unwrap())
+                .collect();
+            assert_eq!(provider_slice(&source, &slices), source);
+        }
+        let large = vec![7; 10_000];
+        assert_eq!(
+            provider_slice(&large, &slices).len(),
+            meteora::SUPPORT_ACCOUNT_PREFIX_LEN
+        );
+        let old = [SubscribeRequestAccountsDataSlice {
+            offset: 0,
+            length: 1576,
+        }];
+        assert!(provider_slice(&vec![0; pump::POOL_PREFIX_LEN], &old).is_empty());
+    }
+
+    #[test]
+    fn sliced_current_pool_retains_cashback_and_virtual_reserves() {
+        let mut data = vec![0; pump::POOL_PREFIX_LEN];
+        data[..8].copy_from_slice(&pump::POOL_DISCRIMINATOR);
+        // The public adapter owns all offsets; fixture mirrors the pinned IDL.
+        data[pump::POOL_CASHBACK_PREFIX_LEN - 1] = 1;
+        data[pump::POOL_CASHBACK_PREFIX_LEN..pump::POOL_PREFIX_LEN]
+            .copy_from_slice(&99_i128.to_le_bytes());
+        let account = AccountSnapshot {
+            address: Address::new([1; 32]),
+            owner: pump::program_id(),
+            slot: 1,
+            local_sequence: 1,
+            data: provider_slice(&data, &account_prefix_slices()),
+        };
+        let parsed = pump::parse_pool(&account).unwrap();
+        assert!(parsed.is_cashback_coin);
+        assert_eq!(parsed.virtual_quote_reserves, 99);
+    }
+
+    #[test]
+    fn known_empty_payload_is_integrity_failure_not_silent_overdelivery() {
+        let update = SubscribeUpdateAccount {
+            account: Some(SubscribeUpdateAccountInfo {
+                owner: pump::program_id().to_bytes().to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let error = validate_subscribed_payload(&["pump_pool".to_owned()], &update).unwrap_err();
+        let diagnostic = diagnose_failure(&staged(FailureStage::AccountDecode, error));
+        assert_eq!(diagnostic.detail, "account_payload_incomplete");
+        assert_eq!(diagnostic.reason, FailureReason::ProtocolDecode);
+    }
+
+    #[test]
+    fn known_labels_require_matching_owner_discriminator_and_complete_prefix() {
+        for (name, owner, discriminator, length) in [
+            (
+                "pump_pool",
+                pump::program_id(),
+                pump::POOL_DISCRIMINATOR,
+                pump::POOL_DIRECTORY_PREFIX_LEN,
+            ),
+            (
+                "pump_global",
+                pump::program_id(),
+                pump::GLOBAL_CONFIG_DISCRIMINATOR,
+                pump::GLOBAL_CONFIG_PREFIX_LEN,
+            ),
+            (
+                "meteora_pair",
+                meteora::program_id(),
+                meteora::LB_PAIR_DISCRIMINATOR,
+                meteora::LB_PAIR_DIRECTORY_PREFIX_LEN,
+            ),
+            (
+                "meteora_bin_array",
+                meteora::program_id(),
+                meteora::BIN_ARRAY_DISCRIMINATOR,
+                meteora::BIN_ARRAY_PREFIX_LEN,
+            ),
+            (
+                "meteora_bitmap",
+                meteora::program_id(),
+                meteora::BITMAP_EXTENSION_DISCRIMINATOR,
+                meteora::BITMAP_EXTENSION_PREFIX_LEN,
+            ),
+        ] {
+            let filters = vec![name.to_owned()];
+            let mut data = vec![0; length];
+            data[..8].copy_from_slice(&discriminator);
+            let valid = SubscribeUpdateAccount {
+                account: Some(SubscribeUpdateAccountInfo {
+                    owner: owner.to_bytes().to_vec(),
+                    data,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(validate_subscribed_payload(&filters, &valid).is_ok());
+            let mut invalid = valid.clone();
+            invalid.account.as_mut().unwrap().data.pop();
+            assert!(validate_subscribed_payload(&filters, &invalid).is_err());
+            let mut invalid = valid.clone();
+            invalid.account.as_mut().unwrap().data[0] ^= 1;
+            assert!(validate_subscribed_payload(&filters, &invalid).is_err());
+            let mut invalid = valid;
+            invalid.account.as_mut().unwrap().owner = vec![0; 32];
+            assert!(validate_subscribed_payload(&filters, &invalid).is_err());
+        }
     }
 
     #[test]
