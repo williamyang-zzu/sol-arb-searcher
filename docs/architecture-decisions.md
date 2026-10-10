@@ -1638,6 +1638,40 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   activation counts in a follow-up read-only production observation before
   claiming long-running operational acceptance.
 
+## ADR-068: Isolate checkpoint market-domain admission
+
+- Date: 2026-10-10
+- Status: accepted
+- Scope: Searcher checkpoint persistence only; no Program, ABI, strategy,
+  provider, configuration, or checkpoint schema change.
+- Evidence: incremental account ingestion admitted non-WSOL Pump pools. A
+  non-WSOL pool sharing a target mint with a WSOL Meteora Pair survived the
+  target-mint intersection and caused strict validation to reject the entire
+  save. Runtime directory eligibility and the disk accumulator were not aligned.
+- Decision: admit only Pump pools quoted in WSOL and Meteora Pairs containing
+  WSOL into the checkpoint accumulator, including replacement baselines. Keep
+  unmatched WSOL markets in memory so a later opposite-venue update can complete
+  a relationship. Exclude out-of-domain markets again before the save-time
+  intersection as a defensive boundary. If a tracked address is decoded outside
+  the domain, remove it and repair the moved vector entry's index.
+- Safety: retain strict state, cross-DEX, schema and protocol validation, bounded
+  decoding, Synced/Recovering save eligibility, file permissions and atomic
+  replacement. Invalid remaining state cannot overwrite the last valid file.
+  Do not treat filtering irrelevant markets as permission to ignore malformed
+  in-domain state or to advance runtime Replay continuity.
+- Verification: deterministic mixed-market fixtures cover incremental admission,
+  baseline replacement, both WSOL sides, delayed cross-DEX discovery, indexed
+  removal/reinsertion, save/load round trips, and the real asynchronous writer
+  persisting successive synchronized updates. Invalid-state tests preserve the
+  previous file. Runtime recovery is checked separately against loopback mocks;
+  no operator configuration, wallet or mainnet transaction is required.
+- Limitation: this repairs checkpoint save poisoning, not transport disconnections,
+  upstream stream lag, Replay retention, or compact-checkpoint baseline limits.
+- Quality verification: all 11 checkpoint tests and all 287 normal workspace
+  tests passed, including the loopback real-Searcher recovery test. Three gated
+  Surfpool cases were not started. Workspace formatting and strict Clippy passed;
+  all workspace binaries were rebuilt. No live observation or transaction ran.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

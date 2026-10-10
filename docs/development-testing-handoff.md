@@ -220,6 +220,14 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
   both Searcher and Executor, not just the Executor command.
 - The checkpoint stores compact public relationship/continuity state, not
   private ranking inputs or every route's execution accounts.
+  ADR-068 aligns its admission domain with WSOL market eligibility: filter
+  non-WSOL markets on incremental updates and baseline replacement, then again
+  before the save-time intersection. Retain unmatched WSOL markets in memory
+  for later discovery. Strict validation and atomic replacement remain required;
+  this fix does not change the consumer-fenced runtime Replay cursor or make a
+  compact checkpoint a complete runtime baseline. Regression commands are
+  `cargo test --locked -p sol-arb-searcher checkpoint::tests` and
+  `cargo test --locked -p sol-arb-searcher --test runtime_recovery`.
 - The complete cross-DEX universe is cheap directory state. Expensive token
   owner, reserve, pair, bitmap, and BinArray state is loaded only for bounded
   currently relevant routes.
