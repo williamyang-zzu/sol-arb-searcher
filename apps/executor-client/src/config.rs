@@ -1,5 +1,6 @@
 use std::{env, path::PathBuf, str::FromStr, time::Duration};
 
+use crate::sender::SenderConfig;
 use anyhow::{bail, Context, Result};
 use arb_contracts::{ExecutionMode, ExecutionProfileId};
 use solana_pubkey::Pubkey;
@@ -96,6 +97,7 @@ pub struct BurstPolicy {
 #[derive(Clone, Debug)]
 pub struct ExecutorConfig {
     pub rpc_url: String,
+    pub sender: Option<SenderConfig>,
     pub candidate_feed_url: String,
     pub trigger_feed_url: String,
     pub scheduling_mode: SchedulingMode,
@@ -151,6 +153,8 @@ impl ExecutorConfig {
             bail!("MIN_PROFIT_LAMPORTS must be greater than zero");
         }
         let interval = Duration::from_millis(parse("TRANSACTION_INTERVAL_MS", "1000")?);
+        let compute_unit_price_micro_lamports = parse("COMPUTE_UNIT_PRICE_MICRO_LAMPORTS", "300")?;
+        let sender = sender_config(compute_unit_price_micro_lamports, interval)?;
         let scheduling_mode = SchedulingMode::from_str(
             &env::var("EXECUTOR_SCHEDULING_MODE").unwrap_or_else(|_| "material-event".to_owned()),
         )?;
@@ -200,6 +204,7 @@ impl ExecutorConfig {
             .unwrap_or_else(|| candidate_feed_url.clone());
         Ok(Self {
             rpc_url: required("EXECUTOR_RPC_URL")?,
+            sender,
             candidate_feed_url,
             trigger_feed_url,
             scheduling_mode,
@@ -212,7 +217,7 @@ impl ExecutorConfig {
             amount_selection,
             min_profit_lamports,
             compute_unit_limit,
-            compute_unit_price_micro_lamports: parse("COMPUTE_UNIT_PRICE_MICRO_LAMPORTS", "300")?,
+            compute_unit_price_micro_lamports,
             interval,
             max_in_flight,
             blockhash_refresh,
@@ -226,6 +231,23 @@ impl ExecutorConfig {
             ata_preparer,
         })
     }
+}
+
+fn sender_config(price: u64, interval: Duration) -> Result<Option<SenderConfig>> {
+    let mode = env::var("EXECUTOR_BROADCAST_MODE").unwrap_or_else(|_| "rpc".to_owned());
+    if mode == "rpc" {
+        return Ok(None);
+    }
+    let sender = SenderConfig::parse(
+        &mode,
+        env::var("HELIUS_SENDER_URL").ok().as_deref(),
+        parse("HELIUS_SENDER_TIP_LAMPORTS", "5000")?,
+        price,
+    )?;
+    if interval < Duration::from_millis(20) {
+        bail!("Sender interval must be at least 20 ms for the standard 50 TPS allowance");
+    }
+    Ok(sender)
 }
 
 fn amount_selection_config() -> Result<AmountSelectionConfig> {

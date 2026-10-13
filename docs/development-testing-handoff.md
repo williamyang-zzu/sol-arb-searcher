@@ -172,6 +172,13 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
 
 ## State and materialization decisions
 
+- Optional Sender SWQoS-only is an Executor envelope/submission choice. Default
+  `rpc` preserves the old envelope; reads, simulations and ATA control sends
+  stay on ordinary RPC. Atomic allowlisted tips and complete net cost reporting
+  use Monitor schema 4 with additive SQLite migration. Upgrade binaries together;
+  execution/Trigger/Candidate ABI is unchanged. See ADR-069 and
+  `helius-sender.md` for configuration, security boundaries and gated testing.
+
 - Yellowstone gRPC is the primary real-time account/transaction/slot plane.
   HTTP RPC remains necessary for complete filtered snapshots, bounded account
   enrichment, simulation/submission, and status queries.

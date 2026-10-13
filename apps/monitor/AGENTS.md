@@ -16,6 +16,11 @@ select opportunities, sign transactions, or trigger retries by itself.
 - Keep collection separate from reporting so records can be replayed.
 - Never emit RPC credentials, wallet paths, serialized secret material, or
   private candidate-selection metadata.
+- Monitor schema 4 separately records configured and chain-paid Sender tip,
+  transport and ACK latency. Preserve the old net-after-transaction-fee field;
+  complete net profit must also subtract the actual paid SOL tip. Unknown chain
+  evidence is not zero. See `docs/helius-sender.md`; migrate databases additively
+  and upgrade all process binaries together.
 
 ## Deferred choices
 

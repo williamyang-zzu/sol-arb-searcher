@@ -25,8 +25,11 @@ selection belong to the searcher process.
 
 ## Deferred choices
 
-RPC, direct TPU, Jito, durable nonce, and multi-machine rebroadcast are future
-transport implementations. Do not encode one as the shared request contract.
+Ordinary RPC and opt-in Helius Sender SWQoS-only are implemented submission
+choices. Read/control RPC stays separate from arbitrage submission. Follow
+`docs/helius-sender.md`; do not silently enable Max or change profit policy.
+Sender Max, direct TPU, Jito bundles, durable nonce and multi-machine rebroadcast
+remain deferred. Do not encode a transport in the execution request contract.
 
 ## Verification
 

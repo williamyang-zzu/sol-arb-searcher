@@ -16,6 +16,7 @@ use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use tokio::time::Instant;
 
+use crate::sender::{ConnectionWarmer, SenderConfig, SenderTransport};
 use crate::transaction_builder::{BlockhashSnapshot, PreparedTransaction};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,6 +49,8 @@ pub struct LandedTransaction {
     pub fee_lamports: Option<u64>,
     pub gross_wsol_delta_lamports: Option<i64>,
     pub net_wsol_delta_after_tx_fee_lamports: Option<i64>,
+    pub paid_tip_lamports: Option<u64>,
+    pub net_wsol_delta_after_all_fees_lamports: Option<i64>,
     pub program_error: Option<String>,
 }
 
@@ -56,6 +59,7 @@ pub struct RpcTransport {
     endpoint: String,
     client: Client,
     request_id: std::sync::Arc<AtomicU64>,
+    sender: Option<SenderTransport>,
 }
 
 impl RpcTransport {
@@ -69,10 +73,38 @@ impl RpcTransport {
             endpoint,
             client: Client::builder()
                 .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .context("failed to configure executor RPC client")?,
             request_id: std::sync::Arc::new(AtomicU64::new(1)),
+            sender: None,
         })
+    }
+
+    /// Installs an optional arbitrage-only submission transport.
+    /// # Errors
+    /// Returns a sanitized Sender client configuration error.
+    pub fn with_sender(mut self, config: Option<SenderConfig>, timeout: Duration) -> Result<Self> {
+        self.sender = config
+            .map(|config| SenderTransport::new(config, timeout))
+            .transpose()?;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn warm_sender(&self) -> Option<ConnectionWarmer> {
+        self.sender.as_ref().map(SenderTransport::warm)
+    }
+
+    /// Broadcasts an arbitrage envelope; account-preparation calls use `broadcast`.
+    /// # Errors
+    /// Returns a sanitized submission failure, without fallback or retries.
+    pub async fn broadcast_arbitrage(&self, transaction: &PreparedTransaction) -> Result<String> {
+        if let Some(sender) = &self.sender {
+            sender.broadcast(transaction).await
+        } else {
+            self.broadcast(transaction).await
+        }
     }
 
     /// Fetches a processed recent blockhash and its validity metadata.
@@ -272,6 +304,18 @@ impl RpcTransport {
         landed_slot: u64,
         signature: &Signature,
     ) -> Result<Option<u32>> {
+        let signatures = self.block_signatures(landed_slot).await?;
+        signatures
+            .iter()
+            .position(|value| value == &signature.to_string())
+            .map(|index| u32::try_from(index).context("transaction index exceeds u32"))
+            .transpose()
+    }
+
+    /// Fetches canonical block signatures for a caller-owned bounded slot cache.
+    /// # Errors
+    /// Returns a sanitized RPC or malformed-response failure.
+    pub async fn block_signatures(&self, landed_slot: u64) -> Result<Vec<String>> {
         let result = self
             .call(
                 "getBlock",
@@ -289,9 +333,13 @@ impl RpcTransport {
             .ok_or_else(|| anyhow!("getBlock signatures are malformed"))?;
         signatures
             .iter()
-            .position(|value| value.as_str() == Some(&signature.to_string()))
-            .map(|index| u32::try_from(index).context("transaction index exceeds u32"))
-            .transpose()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| anyhow!("getBlock signature is malformed"))
+            })
+            .collect()
     }
 
     /// Simulates an already signed transaction against current RPC state without
@@ -353,11 +401,17 @@ impl RpcTransport {
             .json(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
             .send()
             .await
-            .with_context(|| format!("{method} transport failed [endpoint redacted]"))?;
+            .map_err(|error| {
+                if error.is_timeout() {
+                    anyhow!("{method} transport timeout [endpoint redacted]")
+                } else {
+                    anyhow!("{method} transport failed [endpoint redacted]")
+                }
+            })?;
         let status = response.status();
         ensure_success_status(method, status)?;
-        let body: Value = response.json().await.with_context(|| {
-            format!("{method} returned invalid JSON with HTTP {status} [endpoint redacted]")
+        let body: Value = response.json().await.map_err(|_| {
+            anyhow!("{method} returned invalid JSON with HTTP {status} [endpoint redacted]")
         })?;
         if let Some(error) = body.get("error") {
             let code = error
@@ -460,6 +514,11 @@ fn parse_landed_transaction(result: &Value) -> Result<Option<LandedTransaction>>
                 .unwrap_or_default(),
         )
     });
+    let paid_tip_lamports = paid_sender_tip(result, meta);
+    let net_wsol_delta_after_all_fees_lamports = net_wsol_delta_after_tx_fee_lamports
+        .filter(|_| fee_lamports.is_some())
+        .zip(paid_tip_lamports)
+        .and_then(|(net, tip)| net.checked_sub(i64::try_from(tip).ok()?));
     Ok(Some(LandedTransaction {
         landed_slot: result
             .get("slot")
@@ -470,8 +529,62 @@ fn parse_landed_transaction(result: &Value) -> Result<Option<LandedTransaction>>
         fee_lamports,
         gross_wsol_delta_lamports,
         net_wsol_delta_after_tx_fee_lamports,
+        paid_tip_lamports,
+        net_wsol_delta_after_all_fees_lamports,
         program_error: (!error.is_null()).then(|| error.to_string()),
     }))
+}
+
+/// Measures only top-level allowlisted System tip transfers from the fee payer.
+/// Missing/malformed evidence is unknown, never silently treated as a zero tip.
+fn paid_sender_tip(result: &Value, meta: &Value) -> Option<u64> {
+    if !meta.get("err")?.is_null() {
+        return Some(0);
+    }
+    let message = result.pointer("/transaction/message")?;
+    let mut keys: Vec<&str> = message["accountKeys"]
+        .as_array()?
+        .iter()
+        .map(|key| key.as_str().or_else(|| key["pubkey"].as_str()))
+        .collect::<Option<_>>()?;
+    for field in ["writable", "readonly"] {
+        if let Some(loaded) = meta
+            .pointer(&format!("/loadedAddresses/{field}"))
+            .and_then(Value::as_array)
+        {
+            keys.extend(
+                loaded
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()?,
+            );
+        }
+    }
+    let payer = *keys.first()?;
+    let mut total = 0_u64;
+    for instruction in message["instructions"].as_array()? {
+        let program = *keys.get(usize::try_from(instruction["programIdIndex"].as_u64()?).ok()?)?;
+        if program != "11111111111111111111111111111111" {
+            continue;
+        }
+        let accounts = instruction["accounts"].as_array()?;
+        if accounts.len() != 2 {
+            continue;
+        }
+        let source = *keys.get(usize::try_from(accounts[0].as_u64()?).ok()?)?;
+        let destination = *keys.get(usize::try_from(accounts[1].as_u64()?).ok()?)?;
+        if source != payer || !crate::sender::is_tip_account(destination) {
+            continue;
+        }
+        let data = bs58::decode(instruction["data"].as_str()?)
+            .into_vec()
+            .ok()?;
+        if data.len() != 12 || data[..4] != 2_u32.to_le_bytes() {
+            return None;
+        }
+        total = total.checked_add(u64::from_le_bytes(data[4..12].try_into().ok()?))?;
+    }
+    Some(total)
 }
 
 fn trader_wsol_delta(result: &Value, meta: &Value) -> Option<i64> {
@@ -507,6 +620,49 @@ fn trader_wsol_delta(result: &Value, meta: &Value) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paid_tip_and_net_profit_follow_atomic_success_not_ack() {
+        let owner = Pubkey::new_unique().to_string();
+        let mut transfer = 2_u32.to_le_bytes().to_vec();
+        transfer.extend_from_slice(&5_000_u64.to_le_bytes());
+        let mut result = json!({"slot":12,
+            "meta":{"err":null,"fee":6_050,
+                "loadedAddresses":{"writable":[crate::sender::TIP_ACCOUNTS[0]],"readonly":[]},
+                "preTokenBalances":[{"mint":"So11111111111111111111111111111111111111112","owner":owner,"uiTokenAmount":{"amount":"5000000"}}],
+                "postTokenBalances":[{"mint":"So11111111111111111111111111111111111111112","owner":owner,"uiTokenAmount":{"amount":"5020000"}}]},
+            "transaction":{"message":{"accountKeys":[owner,"11111111111111111111111111111111"],
+                "instructions":[{"programIdIndex":1,"accounts":[0,2],"data":bs58::encode(transfer).into_string()}]}}});
+        let landed = parse_landed_transaction(&result).unwrap().unwrap();
+        assert_eq!(landed.paid_tip_lamports, Some(5_000));
+        assert_eq!(landed.net_wsol_delta_after_tx_fee_lamports, Some(13_950));
+        assert_eq!(landed.net_wsol_delta_after_all_fees_lamports, Some(8_950));
+        result["meta"]["err"] = json!({"InstructionError":[2,{"Custom":6017}]});
+        result["meta"]["postTokenBalances"] = result["meta"]["preTokenBalances"].clone();
+        let reverted = parse_landed_transaction(&result).unwrap().unwrap();
+        assert_eq!(reverted.paid_tip_lamports, Some(0));
+        assert_eq!(
+            reverted.net_wsol_delta_after_all_fees_lamports,
+            Some(-6_050)
+        );
+        result["meta"]["err"] = Value::Null;
+        result["transaction"]["message"]["instructions"] = json!([]);
+        assert_eq!(
+            parse_landed_transaction(&result)
+                .unwrap()
+                .unwrap()
+                .paid_tip_lamports,
+            Some(0)
+        );
+        result["transaction"]["message"]["instructions"] = Value::Null;
+        assert_eq!(
+            parse_landed_transaction(&result)
+                .unwrap()
+                .unwrap()
+                .net_wsol_delta_after_all_fees_lamports,
+            None
+        );
+    }
 
     #[test]
     fn parses_successful_simulation_without_retaining_logs() {
@@ -621,6 +777,8 @@ mod tests {
                 fee_lamports: Some(5_900),
                 gross_wsol_delta_lamports: None,
                 net_wsol_delta_after_tx_fee_lamports: None,
+                paid_tip_lamports: None,
+                net_wsol_delta_after_all_fees_lamports: None,
                 program_error: None,
             })
         );

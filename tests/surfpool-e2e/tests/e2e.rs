@@ -115,6 +115,7 @@ impl AccountFixture {
 
 #[tokio::test]
 #[ignore = "started only by tests/surfpool/run.ts"]
+#[allow(clippy::too_many_lines)] // Keep success and atomic tip rollback assertions together.
 async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
     let fixture = load_runtime_fixture()?;
     ensure_loopback_rpc(&fixture.rpc_url)?;
@@ -131,14 +132,20 @@ async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
     let accounts = ExecutorAccounts::derive(signer.pubkey(), &candidate, &ProgramIds::default());
     let initial_wsol = token_balance(&fixture.rpc_url, accounts.user_wsol).await?;
     let initial_target = token_balance(&fixture.rpc_url, accounts.user_target).await?;
+    let initial_tip_balance = if let Some(tip) = surfpool_tip() {
+        Some(native_balance(&fixture.rpc_url, tip.recipient).await?)
+    } else {
+        None
+    };
     let prepared = build_and_sign(
-        candidate,
+        candidate.clone(),
         mode,
         execution_args(&fixture)?,
         EnvelopeConfig {
             compute_unit_limit: configured_cu_limit()?,
             compute_unit_price_micro_lamports: 300,
             submission_nonce: SubmissionNonce::new(1),
+            sender_tip: surfpool_tip(),
         },
         &lookup_table,
         &blockhash,
@@ -175,6 +182,62 @@ async fn real_protocol_candidate_to_atomic_execution() -> Result<()> {
     let gross_profit_lamports = final_wsol
         .checked_sub(initial_wsol)
         .context("Surfpool gross-profit reporting underflowed")?;
+    if let (Some(tip), Some(before)) = (surfpool_tip(), initial_tip_balance) {
+        let after = native_balance(&fixture.rpc_url, tip.recipient).await?;
+        if after.checked_sub(before) != Some(tip.lamports) {
+            bail!("successful Surfpool tip transfer mismatch");
+        }
+        let landed = transport
+            .landed_transaction(&prepared.signature)
+            .await?
+            .context("local landed metadata missing")?;
+        if landed.paid_tip_lamports != Some(tip.lamports) {
+            bail!("successful tip metadata mismatch");
+        }
+        let mut rejected_args = execution_args(&fixture)?;
+        match &mut rejected_args {
+            ExecutionArgs::Fixed(args) => args.min_profit_lamports = 1_000_000_000,
+            ExecutionArgs::Dynamic(args) => args.min_profit_lamports = 1_000_000_000,
+        }
+        let rejected = build_and_sign(
+            candidate,
+            mode,
+            rejected_args,
+            EnvelopeConfig {
+                compute_unit_limit: configured_cu_limit()?,
+                compute_unit_price_micro_lamports: 300,
+                submission_nonce: SubmissionNonce::new(999),
+                sender_tip: Some(tip),
+            },
+            &lookup_table,
+            &transport.latest_blockhash().await?,
+            &signer,
+        )?;
+        let simulation = transport.simulate(&rejected).await?;
+        if simulation.program_error.is_none() {
+            bail!("rejection fixture unexpectedly profitable");
+        }
+        let rejected_signature = transport.broadcast(&rejected).await?;
+        let rejection = wait_for_transaction(&fixture.rpc_url, &rejected_signature).await?;
+        if rejection["meta"]["err"].is_null() {
+            bail!("local rejection fixture unexpectedly succeeded");
+        }
+        if native_balance(&fixture.rpc_url, tip.recipient).await? != after
+            || token_balance(&fixture.rpc_url, accounts.user_wsol).await? != final_wsol
+            || token_balance(&fixture.rpc_url, accounts.user_target).await? != final_target
+        {
+            bail!("failed local transaction did not atomically roll back token and tip changes");
+        }
+        let reverted = transport
+            .landed_transaction(&rejected.signature)
+            .await?
+            .context("local rejection metadata missing")?;
+        if reverted.paid_tip_lamports != Some(0) || reverted.fee_lamports.is_none_or(|fee| fee == 0)
+        {
+            bail!("local rollback fee/tip accounting mismatch");
+        }
+        println!("surfpool_sender_tip_result paid_on_success={} rollback_tip=0 net_after_all_fees_lamports={:?}",tip.lamports,landed.net_wsol_delta_after_all_fees_lamports);
+    }
     println!(
         "surfpool_e2e_result signature={signature} execution_mode={} first_program={} cu_consumed={consumed} gross_profit_lamports={gross_profit_lamports}",
         fixture.execution_mode, fixture.expected_first_program,
@@ -490,6 +553,7 @@ async fn simulate_ready_candidate(
             compute_unit_limit: configured_cu_limit()?,
             compute_unit_price_micro_lamports: 300,
             submission_nonce: SubmissionNonce::new(u128::from(submission_nonce)),
+            sender_tip: surfpool_tip(),
         },
         &lookup_table,
         &blockhash,
@@ -766,4 +830,24 @@ fn assert_cpi_order(logs: &[Value], expected_first: Pubkey) -> Result<()> {
         bail!("expected first CPI program is unsupported");
     }
     Ok(())
+}
+
+fn surfpool_tip() -> Option<sol_arb_executor_client::sender::SenderTip> {
+    (env::var("SURFPOOL_E2E_WITH_SENDER_TIP").as_deref() == Ok("true")).then(|| {
+        sol_arb_executor_client::sender::SenderTip {
+            recipient: sol_arb_executor_client::sender::TIP_ACCOUNTS[0]
+                .parse()
+                .expect("pinned public tip account"),
+            lamports: 5_000,
+        }
+    })
+}
+
+async fn native_balance(rpc_url: &str, address: Pubkey) -> Result<u64> {
+    ensure_loopback_rpc(rpc_url)?;
+    let response:Value=reqwest::Client::new().post(rpc_url).json(&json!({"jsonrpc":"2.0","id":1,"method":"getBalance","params":[address.to_string(),{"commitment":"processed"}]}))
+        .send().await?.json().await?;
+    response["result"]["value"]
+        .as_u64()
+        .context("local native balance response malformed")
 }

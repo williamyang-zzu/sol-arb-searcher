@@ -6,7 +6,24 @@ use thiserror::Error;
 use crate::{Address, AttemptId, CandidateId, TriggerId, TriggerVenue};
 
 pub const MIN_SUPPORTED_MONITOR_SCHEMA_VERSION: u16 = 1;
-pub const CURRENT_MONITOR_SCHEMA_VERSION: u16 = 3;
+pub const CURRENT_MONITOR_SCHEMA_VERSION: u16 = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MonitorBroadcastMode {
+    Rpc,
+    HeliusSwqos,
+}
+
+impl MonitorBroadcastMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rpc => "rpc",
+            Self::HeliusSwqos => "helius-swqos",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -284,6 +301,17 @@ pub struct MonitorEventPayload {
     pub gross_wsol_delta_lamports: Option<i64>,
     #[serde(default)]
     pub net_wsol_delta_after_tx_fee_lamports: Option<i64>,
+    #[serde(default)]
+    pub broadcast_mode: Option<MonitorBroadcastMode>,
+    #[serde(default)]
+    pub configured_tip_lamports: Option<u64>,
+    #[serde(default)]
+    pub paid_tip_lamports: Option<u64>,
+    #[serde(default)]
+    pub broadcast_ack_latency_ms: Option<u64>,
+    #[serde(default)]
+    pub net_wsol_delta_after_all_fees_lamports: Option<i64>,
+
     pub error_class: Option<MonitorErrorClass>,
     /// Bounded, sanitized operational label; never a raw RPC or Program log.
     pub normalized_error: Option<String>,
@@ -322,6 +350,11 @@ impl MonitorEventPayload {
             burst_end_reason: None,
             gross_wsol_delta_lamports: None,
             net_wsol_delta_after_tx_fee_lamports: None,
+            broadcast_mode: None,
+            configured_tip_lamports: None,
+            paid_tip_lamports: None,
+            broadcast_ack_latency_ms: None,
+            net_wsol_delta_after_all_fees_lamports: None,
             error_class: None,
             normalized_error: None,
         }
@@ -358,6 +391,18 @@ impl MonitorEvent {
         }
         if self.schema_version < 3 && self.payload.stage.requires_schema_version_three() {
             return Err(MonitorContractError::StageRequiresSchemaVersionThree);
+        }
+        if self.schema_version < 4
+            && (self.payload.broadcast_mode.is_some()
+                || self.payload.configured_tip_lamports.is_some()
+                || self.payload.paid_tip_lamports.is_some()
+                || self.payload.broadcast_ack_latency_ms.is_some()
+                || self
+                    .payload
+                    .net_wsol_delta_after_all_fees_lamports
+                    .is_some())
+        {
+            return Err(MonitorContractError::SenderRequiresSchemaVersionFour);
         }
         if self.boot_id == [0; 16] || self.sequence == 0 || self.observed_at_unix_ms == 0 {
             return Err(MonitorContractError::ZeroEnvelopeIdentity);
@@ -427,6 +472,8 @@ impl MonitorEvent {
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum MonitorContractError {
+    #[error("Sender monitor telemetry requires schema version 4")]
+    SenderRequiresSchemaVersionFour,
     #[error("unsupported monitor schema version {0}")]
     UnsupportedSchemaVersion(u16),
     #[error("pre-execution monitor telemetry requires schema version 2")]
@@ -479,6 +526,32 @@ mod tests {
         let decoded: MonitorEvent = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, event);
         assert_eq!(decoded.validate(), Ok(()));
+    }
+
+    #[test]
+    fn sender_telemetry_is_versioned_and_old_events_remain_readable() {
+        let mut event = event();
+        event.payload.broadcast_mode = Some(MonitorBroadcastMode::HeliusSwqos);
+        event.payload.configured_tip_lamports = Some(5_000);
+        assert!(event.validate().is_ok());
+        event.schema_version = 3;
+        assert_eq!(
+            event.validate(),
+            Err(MonitorContractError::SenderRequiresSchemaVersionFour)
+        );
+        let mut value = serde_json::to_value(event).unwrap();
+        for field in [
+            "broadcast_mode",
+            "configured_tip_lamports",
+            "paid_tip_lamports",
+            "broadcast_ack_latency_ms",
+            "net_wsol_delta_after_all_fees_lamports",
+        ] {
+            value["payload"].as_object_mut().unwrap().remove(field);
+        }
+        let old: MonitorEvent = serde_json::from_value(value).unwrap();
+        assert!(old.validate().is_ok());
+        assert!(old.payload.paid_tip_lamports.is_none());
     }
 
     #[test]

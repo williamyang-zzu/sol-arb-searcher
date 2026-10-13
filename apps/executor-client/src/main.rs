@@ -72,6 +72,18 @@ fn candidate_validity(candidate: &arb_contracts::CandidateUpdate) -> (u64, u64) 
     (candidate.snapshot.source_slot, candidate.valid_until_slot)
 }
 
+fn envelope_config(config: &ExecutorConfig, nonce: SubmissionNonce) -> EnvelopeConfig {
+    EnvelopeConfig {
+        compute_unit_limit: config.compute_unit_limit,
+        compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
+        submission_nonce: nonce,
+        sender_tip: config
+            .sender
+            .as_ref()
+            .map(|sender| sender.tip(nonce.value())),
+    }
+}
+
 fn execution_args(config: &ExecutorConfig) -> ExecutionArgs {
     match config.amount_selection {
         AmountSelectionConfig::Fixed { wsol_amount_in } => {
@@ -152,7 +164,25 @@ async fn run() -> Result<()> {
         .context("failed to initialize Executor Monitor client")?;
     spawn_monitor_diagnostics(monitor.clone());
     let signer = Arc::new(SigningKey::from_file(&config.wallet_path)?);
-    let transport = RpcTransport::new(config.rpc_url.clone(), config.rpc_timeout)?;
+    let transport = RpcTransport::new(config.rpc_url.clone(), config.rpc_timeout)?
+        .with_sender(config.sender.clone(), config.rpc_timeout)?;
+    let _sender_warmer = if config.submission_mode == SubmissionMode::Send {
+        transport.warm_sender()
+    } else {
+        None
+    };
+    tracing::info!(
+        broadcast_mode = if config.sender.is_some() {
+            "helius-swqos"
+        } else {
+            "rpc"
+        },
+        configured_tip_lamports = config
+            .sender
+            .as_ref()
+            .map_or(0, |sender| sender.tip_lamports),
+        "Executor broadcast transport selected"
+    );
     let (lookup_table, blockhash_receiver) = initialize_runtime(&config, &transport).await?;
 
     if config.scheduling_mode == SchedulingMode::MaterialEvent {
@@ -366,6 +396,12 @@ impl MonitorAttemptContext {
         payload.signature = Some(prepared.signature.to_string());
         payload.blockhash_context_slot = Some(prepared.blockhash_context_slot);
         payload.last_valid_block_height = Some(prepared.last_valid_block_height);
+        payload.broadcast_mode = Some(if prepared.sender_tip_lamports == 0 {
+            arb_contracts::monitor::MonitorBroadcastMode::Rpc
+        } else {
+            arb_contracts::monitor::MonitorBroadcastMode::HeliusSwqos
+        });
+        payload.configured_tip_lamports = Some(prepared.sender_tip_lamports);
         payload
     }
 
@@ -708,11 +744,7 @@ fn build_material_transaction(
         trigger.candidate,
         config.mode,
         execution_args(config),
-        EnvelopeConfig {
-            compute_unit_limit: config.compute_unit_limit,
-            compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
-            submission_nonce,
-        },
+        envelope_config(config, submission_nonce),
         lookup_table,
         blockhash,
         signer,
@@ -801,6 +833,12 @@ async fn run_material_burst_loop(
         monitor.clone(),
     );
     let mut controller = BurstController::new(config.burst.clone(), config.interval);
+    let mut sender_cadence = config
+        .sender
+        .as_ref()
+        .filter(|_| config.submission_mode == SubmissionMode::Send)
+        .map(|_| sol_arb_executor_client::sender::CadenceGate::new(config.interval))
+        .transpose()?;
     let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
     let mut submission_nonces = SubmissionNonceSequence::new()?;
     let mut signature_guard = RecentSignatureGuard::default();
@@ -1003,6 +1041,19 @@ async fn run_material_burst_loop(
                     send_index,
                     elapsed_ms,
                 } => {
+                    if sender_cadence
+                        .as_ref()
+                        .is_some_and(|gate| !gate.allows(Instant::now()))
+                    {
+                        let mut payload =
+                            trigger_monitor_payload(&trigger, MonitorStage::BurstTickSkipped);
+                        payload.burst_send_index = Some(send_index);
+                        payload.elapsed_since_burst_start_ms = Some(elapsed_ms);
+                        payload.error_class = Some(MonitorErrorClass::SenderCapacity);
+                        payload.normalized_error = Some("sender-cadence".to_owned());
+                        let _ = monitor.try_emit(payload);
+                        break;
+                    }
                     if blockhash.fetched_at.elapsed() > config.blockhash_max_age {
                         let mut payload =
                             trigger_monitor_payload(&trigger, MonitorStage::BurstTickSkipped);
@@ -1131,6 +1182,9 @@ async fn run_material_burst_loop(
                                 );
                                 break;
                             }
+                            if let Some(gate) = sender_cadence.as_mut() {
+                                gate.submitted(Instant::now());
+                            }
                             controller.mark_submitted(trigger_id_value);
                             attempted = attempted.saturating_add(1);
                             let sequence = attempted;
@@ -1138,33 +1192,45 @@ async fn run_material_burst_loop(
                             let outcome_sender = outcome_sender.clone();
                             let monitor = monitor.clone();
                             broadcasts.spawn(async move {
-                                let _permit = permit;
+                                let permit = permit;
+                                let broadcast_started = Instant::now();
                                 monitor_context.emit_prepared(
                                     &monitor,
                                     MonitorStage::BroadcastSubmitted,
                                     &prepared,
                                 );
-                                let rpc_acknowledged = match transport.broadcast(&prepared).await {
-                                    Ok(_) => {
-                                        monitor_context.emit_prepared(
-                                            &monitor,
-                                            MonitorStage::BroadcastAcknowledged,
-                                            &prepared,
-                                        );
-                                        true
-                                    }
-                                    Err(error) => {
-                                        let mut payload = monitor_context.prepared_payload(
-                                            MonitorStage::BroadcastUncertain,
-                                            &prepared,
-                                        );
-                                        let (class, label) = classify_rpc_error(&error.to_string());
-                                        payload.error_class = Some(class);
-                                        payload.normalized_error = Some(label.to_owned());
-                                        let _ = monitor.try_emit(payload);
-                                        false
-                                    }
-                                };
+                                let rpc_acknowledged =
+                                    match transport.broadcast_arbitrage(&prepared).await {
+                                        Ok(_) => {
+                                            let mut payload = monitor_context.prepared_payload(
+                                                MonitorStage::BroadcastAcknowledged,
+                                                &prepared,
+                                            );
+                                            payload.broadcast_ack_latency_ms =
+                                                Some(sol_arb_executor_client::sender::elapsed_ms(
+                                                    broadcast_started,
+                                                ));
+                                            let _ = monitor.try_emit(payload);
+                                            true
+                                        }
+                                        Err(error) => {
+                                            let mut payload = monitor_context.prepared_payload(
+                                                MonitorStage::BroadcastUncertain,
+                                                &prepared,
+                                            );
+                                            let (class, label) =
+                                                classify_rpc_error(&error.to_string());
+                                            payload.broadcast_ack_latency_ms =
+                                                Some(sol_arb_executor_client::sender::elapsed_ms(
+                                                    broadcast_started,
+                                                ));
+                                            payload.error_class = Some(class);
+                                            payload.normalized_error = Some(label.to_owned());
+                                            let _ = monitor.try_emit(payload);
+                                            false
+                                        }
+                                    };
+                                drop(permit);
                                 let attempt = SmokeAttempt {
                                     sequence,
                                     trigger_id: Some(trigger_id),
@@ -1248,11 +1314,7 @@ async fn run_continuous(
             candidate,
             config.mode,
             execution_args(&config),
-            EnvelopeConfig {
-                compute_unit_limit: config.compute_unit_limit,
-                compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
-                submission_nonce: submission_nonces.next()?,
-            },
+            envelope_config(&config, submission_nonces.next()?),
             &runtime.lookup_table,
             &blockhash,
             &signer,
@@ -1293,7 +1355,7 @@ async fn run_continuous(
             let _permit = permit;
             let blockhash_context_slot = prepared.blockhash_context_slot;
             let last_valid_block_height = prepared.last_valid_block_height;
-            match transport.broadcast(&prepared).await {
+            match transport.broadcast_arbitrage(&prepared).await {
                 Ok(signature) => tracing::info!(
                     %signature,
                     blockhash_context_slot,
@@ -1335,6 +1397,9 @@ enum SmokeTerminalState {
 
 #[derive(Serialize)]
 struct SmokeAttemptReport {
+    paid_tip_lamports: Option<u64>,
+    gross_wsol_delta_lamports: Option<i64>,
+    net_wsol_delta_after_all_fees_lamports: Option<i64>,
     sequence: usize,
     trigger_id: Option<String>,
     signature: String,
@@ -1347,6 +1412,10 @@ struct SmokeAttemptReport {
 
 #[derive(Default)]
 struct SmokeReport {
+    total_paid_tip_lamports: u64,
+    total_gross_wsol_delta_lamports: i64,
+    total_net_wsol_delta_after_all_fees_lamports: i64,
+    missing_all_fee_metrics: usize,
     attempted: usize,
     rpc_acknowledged: usize,
     rpc_ack_errors: usize,
@@ -1364,6 +1433,10 @@ struct SmokeReport {
 
 #[derive(Serialize)]
 struct PersistedSmokeReport<'a> {
+    total_paid_tip_lamports: u64,
+    total_gross_wsol_delta_lamports: i64,
+    total_net_wsol_delta_after_all_fees_lamports: i64,
+    missing_all_fee_metrics: usize,
     version: u8,
     stop_reason: &'a str,
     attempted: usize,
@@ -1427,11 +1500,7 @@ async fn run_smoke(
             candidate,
             config.mode,
             execution_args(&config),
-            EnvelopeConfig {
-                compute_unit_limit: config.compute_unit_limit,
-                compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
-                submission_nonce: submission_nonces.next()?,
-            },
+            envelope_config(&config, submission_nonces.next()?),
             &runtime.lookup_table,
             &blockhash,
             &signer,
@@ -1465,7 +1534,7 @@ async fn run_smoke(
                 trigger_id: None,
                 signature: prepared.signature,
                 last_valid_block_height: prepared.last_valid_block_height,
-                rpc_acknowledged: transport.broadcast(&prepared).await.is_ok(),
+                rpc_acknowledged: transport.broadcast_arbitrage(&prepared).await.is_ok(),
             };
             let _ = outcome_sender
                 .send(MonitoredAttempt::from_prepared(
@@ -1594,6 +1663,9 @@ async fn collect_smoke_terminal_outcomes(
                             error_class: Some("blockhash-expired".to_owned()),
                             units_consumed: None,
                             fee_lamports: None,
+                            paid_tip_lamports: None,
+                            gross_wsol_delta_lamports: None,
+                            net_wsol_delta_after_all_fees_lamports: None,
                         });
                     }
                     SignatureOutcome::Pending => next_pending.push(attempt.clone()),
@@ -1617,6 +1689,9 @@ async fn collect_smoke_terminal_outcomes(
             error_class: Some("terminal-state-timeout".to_owned()),
             units_consumed: None,
             fee_lamports: None,
+            paid_tip_lamports: None,
+            gross_wsol_delta_lamports: None,
+            net_wsol_delta_after_all_fees_lamports: None,
         }));
 }
 
@@ -1636,6 +1711,18 @@ async fn record_landed(
     let succeeded = status_succeeded && details.as_ref().is_none_or(|details| details.succeeded);
     let units_consumed = details.as_ref().and_then(|details| details.units_consumed);
     let fee_lamports = details.as_ref().and_then(|details| details.fee_lamports);
+    let paid_tip_lamports = details
+        .as_ref()
+        .and_then(|details| details.paid_tip_lamports);
+    let gross_wsol_delta_lamports = details
+        .as_ref()
+        .and_then(|details| details.gross_wsol_delta_lamports);
+    let net_wsol_delta_after_all_fees_lamports = details
+        .as_ref()
+        .and_then(|details| details.net_wsol_delta_after_all_fees_lamports);
+    if net_wsol_delta_after_all_fees_lamports.is_none() {
+        report.missing_all_fee_metrics += 1;
+    }
     if succeeded {
         report.successful = report.successful.saturating_add(1);
     } else {
@@ -1658,6 +1745,9 @@ async fn record_landed(
         error_class,
         units_consumed,
         fee_lamports,
+        paid_tip_lamports,
+        gross_wsol_delta_lamports,
+        net_wsol_delta_after_all_fees_lamports,
     });
 }
 
@@ -1665,6 +1755,19 @@ fn record_landed_metrics(report: &mut SmokeReport, details: Option<LandedTransac
     let Some(details) = details else {
         return;
     };
+    report.total_paid_tip_lamports = report
+        .total_paid_tip_lamports
+        .saturating_add(details.paid_tip_lamports.unwrap_or_default());
+    report.total_gross_wsol_delta_lamports = report
+        .total_gross_wsol_delta_lamports
+        .saturating_add(details.gross_wsol_delta_lamports.unwrap_or_default());
+    report.total_net_wsol_delta_after_all_fees_lamports = report
+        .total_net_wsol_delta_after_all_fees_lamports
+        .saturating_add(
+            details
+                .net_wsol_delta_after_all_fees_lamports
+                .unwrap_or_default(),
+        );
     if let Some(cu) = details.units_consumed {
         report.landed_with_cu = report.landed_with_cu.saturating_add(1);
         report.total_cu = report.total_cu.saturating_add(cu);
@@ -1685,7 +1788,12 @@ async fn persist_smoke_report(path: &Path, report: &SmokeReport, stop_reason: &s
             .context("failed to create smoke report directory [path redacted]")?;
     }
     let persisted = PersistedSmokeReport {
-        version: 1,
+        version: 2,
+        total_paid_tip_lamports: report.total_paid_tip_lamports,
+        total_gross_wsol_delta_lamports: report.total_gross_wsol_delta_lamports,
+        total_net_wsol_delta_after_all_fees_lamports: report
+            .total_net_wsol_delta_after_all_fees_lamports,
+        missing_all_fee_metrics: report.missing_all_fee_metrics,
         stop_reason,
         attempted: report.attempted,
         rpc_acknowledged: report.rpc_acknowledged,
@@ -1735,6 +1843,9 @@ fn print_smoke_report(report: &SmokeReport, stop_reason: &str) {
         report.monitor_rpc_errors,
         stop_reason
     );
+    println!("executor_smoke_costs paid_tip_lamports={} gross_wsol_delta_lamports={} net_after_all_fees_lamports={} missing_all_fee_metrics={}",
+        report.total_paid_tip_lamports,report.total_gross_wsol_delta_lamports,
+        report.total_net_wsol_delta_after_all_fees_lamports,report.missing_all_fee_metrics);
 }
 
 fn average(total: u64, count: usize) -> u64 {
@@ -1792,11 +1903,7 @@ async fn run_one_shot(
         candidate,
         config.mode,
         execution_args(config),
-        EnvelopeConfig {
-            compute_unit_limit: config.compute_unit_limit,
-            compute_unit_price_micro_lamports: config.compute_unit_price_micro_lamports,
-            submission_nonce: SubmissionNonceSequence::new()?.next()?,
-        },
+        envelope_config(config, SubmissionNonceSequence::new()?.next()?),
         lookup_table,
         &blockhash,
         &signer,
@@ -2178,6 +2285,9 @@ mod tests {
             total_cu: 57_572,
             total_fee_lamports: 5_090,
             attempts: vec![SmokeAttemptReport {
+                paid_tip_lamports: Some(0),
+                gross_wsol_delta_lamports: None,
+                net_wsol_delta_after_all_fees_lamports: None,
                 sequence: 1,
                 trigger_id: None,
                 signature: Signature::default().to_string(),
@@ -2195,7 +2305,7 @@ mod tests {
             .unwrap();
         let bytes = tokio::fs::read(&path).await.unwrap();
         let persisted: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(persisted["version"], 1);
+        assert_eq!(persisted["version"], 2);
         assert_eq!(
             persisted["attempts"][0]["error_class"],
             "instruction-2-custom-6012"

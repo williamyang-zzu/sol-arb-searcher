@@ -29,6 +29,22 @@ pub fn summary(path: &Path, since_ms: u64) -> Result<()> {
         average_cu.unwrap_or_default(),
         average_fee.unwrap_or_default()
     );
+    let (tip, net, missing): (u64, i64, u64) = connection.query_row(
+        "SELECT COALESCE(SUM(paid_tip_lamports),0),COALESCE(SUM(net_wsol_delta_after_all_fees_lamports),0),SUM(CASE WHEN terminal=1 AND latest_stage IN ('transaction-landed','transaction-reverted') AND net_wsol_delta_after_all_fees_lamports IS NULL THEN 1 ELSE 0 END) FROM attempts WHERE first_observed_at_ms>=?1",
+        params![to_i64(since_ms)?], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<u64>>(2)?.unwrap_or_default())),
+    )?;
+    println!("paid_tip_lamports={tip} net_after_all_fees_lamports={net} missing_all_fee_metrics={missing}");
+    let mut transports = connection.prepare("SELECT COALESCE(broadcast_mode,'legacy-unknown'),COUNT(*),CAST(AVG(broadcast_ack_latency_ms) AS INTEGER) FROM attempts WHERE first_observed_at_ms>=?1 GROUP BY broadcast_mode")?;
+    for row in transports.query_map(params![to_i64(since_ms)?], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u64>(1)?,
+            row.get::<_, Option<u64>>(2)?,
+        ))
+    })? {
+        let (mode, count, ack) = row?;
+        println!("broadcast_mode={mode} attempts={count} average_ack_latency_ms={ack:?}");
+    }
     Ok(())
 }
 
@@ -159,6 +175,11 @@ pub fn bursts(path: &Path, since_ms: u64) -> Result<()> {
         println!(
             "burst={trigger_id} mint={mint} pump_pool={pump} meteora_pool={meteora} trigger_venue={venue} trigger_quote_lamports={amount} trigger_move_bps={move_bps} started_at_ms={started} ended_at_ms={ended} end_reason={reason} scheduled={scheduled} submitted={submitted} landed_success={landed} no_profit_rejects={no_profit} other_failures={other_failure} gross_wsol_delta_lamports={gross} net_after_tx_fee_lamports={net}"
         );
+        let (paid_tip,net_all):(u64,i64)=connection.query_row(
+            "SELECT realized_paid_tip_lamports,realized_net_all_fees_lamports FROM bursts WHERE trigger_id=?1",
+            params![trigger_id],|row|Ok((row.get(0)?,row.get(1)?)))?;
+        let missing:u64=connection.query_row("SELECT COUNT(*) FROM attempts WHERE trigger_id=?1 AND terminal=1 AND latest_stage IN ('transaction-landed','transaction-reverted') AND net_wsol_delta_after_all_fees_lamports IS NULL",params![trigger_id],|row|row.get(0))?;
+        println!("burst_costs={trigger_id} paid_tip_lamports={paid_tip} net_after_all_fees_lamports={net_all} missing_all_fee_metrics={missing}");
     }
     Ok(())
 }
@@ -206,6 +227,19 @@ pub fn show(path: &Path, identity: &str) -> Result<()> {
         println!(
             "producer={producer} sequence={sequence} observed_at_ms={observed} stage={stage} signature={signature} source_slot={source} landed_slot={landed} transaction_index={index} cu={cu} fee_lamports={fee} error={error}"
         );
+    }
+    let mut sender = connection.prepare("SELECT COALESCE(broadcast_mode,'legacy-unknown'),configured_tip_lamports,paid_tip_lamports,broadcast_ack_latency_ms,net_wsol_delta_after_all_fees_lamports FROM attempts WHERE signature=?1 OR trigger_id=?1 OR attempt_key=?1 ORDER BY first_observed_at_ms")?;
+    for row in sender.query_map(params![identity], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<u64>>(1)?,
+            row.get::<_, Option<u64>>(2)?,
+            row.get::<_, Option<u64>>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+        ))
+    })? {
+        let (mode, configured, paid, ack, net) = row?;
+        println!("broadcast_mode={mode} configured_tip_lamports={configured:?} paid_tip_lamports={paid:?} ack_latency_ms={ack:?} net_after_all_fees_lamports={net:?}");
     }
     if !found {
         bail!("no Monitor record matched the public identity");

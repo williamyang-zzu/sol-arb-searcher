@@ -432,6 +432,43 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn ten_tps_has_absolute_cadence_and_stops_at_two_hundred() {
+        let mut policy = policy();
+        policy.max_transactions = 200;
+        let mut controller = BurstController::new(policy, Duration::from_millis(100));
+        let start = Instant::now();
+        assert_eq!(
+            controller.offer_ready(trigger(1, 1, 800, 50_000_000, 1000), start, 1000, 100),
+            OfferOutcome::Started
+        );
+        for index in 0..200_u64 {
+            match controller.poll(Instant::now(), 1000 + index * 100, 100) {
+                BurstAction::Send {
+                    trigger,
+                    elapsed_ms,
+                    ..
+                } => {
+                    assert_eq!(elapsed_ms, index * 100);
+                    controller.mark_submitted(trigger.trigger_id);
+                }
+                _ => panic!("expected one tick"),
+            }
+            assert!(matches!(
+                controller.poll(Instant::now(), 1000 + index * 100, 100),
+                BurstAction::None
+                    | BurstAction::Ended {
+                        reason: BurstEndReason::MaxTransactions,
+                        ..
+                    }
+            ));
+            if index < 199 {
+                tokio::time::advance(Duration::from_millis(100)).await;
+            }
+        }
+        assert!(controller.active_id().is_none());
+    }
+
     fn trigger(id: u8, mint: u8, move_bps: u32, amount: u64, observed_ms: u64) -> ExecutionTrigger {
         let key = CandidateKey {
             target_mint: Address::new([mint; 32]),

@@ -154,6 +154,14 @@ pub fn initialize(path: &Path, retention_days: u64) -> Result<()> {
     )?;
     ensure_columns(&connection, "events", &event_column_definitions())?;
     ensure_columns(&connection, "attempts", &attempt_column_definitions())?;
+    ensure_columns(
+        &connection,
+        "bursts",
+        &[
+            "realized_paid_tip_lamports INTEGER NOT NULL DEFAULT 0",
+            "realized_net_all_fees_lamports INTEGER NOT NULL DEFAULT 0",
+        ],
+    )?;
     let cutoff = unix_ms()?.saturating_sub(retention_days.saturating_mul(86_400_000));
     connection.execute(
         "DELETE FROM events WHERE observed_at_ms < ?1",
@@ -258,7 +266,7 @@ fn ensure_columns(connection: &Connection, table: &str, definitions: &[&str]) ->
     Ok(())
 }
 
-fn event_column_definitions() -> [&'static str; 13] {
+fn event_column_definitions() -> [&'static str; 18] {
     [
         "trigger_venue TEXT",
         "trigger_pool TEXT",
@@ -273,15 +281,25 @@ fn event_column_definitions() -> [&'static str; 13] {
         "burst_end_reason TEXT",
         "gross_wsol_delta_lamports INTEGER",
         "net_wsol_delta_after_tx_fee_lamports INTEGER",
+        "broadcast_mode TEXT",
+        "configured_tip_lamports INTEGER",
+        "paid_tip_lamports INTEGER",
+        "broadcast_ack_latency_ms INTEGER",
+        "net_wsol_delta_after_all_fees_lamports INTEGER",
     ]
 }
 
-fn attempt_column_definitions() -> [&'static str; 4] {
+fn attempt_column_definitions() -> [&'static str; 9] {
     [
         "burst_send_index INTEGER",
         "burst_elapsed_ms INTEGER",
         "gross_wsol_delta_lamports INTEGER",
         "net_wsol_delta_after_tx_fee_lamports INTEGER",
+        "broadcast_mode TEXT",
+        "configured_tip_lamports INTEGER",
+        "paid_tip_lamports INTEGER",
+        "broadcast_ack_latency_ms INTEGER",
+        "net_wsol_delta_after_all_fees_lamports INTEGER",
     ]
 }
 
@@ -363,6 +381,12 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
     if inserted == 0 {
         return Ok(());
     }
+    transaction.execute(
+        "UPDATE events SET broadcast_mode=?1,configured_tip_lamports=?2,paid_tip_lamports=?3,broadcast_ack_latency_ms=?4,net_wsol_delta_after_all_fees_lamports=?5 WHERE producer=?6 AND boot_id=?7 AND sequence=?8",
+        params![payload.broadcast_mode.map(arb_contracts::monitor::MonitorBroadcastMode::as_str),
+            payload.configured_tip_lamports, payload.paid_tip_lamports, payload.broadcast_ack_latency_ms,
+            payload.net_wsol_delta_after_all_fees_lamports, producer, event.boot_id.as_slice(), to_i64(event.sequence)?],
+    )?;
     upsert_burst(
         transaction,
         event,
@@ -401,6 +425,12 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
             payload.normalized_error,
             i64::from(payload.stage.is_terminal()),
         ],
+    )?;
+    transaction.execute(
+        "UPDATE attempts SET broadcast_mode=COALESCE(?1,broadcast_mode),configured_tip_lamports=COALESCE(?2,configured_tip_lamports),paid_tip_lamports=COALESCE(?3,paid_tip_lamports),broadcast_ack_latency_ms=COALESCE(?4,broadcast_ack_latency_ms),net_wsol_delta_after_all_fees_lamports=COALESCE(?5,net_wsol_delta_after_all_fees_lamports) WHERE attempt_key=?6",
+        params![payload.broadcast_mode.map(arb_contracts::monitor::MonitorBroadcastMode::as_str),
+            payload.configured_tip_lamports, payload.paid_tip_lamports, payload.broadcast_ack_latency_ms,
+            payload.net_wsol_delta_after_all_fees_lamports, attempt_key],
     )?;
     Ok(())
 }
@@ -475,6 +505,10 @@ fn upsert_burst(
             payload.gross_wsol_delta_lamports.unwrap_or_default(),
             payload.net_wsol_delta_after_tx_fee_lamports.unwrap_or_default(),
         ],
+    )?;
+    transaction.execute(
+        "UPDATE bursts SET realized_paid_tip_lamports=realized_paid_tip_lamports+?1,realized_net_all_fees_lamports=realized_net_all_fees_lamports+?2 WHERE trigger_id=?3",
+        params![payload.paid_tip_lamports.unwrap_or_default(), payload.net_wsol_delta_after_all_fees_lamports.unwrap_or_default(), trigger_id],
     )?;
     Ok(())
 }
@@ -692,9 +726,65 @@ mod tests {
         assert!(columns.contains("trigger_pool"));
         assert!(columns.contains("route_rejection_reason"));
         assert!(columns.contains("burst_send_index"));
+        assert!(columns.contains("paid_tip_lamports"));
+        assert!(columns.contains("broadcast_ack_latency_ms"));
         drop(statement);
         drop(connection);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn sender_costs_survive_replay_without_double_counting() {
+        let path = std::env::temp_dir().join(format!(
+            "sol-arb-monitor-sender-{}-{}.sqlite3",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        initialize(&path, 14).unwrap();
+        initialize(&path, 14).unwrap();
+        let mut connection = open(&path).unwrap();
+        let mut submitted = event(1, MonitorStage::BroadcastSubmitted);
+        submitted.payload.signature = Some("public-sender-fixture-signature".to_owned());
+        submitted.payload.broadcast_mode =
+            Some(arb_contracts::monitor::MonitorBroadcastMode::HeliusSwqos);
+        submitted.payload.configured_tip_lamports = Some(5_000);
+        submitted.payload.last_valid_block_height = Some(200);
+        let mut acknowledged = submitted.clone();
+        acknowledged.sequence = 2;
+        acknowledged.payload.stage = MonitorStage::BroadcastAcknowledged;
+        acknowledged.payload.broadcast_ack_latency_ms = Some(450);
+        let mut landed = submitted.clone();
+        landed.sequence = 3;
+        landed.payload.stage = MonitorStage::TransactionLanded;
+        landed.payload.total_fee_lamports = Some(6_050);
+        landed.payload.paid_tip_lamports = Some(5_000);
+        landed.payload.gross_wsol_delta_lamports = Some(20_000);
+        landed.payload.net_wsol_delta_after_tx_fee_lamports = Some(13_950);
+        landed.payload.net_wsol_delta_after_all_fees_lamports = Some(8_950);
+        for event in [submitted, acknowledged, landed.clone(), landed] {
+            write_batch(
+                &mut connection,
+                &[WriteRequest {
+                    event,
+                    acknowledgement: oneshot::channel().0,
+                }],
+            )
+            .unwrap();
+        }
+        let costs:(String,u64,u64,u64,i64)=connection.query_row("SELECT broadcast_mode,configured_tip_lamports,paid_tip_lamports,broadcast_ack_latency_ms,net_wsol_delta_after_all_fees_lamports FROM attempts",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).unwrap();
+        assert_eq!(costs, ("helius-swqos".to_owned(), 5_000, 5_000, 450, 8_950));
+        let aggregate: (u64, i64) = connection
+            .query_row(
+                "SELECT realized_paid_tip_lamports,realized_net_all_fees_lamports FROM bursts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(aggregate, (5_000, 8_950));
+        drop(connection);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
     }
 
     #[test]

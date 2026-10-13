@@ -1,6 +1,7 @@
 //! Tracks each signature until a terminal state.
 
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -25,6 +26,7 @@ pub async fn run(
 ) {
     let boot_id = boot_id();
     let sequence = AtomicU64::new(0);
+    let mut block_cache: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     let mut interval = tokio::time::interval(poll_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -97,11 +99,26 @@ pub async fn run(
                         else {
                             continue;
                         };
-                        let transaction_index = transport
-                            .transaction_index(landed.landed_slot, &signature)
-                            .await
-                            .ok()
-                            .flatten();
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            block_cache.entry(landed.landed_slot)
+                        {
+                            if let Ok(signatures) =
+                                transport.block_signatures(landed.landed_slot).await
+                            {
+                                entry.insert(signatures);
+                                while block_cache.len() > 128 {
+                                    block_cache.pop_first();
+                                }
+                            }
+                        }
+                        let transaction_index = block_cache
+                            .get(&landed.landed_slot)
+                            .and_then(|signatures| {
+                                signatures
+                                    .iter()
+                                    .position(|value| value == &signature.to_string())
+                            })
+                            .and_then(|index| u32::try_from(index).ok());
                         let (stage, error_class, normalized_error) = if landed.succeeded {
                             (MonitorStage::TransactionLanded, None, None)
                         } else {
@@ -128,6 +145,9 @@ pub async fn run(
                         payload.gross_wsol_delta_lamports = landed.gross_wsol_delta_lamports;
                         payload.net_wsol_delta_after_tx_fee_lamports =
                             landed.net_wsol_delta_after_tx_fee_lamports;
+                        payload.paid_tip_lamports = landed.paid_tip_lamports;
+                        payload.net_wsol_delta_after_all_fees_lamports =
+                            landed.net_wsol_delta_after_all_fees_lamports;
                         payload.error_class = error_class;
                         payload.normalized_error = normalized_error;
                         persist_internal(&writer, &boot_id, &sequence, payload).await;

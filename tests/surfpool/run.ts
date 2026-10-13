@@ -315,6 +315,7 @@ function childEnvironment(runtimeFixture: string): NodeJS.ProcessEnv {
     "CARGO_TARGET_DIR",
     "TERM",
     "SURFPOOL_E2E_CU_LIMIT",
+    "SURFPOOL_E2E_WITH_SENDER_TIP",
   ]) {
     if (process.env[name]) child[name] = process.env[name];
   }

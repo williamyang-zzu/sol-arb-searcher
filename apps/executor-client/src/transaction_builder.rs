@@ -16,6 +16,7 @@ use solana_transaction::versioned::VersionedTransaction;
 use thiserror::Error;
 use tokio::time::Instant;
 
+use crate::sender::SenderTip;
 use crate::signer::SigningKey;
 
 #[derive(Clone, Debug)]
@@ -31,6 +32,7 @@ pub struct EnvelopeConfig {
     pub compute_unit_limit: u32,
     pub compute_unit_price_micro_lamports: u64,
     pub submission_nonce: SubmissionNonce,
+    pub sender_tip: Option<SenderTip>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,6 +42,11 @@ impl SubmissionNonce {
     #[must_use]
     pub const fn new(value: u128) -> Self {
         Self(value)
+    }
+
+    #[must_use]
+    pub const fn value(self) -> u128 {
+        self.0
     }
 
     fn memo_bytes(self) -> Vec<u8> {
@@ -53,6 +60,7 @@ pub struct PreparedTransaction {
     pub wire_bytes: Vec<u8>,
     pub blockhash_context_slot: u64,
     pub last_valid_block_height: u64,
+    pub sender_tip_lamports: u64,
 }
 
 /// Builds, signs, serializes, and packet-size-checks a v0 transaction.
@@ -78,7 +86,7 @@ pub fn build_and_sign(
     let route_instruction = route
         .instruction(signer.pubkey(), blockhash.context_slot)
         .map_err(TransactionBuildError::Route)?;
-    let instructions = [
+    let mut instructions = vec![
         ComputeBudgetInstruction::set_compute_unit_price(
             envelope.compute_unit_price_micro_lamports,
         ),
@@ -90,12 +98,20 @@ pub fn build_and_sign(
             Vec::new(),
         ),
     ];
-    build_and_sign_instructions(
+    if let Some(tip) = envelope.sender_tip {
+        instructions.push(
+            tip.instruction(signer.pubkey())
+                .map_err(|_| TransactionBuildError::InvalidTip)?,
+        );
+    }
+    let mut prepared = build_and_sign_instructions(
         &instructions,
         std::slice::from_ref(lookup_table),
         blockhash,
         signer,
-    )
+    )?;
+    prepared.sender_tip_lamports = envelope.sender_tip.map_or(0, |tip| tip.lamports);
+    Ok(prepared)
 }
 
 /// Builds and signs an arbitrary v0 envelope for control-plane transactions.
@@ -133,11 +149,14 @@ pub fn build_and_sign_instructions(
         wire_bytes,
         blockhash_context_slot: blockhash.context_slot,
         last_valid_block_height: blockhash.last_valid_block_height,
+        sender_tip_lamports: 0,
     })
 }
 
 #[derive(Debug, Error)]
 pub enum TransactionBuildError {
+    #[error("Sender tip envelope is invalid")]
+    InvalidTip,
     #[error("executor route is invalid: {0}")]
     Route(RouteBuildError),
     #[error("v0 message compilation failed")]
@@ -248,6 +267,7 @@ mod tests {
                 compute_unit_limit: 300_000,
                 compute_unit_price_micro_lamports: 300,
                 submission_nonce: SubmissionNonce::new(1),
+                sender_tip: None,
             },
             &alt,
             &BlockhashSnapshot {
@@ -261,6 +281,94 @@ mod tests {
         .unwrap();
         assert!(prepared.wire_bytes.len() < 1_232);
         assert_eq!(prepared.blockhash_context_slot, 110);
+    }
+
+    #[test]
+    fn tip_preserves_route_bytes_and_fits_fixed_dynamic_and_token_envelopes() {
+        let signer = SigningKey::from_test_seed([42; 32]);
+        let blockhash = BlockhashSnapshot {
+            blockhash: Hash::new_from_array([7; 32]),
+            context_slot: 110,
+            last_valid_block_height: 200,
+            fetched_at: Instant::now(),
+        };
+        let tip = SenderTip {
+            recipient: crate::sender::TIP_ACCOUNTS[0].parse().unwrap(),
+            lamports: 5_000,
+        };
+        for count in 1..=4 {
+            for cashback in [false, true] {
+                for token in [
+                    ProgramIds::default().token_program,
+                    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+                        .parse()
+                        .unwrap(),
+                ] {
+                    let mut candidate = candidate_with_bin_arrays(count);
+                    candidate.market.pump_is_cashback_coin = cashback;
+                    candidate.market.target_token_program = Address::new(token.to_bytes());
+                    candidate.market.meteora_bitmap_extension = Some(Address::new([88; 32]));
+                    let alt = reusable_alt(&candidate, &signer);
+                    for mode in [
+                        ExecutionMode::PumpToMeteora,
+                        ExecutionMode::MeteoraToPump,
+                        ExecutionMode::BestDirection,
+                    ] {
+                        for dynamic in [false, true] {
+                            if dynamic && mode != ExecutionMode::BestDirection {
+                                continue;
+                            }
+                            let args = if dynamic {
+                                ExecutionArgs::Dynamic(DynamicExecutionArgs {
+                                    min_wsol_amount_in: 5_000_000,
+                                    max_wsol_amount_in: 250_000_000,
+                                    min_profit_lamports: 10_000,
+                                })
+                            } else {
+                                ExecutionArgs::Fixed(FixedExecutionArgs {
+                                    wsol_amount_in: 5_000_000,
+                                    min_profit_lamports: 10_000,
+                                })
+                            };
+                            let build = |sender_tip| {
+                                build_and_sign(
+                                    candidate.clone(),
+                                    mode,
+                                    args,
+                                    EnvelopeConfig {
+                                        compute_unit_limit: 350_000,
+                                        compute_unit_price_micro_lamports: 300,
+                                        submission_nonce: SubmissionNonce::new(1),
+                                        sender_tip,
+                                    },
+                                    &alt,
+                                    &blockhash,
+                                    &signer,
+                                )
+                                .unwrap()
+                            };
+                            let rpc = build(None);
+                            let sender = build(Some(tip));
+                            let old: VersionedTransaction =
+                                bincode::deserialize(&rpc.wire_bytes).unwrap();
+                            let new: VersionedTransaction =
+                                bincode::deserialize(&sender.wire_bytes).unwrap();
+                            assert_eq!(
+                                old.message.instructions()[2].data,
+                                new.message.instructions()[2].data
+                            );
+                            assert_eq!(new.message.instructions().len(), 5);
+                            assert_eq!(new.signatures.len(), 1);
+                            assert_eq!(sender.sender_tip_lamports, 5_000);
+                            assert_eq!(rpc.sender_tip_lamports, 0);
+                            assert_ne!(rpc.signature, sender.signature);
+                            assert_eq!(sender.wire_bytes, build(Some(tip)).wire_bytes);
+                            assert!(sender.wire_bytes.len() <= 1_232);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -296,6 +404,7 @@ mod tests {
                     compute_unit_limit: 300_000,
                     compute_unit_price_micro_lamports: 300,
                     submission_nonce: SubmissionNonce::new(nonce),
+                    sender_tip: None,
                 },
                 &alt,
                 &blockhash,
@@ -346,6 +455,7 @@ mod tests {
                     compute_unit_limit: 300_000,
                     compute_unit_price_micro_lamports: 300,
                     submission_nonce: SubmissionNonce::new(count as u128),
+                    sender_tip: None,
                 },
                 &alt,
                 &blockhash,
@@ -387,6 +497,7 @@ mod tests {
                 compute_unit_limit: 300_000,
                 compute_unit_price_micro_lamports: 300,
                 submission_nonce: SubmissionNonce::new(1),
+                sender_tip: None,
             },
             &alt,
             &BlockhashSnapshot {

@@ -1672,6 +1672,41 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   Surfpool cases were not started. Workspace formatting and strict Clippy passed;
   all workspace binaries were rebuilt. No live observation or transaction ran.
 
+## ADR-069: Opt-in arbitrage submission and atomic Sender tip
+
+- Date: 2026-10-13
+- Status: accepted; real-provider acceptance is a separate live gate.
+- Scope: Executor envelope/broadcast and Monitor telemetry only. No Program
+  source/artifact, protocol pin, strategy, execution request or feed ABI change.
+- Decision: ordinary RPC remains default and the sole read/simulation/ATA
+  control plane. An explicit arbitrage-only adapter may select SWQoS-only.
+  Reuse Rust HTTP, unique signed v0 envelopes, bounded asynchronous submission
+  and independent monitoring. Require authenticated official HTTPS, explicit
+  SWQoS routing and sufficient tip/priority configuration; reject unsupported Max.
+- Safety: allowlisted tip is atomic and after the Program. No separate payment,
+  fallback, fan-out or automatic replacement on uncertain ACK. Disable redirects
+  and redact raw URL/provider/nested HTTP errors.
+- Telemetry: Monitor schema 4 adds mode, configured/chain-paid tip, ACK latency
+  and complete net costs, preserving prior field meanings. Old schemas remain
+  readable; SQLite migration is additive. Missing evidence is unknown. A bounded
+  slot-signature cache reduces duplicate reads. Upgrade all binaries together.
+- Extension: Max reuses this boundary only after explicit tier/fee validation
+  and separate tests; no bundle or automatic bidding mechanism is introduced.
+- Verification: deterministic routing/error/slow-ACK/cadence fixtures,
+  fixed/dynamic/token/cashback envelope regressions, schema/storage idempotency,
+  and gated Surfpool success/rollback. No live transaction is authorized by this
+  decision; provider acceptance and profitability must be measured separately.
+- Isolated acceptance (2026-10-13): all six direction/amount scenarios passed
+  readiness, Material Event to simulation and atomic success/rollback with tip.
+  Executed CU ranged from 170,825 to 242,072 on the public test route. Successful
+  tips were 5,000 lamports and failed tips zero. The Program artifact was unchanged.
+  Loopback 10-TPS/slow-ACK and ordinary control-plane routing tests also passed.
+  These results do not establish real Sender landing performance.
+- Final quality gates: 297 normal workspace tests, strict Clippy, formatting,
+  TypeScript typecheck and rebuilt workspace binaries passed. The gated Surfpool
+  functions were separately executed in all six scenarios. No operator runtime
+  configuration was edited and no real Sender/mainnet transaction was submitted.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

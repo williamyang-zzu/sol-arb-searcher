@@ -15,6 +15,7 @@ arb-monitor-client = { path = "../../crates/monitor-client" }
 async-trait.workspace = true
 base64.workspace = true
 bincode.workspace = true
+bs58.workspace = true
 dotenvy.workspace = true
 reqwest.workspace = true
 serde.workspace = true

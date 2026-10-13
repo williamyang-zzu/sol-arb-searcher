@@ -47,7 +47,14 @@ transaction construction.
 
 Each invocation runs exactly one atomic transaction and then stops. Run the four
 fixed-amount values to cover both fixed paths and both outcomes of on-chain
-direction selection. Run both dynamic values when bounded amount search or its
+direction selection.
+
+Optional `SURFPOOL_E2E_WITH_SENDER_TIP=true` adds the production Sender tip
+envelope and one deliberately rejected local transaction after the successful
+execution. It verifies actual tip payment on success, tip/token rollback on
+failure and retained network fees. It never submits to a real Sender endpoint.
+
+Run both dynamic values when bounded amount search or its
 client ABI changes. Every scenario supplies the same bounded bidirectional
 BinArray coverage superset to the direction-neutral candidate; fixed-direction
 scenarios still execute only their explicitly selected direction.
