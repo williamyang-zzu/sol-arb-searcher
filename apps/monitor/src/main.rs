@@ -5,6 +5,7 @@ mod collector;
 mod config;
 mod reporter;
 mod server;
+mod smoke_report;
 mod store;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +24,10 @@ async fn main() -> Result<()> {
     let mut arguments = std::env::args().skip(1);
     match arguments.next().as_deref().unwrap_or("serve") {
         "serve" => serve().await,
+        "smoke-report" => {
+            let (manifest,output,wait)=smoke_report_arguments(&mut arguments)?;
+            smoke_report::export(config::database_path(),manifest,output,wait).await
+        }
         "summary" => reporter::summary(&config::database_path(), since(&mut arguments)?),
         "material-events" => {
             let (since_ms, limit) = material_event_query(&mut arguments)?;
@@ -42,21 +47,53 @@ async fn main() -> Result<()> {
     }
 }
 
+fn smoke_report_arguments(
+    arguments: &mut impl Iterator<Item = String>,
+) -> Result<(std::path::PathBuf, std::path::PathBuf, Duration)> {
+    let (mut manifest, mut output, mut wait) = (None, None, Duration::from_secs(90));
+    while let Some(argument) = arguments.next() {
+        let value = arguments
+            .next()
+            .context("smoke-report option requires a value")?;
+        match argument.as_str() {
+            "--manifest" => manifest = Some(std::path::PathBuf::from(value)),
+            "--output" => output = Some(std::path::PathBuf::from(value)),
+            "--wait-ms" => {
+                let ms = value.parse::<u64>().context("invalid report wait")?;
+                if ms > 600_000 {
+                    bail!("report wait exceeds bounded limit");
+                }
+                wait = Duration::from_millis(ms);
+            }
+            _ => bail!("unknown smoke-report option"),
+        }
+    }
+    Ok((
+        manifest.context("--manifest is required")?,
+        output.context("--output is required")?,
+        wait,
+    ))
+}
+
 async fn serve() -> Result<()> {
     let config = config::MonitorConfig::from_env()?;
     store::initialize(&config.database_path, config.retention_days)?;
     let writer = store::spawn_writer(config.database_path.clone(), config.queue_capacity)?;
     let transport = RpcTransport::new(config.rpc_url, config.rpc_timeout)?;
-    let collector_task = tokio::spawn(collector::run(
+    let mut collector_task = tokio::spawn(collector::run(
         config.database_path.clone(),
         writer.clone(),
         transport,
         config.poll_interval,
+        config.rpc_max_in_flight,
+        config.rpc_requests_per_second,
+        config.rpc_timeout,
     ));
     tracing::info!("Monitor is ready on a private local Unix socket");
     let result = tokio::select! {
         result = server::serve(config.socket_path.clone(), writer) => result,
         signal = tokio::signal::ctrl_c() => signal.context("failed to install Monitor shutdown signal"),
+        _ = &mut collector_task => Err(anyhow::anyhow!("Monitor collector stopped; restart is required")),
     };
     collector_task.abort();
     server::cleanup(&config.socket_path);

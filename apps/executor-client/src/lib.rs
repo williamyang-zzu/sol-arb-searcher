@@ -9,6 +9,7 @@ pub mod config;
 pub mod failure;
 pub mod intake;
 pub mod outcome_feedback;
+pub mod query_budget;
 pub mod readiness;
 pub mod scheduler;
 pub mod sender;

@@ -28,6 +28,7 @@ use sol_arb_executor_client::{
     failure::{classify_transaction_failure, is_best_direction_quote_incomplete},
     intake::CandidateIntake,
     outcome_feedback::{self, MonitoredAttempt, QuoteIncompleteFeedback},
+    query_budget::QueryBudget,
     readiness,
     scheduler::AbsoluteScheduler,
     signer::SigningKey,
@@ -66,6 +67,7 @@ struct MaterialExecutionRuntime {
     trigger_queue: TriggerQueue,
     context_receiver: watch::Receiver<Vec<arb_contracts::CandidateUpdate>>,
     monitor: MonitorClient,
+    intake_tasks: [AbortOnDrop; 2],
 }
 
 fn candidate_validity(candidate: &arb_contracts::CandidateUpdate) -> (u64, u64) {
@@ -245,7 +247,15 @@ async fn run() -> Result<()> {
             signer_public_key = %signer.pubkey(),
             "authorized smoke-run boundary"
         );
-        return run_smoke(config, limits, transport, signer, runtime).await;
+        return run_smoke(
+            config,
+            limits,
+            transport,
+            signer,
+            runtime,
+            monitor.is_enabled(),
+        )
+        .await;
     }
     run_continuous(config, transport, signer, runtime).await
 }
@@ -260,16 +270,17 @@ async fn run_material_mode(
 ) -> Result<()> {
     let trigger_queue = TriggerQueue::new(config.trigger_queue_capacity);
     let trigger_intake = TriggerIntake::new(config.trigger_feed_url.clone(), config.profile_id);
-    tokio::spawn(trigger_intake.run(trigger_queue.clone()));
+    let trigger_task = AbortOnDrop(tokio::spawn(trigger_intake.run(trigger_queue.clone())));
     let (context_sender, context_receiver) = watch::channel(Vec::new());
     let context_intake = CandidateIntake::new(config.candidate_feed_url.clone(), config.profile_id);
-    tokio::spawn(context_intake.run(context_sender));
+    let context_task = AbortOnDrop(tokio::spawn(context_intake.run(context_sender)));
     let runtime = MaterialExecutionRuntime {
         lookup_table,
         blockhash_receiver,
         trigger_queue,
         context_receiver,
         monitor,
+        intake_tasks: [trigger_task, context_task],
     };
     if let Some(limits) = config.smoke_limits.clone() {
         tracing::info!(
@@ -489,6 +500,7 @@ async fn material_account_readiness(
     transport: RpcTransport,
     signer: Arc<SigningKey>,
     max_new_target_atas: Option<usize>,
+    stop_at: Option<Instant>,
 ) -> Result<MaterialAccountReadiness> {
     if let Some(ata_config) = &config.ata_preparer {
         let backend = RpcAtaBackend::new(
@@ -497,7 +509,8 @@ async fn material_account_readiness(
             ata_config.confirmation_timeout,
             config.startup_rpc_max_attempts,
             config.startup_rpc_initial_backoff,
-        );
+        )
+        .with_deadline(stop_at);
         let mut preparer = AccountPreparer::load(
             backend,
             signer.pubkey(),
@@ -609,6 +622,7 @@ fn classify_readiness_error(error: &anyhow::Error) -> (MonitorErrorClass, &'stat
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // Keep the cancellation boundary explicit.
 fn spawn_material_readiness_worker(
     mut readiness: MaterialAccountReadiness,
     transport: RpcTransport,
@@ -617,11 +631,20 @@ fn spawn_material_readiness_worker(
     trigger_queue: TriggerQueue,
     maximum_age: Duration,
     monitor: MonitorClient,
-) -> mpsc::Receiver<ExecutionTrigger> {
+    stop_at: Option<Instant>,
+) -> (mpsc::Receiver<ExecutionTrigger>, AbortOnDrop) {
     let (ready_sender, ready_receiver) = mpsc::channel(1);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
-            let trigger = trigger_queue.pop().await;
+            let trigger = tokio::select! {
+                biased;
+                () = ready_sender.closed() => break,
+                () = wait_stop(stop_at) => break,
+                trigger = trigger_queue.pop() => trigger,
+            };
+            if ready_sender.is_closed() || stop_at.is_some_and(|end| Instant::now() >= end) {
+                break;
+            }
             let current_slot = blockhash_receiver.borrow().context_slot;
             let now_unix_ms = unix_ms().unwrap_or(u64::MAX);
             let _ = monitor.try_emit(trigger_monitor_payload(
@@ -651,9 +674,12 @@ fn spawn_material_readiness_worker(
                 continue;
             }
             let readiness_started = Instant::now();
-            let readiness_result = readiness
-                .ensure(&transport, signer.pubkey(), &trigger.candidate)
-                .await;
+            let readiness_result = tokio::select! {
+                biased;
+                () = ready_sender.closed() => break,
+                () = wait_stop(stop_at) => break,
+                result = readiness.ensure(&transport, signer.pubkey(), &trigger.candidate) => result,
+            };
             let readiness_elapsed_ms = readiness_started
                 .elapsed()
                 .as_millis()
@@ -707,7 +733,25 @@ fn spawn_material_readiness_worker(
             }
         }
     });
-    ready_receiver
+    (ready_receiver, AbortOnDrop(task))
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn wait_stop(stop_at: Option<Instant>) {
+    if let Some(end) = stop_at {
+        if end > Instant::now() {
+            tokio::time::sleep_until(end).await;
+        }
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 fn log_material_trigger_ready(trigger: &ExecutionTrigger) {
@@ -773,6 +817,7 @@ async fn run_material_smoke(
     signer: Arc<SigningKey>,
     runtime: MaterialExecutionRuntime,
 ) -> Result<()> {
+    let monitor_enabled = runtime.monitor.is_enabled();
     let result = run_material_burst_loop(
         config,
         transport.clone(),
@@ -788,6 +833,7 @@ async fn run_material_smoke(
         result.outcome_task,
         &transport,
         &limits,
+        monitor_enabled,
     )
     .await
 }
@@ -813,7 +859,11 @@ async fn run_material_burst_loop(
         trigger_queue,
         mut context_receiver,
         monitor,
+        intake_tasks: _intake_tasks,
     } = runtime;
+    let stop_at = smoke_limits
+        .as_ref()
+        .map(|limits| Instant::now() + limits.duration);
     let readiness = material_account_readiness(
         &config,
         transport.clone(),
@@ -821,9 +871,10 @@ async fn run_material_burst_loop(
         smoke_limits
             .as_ref()
             .map(|limits| limits.max_new_target_atas),
+        stop_at,
     )
     .await?;
-    let mut ready_receiver = spawn_material_readiness_worker(
+    let (mut ready_receiver, _readiness_task) = spawn_material_readiness_worker(
         readiness,
         transport.clone(),
         signer.clone(),
@@ -831,6 +882,7 @@ async fn run_material_burst_loop(
         trigger_queue,
         config.burst.activation_max_age,
         monitor.clone(),
+        stop_at,
     );
     let mut controller = BurstController::new(config.burst.clone(), config.interval);
     let mut sender_cadence = config
@@ -845,9 +897,6 @@ async fn run_material_burst_loop(
     let mut broadcasts = JoinSet::new();
     let mut attempted = 0_usize;
     let mut next_attempt_id = 1_u64;
-    let stop_at = smoke_limits
-        .as_ref()
-        .map(|limits| Instant::now() + limits.duration);
     let (feedback_sender, mut feedback_receiver) = mpsc::channel(OUTCOME_FEEDBACK_CHANNEL_CAPACITY);
     let (outcome_sender, outcome_task) =
         spawn_outcome_feedback(transport.clone(), feedback_sender.clone());
@@ -1284,11 +1333,12 @@ async fn run_continuous(
     signer: Arc<SigningKey>,
     runtime: ExecutionRuntime,
 ) -> Result<()> {
-    let ready_receiver = start_candidate_readiness(
+    let (ready_receiver, _readiness_task) = start_candidate_readiness(
         &config,
         transport.clone(),
         signer.clone(),
         runtime.candidate_receiver,
+        None,
         None,
     )
     .await?;
@@ -1412,6 +1462,7 @@ struct SmokeAttemptReport {
 
 #[derive(Default)]
 struct SmokeReport {
+    delegated_to_monitor: bool,
     total_paid_tip_lamports: u64,
     total_gross_wsol_delta_lamports: i64,
     total_net_wsol_delta_after_all_fees_lamports: i64,
@@ -1433,9 +1484,11 @@ struct SmokeReport {
 
 #[derive(Serialize)]
 struct PersistedSmokeReport<'a> {
-    total_paid_tip_lamports: u64,
-    total_gross_wsol_delta_lamports: i64,
-    total_net_wsol_delta_after_all_fees_lamports: i64,
+    total_paid_tip_lamports: Option<u64>,
+    total_gross_wsol_delta_lamports: Option<i64>,
+    total_net_wsol_delta_after_all_fees_lamports: Option<i64>,
+    collection_source: &'static str,
+    financial_totals_complete: bool,
     missing_all_fee_metrics: usize,
     version: u8,
     stop_reason: &'a str,
@@ -1446,8 +1499,8 @@ struct PersistedSmokeReport<'a> {
     reverted: usize,
     expired: usize,
     unresolved: usize,
-    average_cu: u64,
-    average_fee_lamports: u64,
+    average_cu: Option<u64>,
+    average_fee_lamports: Option<u64>,
     monitor_rpc_errors: usize,
     attempts: &'a [SmokeAttemptReport],
 }
@@ -1459,20 +1512,22 @@ async fn run_smoke(
     transport: RpcTransport,
     signer: Arc<SigningKey>,
     runtime: ExecutionRuntime,
+    monitor_enabled: bool,
 ) -> Result<()> {
-    let ready_receiver = start_candidate_readiness(
+    let stop_at = Instant::now() + limits.duration;
+    let (ready_receiver, readiness_task) = start_candidate_readiness(
         &config,
         transport.clone(),
         signer.clone(),
         runtime.candidate_receiver,
         Some(limits.max_new_target_atas),
+        Some(stop_at),
     )
     .await?;
 
     let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
     let mut scheduler = AbsoluteScheduler::new(config.interval);
     let mut broadcasts = JoinSet::new();
-    let stop_at = Instant::now() + limits.duration;
     let mut attempted = 0_usize;
     let mut submission_nonces = SubmissionNonceSequence::new()?;
     let mut signature_guard = RecentSignatureGuard::default();
@@ -1549,6 +1604,7 @@ async fn run_smoke(
         });
     }
 
+    drop(readiness_task);
     finish_smoke(
         broadcasts,
         attempted,
@@ -1556,6 +1612,7 @@ async fn run_smoke(
         outcome_task,
         &transport,
         &limits,
+        monitor_enabled,
     )
     .await
 }
@@ -1567,11 +1624,19 @@ async fn finish_smoke(
     outcome_task: JoinHandle<()>,
     transport: &RpcTransport,
     limits: &SmokeLimits,
+    monitor_enabled: bool,
 ) -> Result<()> {
-    let (mut report, attempts) = join_smoke_broadcasts(broadcasts, attempted).await;
     drop(outcome_sender);
     outcome_task.abort();
-    collect_smoke_terminal_outcomes(transport, attempts, &mut report).await;
+    // A completed send must not wait behind a saturated, no-longer-needed feedback queue.
+    let (mut report, attempts) = join_smoke_broadcasts(broadcasts, attempted).await;
+    persist_broadcast_manifest(&limits.report_file, &attempts).await?;
+    if monitor_enabled {
+        report.delegated_to_monitor = true;
+        record_unresolved(attempts, &mut report, "delegated-to-monitor");
+    } else {
+        collect_smoke_terminal_outcomes(transport, attempts, &mut report).await;
+    }
     report.attempts.sort_by_key(|attempt| attempt.sequence);
     let stop_reason = if attempted >= limits.max_broadcasts {
         "broadcast-limit"
@@ -1614,17 +1679,30 @@ async fn collect_smoke_terminal_outcomes(
     report: &mut SmokeReport,
 ) {
     let deadline = Instant::now() + SMOKE_TERMINAL_TIMEOUT;
+    let budget =
+        QueryBudget::new(8, 20, Duration::from_secs(5)).expect("constant query budget is valid");
     while !pending.is_empty() && Instant::now() < deadline {
-        let current_block_height = if let Ok(height) = transport.current_block_height().await {
+        let current_block_height = if let Ok(height) = budget
+            .call(Some(deadline), transport.current_block_height())
+            .await
+        {
             Some(height)
         } else {
             report.monitor_rpc_errors = report.monitor_rpc_errors.saturating_add(1);
             None
         };
         let mut next_pending = Vec::with_capacity(pending.len());
+        let mut details = JoinSet::new();
         for chunk in pending.chunks(SIGNATURE_STATUS_BATCH_SIZE) {
+            if Instant::now() >= deadline {
+                next_pending.extend_from_slice(chunk);
+                continue;
+            }
             let signatures: Vec<_> = chunk.iter().map(|attempt| attempt.signature).collect();
-            let Ok(outcomes) = transport.signature_outcomes(&signatures).await else {
+            let Ok(outcomes) = budget
+                .call(Some(deadline), transport.signature_outcomes(&signatures))
+                .await
+            else {
                 report.monitor_rpc_errors = report.monitor_rpc_errors.saturating_add(1);
                 next_pending.extend_from_slice(chunk);
                 continue;
@@ -1636,18 +1714,28 @@ async fn collect_smoke_terminal_outcomes(
             }
             for (attempt, outcome) in chunk.iter().zip(outcomes) {
                 match outcome {
-                    SignatureOutcome::Confirmed => {
-                        record_landed(transport, attempt, true, None, report).await;
-                    }
-                    SignatureOutcome::Failed(error) => {
-                        record_landed(
-                            transport,
-                            attempt,
-                            false,
-                            Some(classify_transaction_failure(&error)),
-                            report,
-                        )
-                        .await;
+                    SignatureOutcome::Confirmed | SignatureOutcome::Failed(_) => {
+                        while details.len() >= 8 {
+                            if let Some(Ok((attempt, success, error, result))) =
+                                details.join_next().await
+                            {
+                                record_landed_details(&attempt, success, error, result, report);
+                            }
+                        }
+                        let success = matches!(outcome, SignatureOutcome::Confirmed);
+                        let error = if let SignatureOutcome::Failed(error) = outcome {
+                            Some(classify_transaction_failure(&error))
+                        } else {
+                            None
+                        };
+                        let (rpc, gate, attempt) =
+                            (transport.clone(), budget.clone(), attempt.clone());
+                        details.spawn(async move {
+                            let result = gate
+                                .call(Some(deadline), rpc.landed_transaction(&attempt.signature))
+                                .await;
+                            (attempt, success, error, result)
+                        });
                     }
                     SignatureOutcome::Pending
                         if current_block_height
@@ -1672,11 +1760,21 @@ async fn collect_smoke_terminal_outcomes(
                 }
             }
         }
+        while let Some(result) = details.join_next().await {
+            if let Ok((attempt, success, error, result)) = result {
+                record_landed_details(&attempt, success, error, result, report);
+            }
+        }
         pending = next_pending;
         if !pending.is_empty() {
-            tokio::time::sleep(SMOKE_STATUS_POLL_INTERVAL).await;
+            tokio::time::sleep_until(deadline.min(Instant::now() + SMOKE_STATUS_POLL_INTERVAL))
+                .await;
         }
     }
+    record_unresolved(pending, report, "terminal-state-timeout");
+}
+
+fn record_unresolved(pending: Vec<SmokeAttempt>, report: &mut SmokeReport, error: &str) {
     report.unresolved = report.unresolved.saturating_add(pending.len());
     report
         .attempts
@@ -1686,7 +1784,7 @@ async fn collect_smoke_terminal_outcomes(
             signature: attempt.signature.to_string(),
             rpc_acknowledged: attempt.rpc_acknowledged,
             terminal_state: SmokeTerminalState::Unresolved,
-            error_class: Some("terminal-state-timeout".to_owned()),
+            error_class: Some(error.to_owned()),
             units_consumed: None,
             fee_lamports: None,
             paid_tip_lamports: None,
@@ -1695,14 +1793,14 @@ async fn collect_smoke_terminal_outcomes(
         }));
 }
 
-async fn record_landed(
-    transport: &RpcTransport,
+fn record_landed_details(
     attempt: &SmokeAttempt,
     status_succeeded: bool,
     mut error_class: Option<String>,
+    result: Result<Option<LandedTransaction>>,
     report: &mut SmokeReport,
 ) {
-    let details = if let Ok(details) = transport.landed_transaction(&attempt.signature).await {
+    let details = if let Ok(details) = result {
         details
     } else {
         report.monitor_rpc_errors = report.monitor_rpc_errors.saturating_add(1);
@@ -1778,6 +1876,37 @@ fn record_landed_metrics(report: &mut SmokeReport, details: Option<LandedTransac
     }
 }
 
+async fn persist_broadcast_manifest(path: &Path, attempts: &[SmokeAttempt]) -> Result<()> {
+    let path = path.with_extension("broadcasts.json");
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .context("failed to create manifest directory [path redacted]")?;
+    }
+    let rows: Vec<_> = attempts.iter().map(|attempt| serde_json::json!({
+        "sequence":attempt.sequence,"trigger_id":attempt.trigger_id,"signature":attempt.signature.to_string(),
+        "last_valid_block_height":attempt.last_valid_block_height,"rpc_acknowledged":attempt.rpc_acknowledged
+    })).collect();
+    let bytes = serde_json::to_vec_pretty(&serde_json::json!({"version":1,"attempts":rows}))?;
+    let temporary = path.with_extension("tmp");
+    tokio::fs::write(&temporary, bytes)
+        .await
+        .context("failed to write broadcast manifest [path redacted]")?;
+    #[cfg(unix)]
+    tokio::fs::set_permissions(
+        &temporary,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .await?;
+    tokio::fs::rename(temporary, path)
+        .await
+        .context("failed to publish broadcast manifest [path redacted]")?;
+    Ok(())
+}
+
 async fn persist_smoke_report(path: &Path, report: &SmokeReport, stop_reason: &str) -> Result<()> {
     if let Some(parent) = path
         .parent()
@@ -1788,11 +1917,21 @@ async fn persist_smoke_report(path: &Path, report: &SmokeReport, stop_reason: &s
             .context("failed to create smoke report directory [path redacted]")?;
     }
     let persisted = PersistedSmokeReport {
-        version: 2,
-        total_paid_tip_lamports: report.total_paid_tip_lamports,
-        total_gross_wsol_delta_lamports: report.total_gross_wsol_delta_lamports,
-        total_net_wsol_delta_after_all_fees_lamports: report
-            .total_net_wsol_delta_after_all_fees_lamports,
+        version: 3,
+        collection_source: if report.delegated_to_monitor {
+            "monitor-pending"
+        } else {
+            "executor-standalone"
+        },
+        financial_totals_complete: report.unresolved == 0 && report.missing_all_fee_metrics == 0,
+        total_paid_tip_lamports: (report.unresolved == 0 && report.missing_all_fee_metrics == 0)
+            .then_some(report.total_paid_tip_lamports),
+        total_gross_wsol_delta_lamports: (report.unresolved == 0
+            && report.missing_all_fee_metrics == 0)
+            .then_some(report.total_gross_wsol_delta_lamports),
+        total_net_wsol_delta_after_all_fees_lamports: (report.unresolved == 0
+            && report.missing_all_fee_metrics == 0)
+            .then_some(report.total_net_wsol_delta_after_all_fees_lamports),
         missing_all_fee_metrics: report.missing_all_fee_metrics,
         stop_reason,
         attempted: report.attempted,
@@ -1802,8 +1941,10 @@ async fn persist_smoke_report(path: &Path, report: &SmokeReport, stop_reason: &s
         reverted: report.reverted,
         expired: report.expired,
         unresolved: report.unresolved,
-        average_cu: average(report.total_cu, report.landed_with_cu),
-        average_fee_lamports: average(report.total_fee_lamports, report.landed_with_fee),
+        average_cu: (report.landed_with_cu != 0)
+            .then(|| average(report.total_cu, report.landed_with_cu)),
+        average_fee_lamports: (report.landed_with_fee != 0)
+            .then(|| average(report.total_fee_lamports, report.landed_with_fee)),
         monitor_rpc_errors: report.monitor_rpc_errors,
         attempts: &report.attempts,
     };
@@ -1827,10 +1968,12 @@ async fn persist_smoke_report(path: &Path, report: &SmokeReport, stop_reason: &s
 }
 
 fn print_smoke_report(report: &SmokeReport, stop_reason: &str) {
-    let average_cu = average(report.total_cu, report.landed_with_cu);
-    let average_fee_lamports = average(report.total_fee_lamports, report.landed_with_fee);
+    let average_cu =
+        (report.landed_with_cu != 0).then(|| average(report.total_cu, report.landed_with_cu));
+    let average_fee_lamports = (report.landed_with_fee != 0)
+        .then(|| average(report.total_fee_lamports, report.landed_with_fee));
     println!(
-        "executor_smoke_result attempted={} rpc_acknowledged={} rpc_ack_errors={} success={} reverted={} expired={} unresolved={} average_cu={} average_fee_lamports={} monitor_rpc_errors={} stop_reason={}",
+        "executor_smoke_result attempted={} rpc_acknowledged={} rpc_ack_errors={} success={} reverted={} expired={} unresolved={} average_cu={:?} average_fee_lamports={:?} monitor_rpc_errors={} stop_reason={}",
         report.attempted,
         report.rpc_acknowledged,
         report.rpc_ack_errors,
@@ -1843,9 +1986,11 @@ fn print_smoke_report(report: &SmokeReport, stop_reason: &str) {
         report.monitor_rpc_errors,
         stop_reason
     );
-    println!("executor_smoke_costs paid_tip_lamports={} gross_wsol_delta_lamports={} net_after_all_fees_lamports={} missing_all_fee_metrics={}",
-        report.total_paid_tip_lamports,report.total_gross_wsol_delta_lamports,
-        report.total_net_wsol_delta_after_all_fees_lamports,report.missing_all_fee_metrics);
+    let complete = report.unresolved == 0 && report.missing_all_fee_metrics == 0;
+    println!("executor_smoke_costs collection_source={} financial_totals_complete={} paid_tip_lamports={:?} gross_wsol_delta_lamports={:?} net_after_all_fees_lamports={:?} missing_all_fee_metrics={}",
+        if report.delegated_to_monitor { "monitor-pending" } else { "executor-standalone" }, complete,
+        complete.then_some(report.total_paid_tip_lamports),complete.then_some(report.total_gross_wsol_delta_lamports),
+        complete.then_some(report.total_net_wsol_delta_after_all_fees_lamports),report.missing_all_fee_metrics);
 }
 
 fn average(total: u64, count: usize) -> u64 {
@@ -1938,6 +2083,7 @@ async fn initialize_runtime(
     Ok((Arc::new(lookup_table), blockhash_receiver))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_candidate_readiness(
     config: &ExecutorConfig,
     transport: RpcTransport,
@@ -1945,15 +2091,17 @@ async fn spawn_candidate_readiness(
     candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
     ready_sender: watch::Sender<Option<arb_contracts::CandidateUpdate>>,
     max_new_target_atas: Option<usize>,
-) -> Result<()> {
-    if let Some(ata_config) = &config.ata_preparer {
+    stop_at: Option<Instant>,
+) -> Result<AbortOnDrop> {
+    let task = if let Some(ata_config) = &config.ata_preparer {
         let backend = RpcAtaBackend::new(
             transport,
             signer.clone(),
             ata_config.confirmation_timeout,
             config.startup_rpc_max_attempts,
             config.startup_rpc_initial_backoff,
-        );
+        )
+        .with_deadline(stop_at);
         let mut preparer = AccountPreparer::load(
             backend,
             signer.pubkey(),
@@ -1969,7 +2117,7 @@ async fn spawn_candidate_readiness(
             candidate_receiver,
             ready_sender,
             preparer,
-        ));
+        ))
     } else {
         let skip_account_readiness = matches!(
             config.submission_mode,
@@ -1983,9 +2131,9 @@ async fn spawn_candidate_readiness(
             transport,
             signer.pubkey(),
             skip_account_readiness,
-        ));
-    }
-    Ok(())
+        ))
+    };
+    Ok(AbortOnDrop(task))
 }
 
 async fn start_candidate_readiness(
@@ -1994,18 +2142,23 @@ async fn start_candidate_readiness(
     signer: Arc<SigningKey>,
     candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
     max_new_target_atas: Option<usize>,
-) -> Result<watch::Receiver<Option<arb_contracts::CandidateUpdate>>> {
+    stop_at: Option<Instant>,
+) -> Result<(
+    watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
+    AbortOnDrop,
+)> {
     let (ready_sender, ready_receiver) = watch::channel(None);
-    spawn_candidate_readiness(
+    let task = spawn_candidate_readiness(
         config,
         transport,
         signer,
         candidate_receiver,
         ready_sender,
         max_new_target_atas,
+        stop_at,
     )
     .await?;
-    Ok(ready_receiver)
+    Ok((ready_receiver, task))
 }
 
 fn spawn_simulation(
@@ -2305,7 +2458,7 @@ mod tests {
             .unwrap();
         let bytes = tokio::fs::read(&path).await.unwrap();
         let persisted: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(persisted["version"], 2);
+        assert_eq!(persisted["version"], 3);
         assert_eq!(
             persisted["attempts"][0]["error_class"],
             "instruction-2-custom-6012"
@@ -2323,5 +2476,76 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         tokio::fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn monitor_delegation_writes_manifest_without_querying_rpc() {
+        let directory = std::env::temp_dir().join(format!(
+            "arb-smoke-delegation-{}-{}",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        let limits = SmokeLimits {
+            duration: Duration::from_secs(1),
+            max_broadcasts: 1,
+            max_new_target_atas: 0,
+            report_file: directory.join("smoke.json"),
+        };
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async {
+            SmokeAttempt {
+                sequence: 1,
+                trigger_id: None,
+                signature: Signature::from([9; 64]),
+                last_valid_block_height: 100,
+                rpc_acknowledged: true,
+            }
+        });
+        let (sender, _receiver) = mpsc::channel(1);
+        let task = tokio::spawn(std::future::pending());
+        let rpc =
+            RpcTransport::new("http://127.0.0.1:9".to_owned(), Duration::from_secs(10)).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            finish_smoke(tasks, 1, sender, task, &rpc, &limits, true),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&limits.report_file).await.unwrap()).unwrap();
+        assert_eq!(report["collection_source"], "monitor-pending");
+        assert_eq!(report["financial_totals_complete"], false);
+        assert!(report["total_paid_tip_lamports"].is_null());
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(limits.report_file.with_extension("broadcasts.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["attempts"].as_array().unwrap().len(), 1);
+        assert!(manifest["attempts"][0].get("rpc_url").is_none());
+        tokio::fs::remove_file(limits.report_file.with_extension("broadcasts.json"))
+            .await
+            .unwrap();
+        tokio::fs::remove_file(limits.report_file).await.unwrap();
+        tokio::fs::remove_dir(directory).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readiness_guard_aborts_background_work_on_scope_exit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let spent = Arc::new(AtomicBool::new(false));
+        let copy = spent.clone();
+        let guard = AbortOnDrop(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            copy.store(true, Ordering::SeqCst);
+        }));
+        drop(guard);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!spent.load(Ordering::SeqCst));
+        let start = Instant::now();
+        tokio::select! {biased; ()=wait_stop(Some(start))=>{}, ()=async { spent.store(true,Ordering::SeqCst); }=>panic!("expired readiness must not start"), }
+        assert!(!spent.load(Ordering::SeqCst));
     }
 }

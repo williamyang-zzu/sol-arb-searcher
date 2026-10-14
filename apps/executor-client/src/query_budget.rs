@@ -1,0 +1,129 @@
+//! Bounded query-only RPC work. This budget never controls transaction sending.
+use std::{future::Future, sync::Arc, time::Duration};
+
+use anyhow::{anyhow, Result};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::{timeout_at, Instant},
+};
+
+#[derive(Clone)]
+pub struct QueryBudget {
+    permits: Arc<Semaphore>,
+    next_start: Arc<Mutex<Instant>>,
+    spacing: Duration,
+    timeout: Duration,
+}
+
+impl QueryBudget {
+    /// Creates a bounded, non-bursting query budget.
+    /// # Errors
+    /// Rejects zero concurrency, rate or request timeout.
+    pub fn new(concurrency: usize, requests_per_second: u32, timeout: Duration) -> Result<Self> {
+        if concurrency == 0 || requests_per_second == 0 || timeout.is_zero() {
+            return Err(anyhow!("invalid query RPC budget"));
+        }
+        Ok(Self {
+            permits: Arc::new(Semaphore::new(concurrency)),
+            next_start: Arc::new(Mutex::new(Instant::now())),
+            spacing: Duration::from_nanos(
+                1_000_000_000_u64.div_ceil(u64::from(requests_per_second)),
+            ),
+            timeout,
+        })
+    }
+
+    /// Rate-limits requests; an optional hard deadline includes queue/rate waits.
+    /// # Errors
+    /// Returns a sanitized timeout or the already-redacted transport error.
+    pub async fn call<T>(
+        &self,
+        deadline: Option<Instant>,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let work = async {
+            let _permit = self
+                .permits
+                .acquire()
+                .await
+                .map_err(|_| anyhow!("query budget stopped"))?;
+            {
+                let mut next = self.next_start.lock().await;
+                tokio::time::sleep_until(*next).await;
+                *next = Instant::now() + self.spacing;
+            }
+            let request_deadline = deadline.map_or_else(
+                || Instant::now() + self.timeout,
+                |end| end.min(Instant::now() + self.timeout),
+            );
+            timeout_at(request_deadline, request)
+                .await
+                .map_err(|_| anyhow!("query RPC timeout"))?
+        };
+        if let Some(end) = deadline {
+            timeout_at(end, work)
+                .await
+                .map_err(|_| anyhow!("query deadline exceeded"))?
+        } else {
+            work.await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::task::JoinSet;
+
+    #[tokio::test(start_paused = true)]
+    async fn bounds_concurrency_and_request_start_rate() {
+        let budget = QueryBudget::new(4, 20, Duration::from_secs(2)).unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let high = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = JoinSet::new();
+        for _ in 0..100 {
+            let (budget, active, high, starts) =
+                (budget.clone(), active.clone(), high.clone(), starts.clone());
+            tasks.spawn(async move {
+                budget
+                    .call(None, async {
+                        let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        high.fetch_max(n, Ordering::SeqCst);
+                        starts.lock().await.push(Instant::now());
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+        assert!(high.load(Ordering::SeqCst) <= 4);
+        let starts = starts.lock().await;
+        assert!(starts
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= Duration::from_millis(50)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hard_deadline_covers_network_and_budget_wait() {
+        let budget = QueryBudget::new(1, 1, Duration::from_secs(30)).unwrap();
+        let start = Instant::now();
+        assert!(budget
+            .call(
+                Some(start + Duration::from_millis(100)),
+                std::future::pending::<Result<()>>()
+            )
+            .await
+            .is_err());
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        assert!(budget
+            .call(Some(start + Duration::from_millis(200)), async { Ok(()) })
+            .await
+            .is_err());
+        assert_eq!(start.elapsed(), Duration::from_millis(200));
+    }
+}

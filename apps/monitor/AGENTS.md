@@ -24,6 +24,13 @@ select opportunities, sign transactions, or trigger retries by itself.
 
 ## Deferred choices
 
+- Preserve separate terminal, metadata and index completeness; never block
+  terminal persistence on a detail/block RPC. Shared query concurrency/rate
+  budgets, slot single-flight and durable deferred work are mandatory.
+- Exact-run `smoke-report` reads only SQLite and public-signature manifests.
+  Unknown totals must remain null. Enrichment cannot double-count Burst costs
+  or regress terminal state. See ADR-070 and `docs/monitor-operations.md`.
+
 The persistence backend, metrics stack, and dashboard are intentionally left
 open. Start with a typed sink interface rather than choosing infrastructure in
 the domain model.

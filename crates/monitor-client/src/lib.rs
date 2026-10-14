@@ -80,6 +80,12 @@ impl MonitorClient {
         Self { inner: None }
     }
 
+    /// Whether full outcome collection is delegated to the independent Monitor.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
     fn start(producer: MonitorProducer, path: PathBuf, capacity: usize) -> Result<Self, String> {
         let boot_id = boot_id()?;
         let (sender, receiver) = mpsc::sync_channel(capacity);

@@ -8,7 +8,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use arb_contracts::{MonitorEvent, MonitorProducer};
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use sol_arb_executor_client::broadcaster::LandedTransaction;
 use tokio::sync::{mpsc, oneshot};
 
 const MAX_BATCH: usize = 100;
@@ -18,8 +19,51 @@ pub struct WriteRequest {
     pub acknowledgement: oneshot::Sender<Result<(), String>>,
 }
 
+pub enum WriteMessage {
+    Event(Box<WriteRequest>),
+    Collection {
+        update: CollectionUpdate,
+        acknowledgement: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+pub enum CollectionUpdate {
+    Details {
+        key: String,
+        details: LandedTransaction,
+    },
+    Index {
+        positions: Vec<(String, u32)>,
+    },
+    Retry {
+        key: String,
+        phase: CollectionPhase,
+        next_at_ms: u64,
+        retry_count: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CollectionPhase {
+    Status,
+    Details,
+    Index,
+}
+
+impl CollectionPhase {
+    const fn columns(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Status => ("status_retry_at_ms", "status_retry_count"),
+            Self::Details => ("details_retry_at_ms", "details_retry_count"),
+            Self::Index => ("index_retry_at_ms", "index_retry_count"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingAttempt {
+    pub key: String,
+    pub retries: u32,
     pub trigger_id: Option<arb_contracts::TriggerId>,
     pub attempt_id: Option<arb_contracts::AttemptId>,
     pub candidate_id: Option<arb_contracts::CandidateId>,
@@ -29,6 +73,17 @@ pub struct PendingAttempt {
     pub signature: String,
     pub last_valid_block_height: u64,
     pub burst_send_index: Option<u32>,
+}
+
+pub struct CollectionWork {
+    pub statuses: Vec<PendingAttempt>,
+    pub details: Vec<PendingAttempt>,
+    pub indexes: Vec<(String, String, u64, u32)>,
+}
+
+pub fn collection_progress(path: &Path) -> Result<(u64, u64, u64, Option<u64>)> {
+    let connection = open(path)?;
+    connection.query_row("SELECT COALESCE(SUM(CASE WHEN terminal=0 AND signature IS NOT NULL THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN terminal=1 AND details_ready=0 AND latest_stage IN ('transaction-landed','transaction-reverted') THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN landed_slot IS NOT NULL AND index_ready=0 THEN 1 ELSE 0 END),0),MIN(CASE WHEN signature IS NOT NULL AND (terminal=0 OR (details_ready=0 AND latest_stage IN ('transaction-landed','transaction-reverted'))) THEN first_observed_at_ms END) FROM attempts",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(Into::into)
 }
 
 #[allow(clippy::too_many_lines)] // Keep the declarative SQLite schema visible in one place.
@@ -156,6 +211,25 @@ pub fn initialize(path: &Path, retention_days: u64) -> Result<()> {
     ensure_columns(&connection, "attempts", &attempt_column_definitions())?;
     ensure_columns(
         &connection,
+        "attempts",
+        &[
+            "details_ready INTEGER NOT NULL DEFAULT 0",
+            "index_ready INTEGER NOT NULL DEFAULT 0",
+            "status_retry_at_ms INTEGER NOT NULL DEFAULT 0",
+            "status_retry_count INTEGER NOT NULL DEFAULT 0",
+            "details_retry_at_ms INTEGER NOT NULL DEFAULT 0",
+            "details_retry_count INTEGER NOT NULL DEFAULT 0",
+            "index_retry_at_ms INTEGER NOT NULL DEFAULT 0",
+            "index_retry_count INTEGER NOT NULL DEFAULT 0",
+        ],
+    )?;
+    connection.execute_batch("CREATE INDEX IF NOT EXISTS attempts_trigger_idx ON attempts(trigger_id);
+        CREATE TABLE IF NOT EXISTS collection_updates(id INTEGER PRIMARY KEY,attempt_key TEXT NOT NULL,kind TEXT NOT NULL,body TEXT NOT NULL);
+        UPDATE attempts SET details_ready=1 WHERE fee_lamports IS NOT NULL AND paid_tip_lamports IS NOT NULL AND net_wsol_delta_after_all_fees_lamports IS NOT NULL;
+        UPDATE attempts SET index_ready=1 WHERE transaction_index IS NOT NULL;")?;
+    connection.execute_batch("UPDATE attempts SET latest_stage=(SELECT stage FROM events WHERE events.attempt_key=attempts.attempt_key AND stage IN ('transaction-landed','transaction-reverted','transaction-expired') ORDER BY id DESC LIMIT 1) WHERE terminal=1 AND latest_stage NOT IN ('transaction-landed','transaction-reverted','transaction-expired') AND EXISTS(SELECT 1 FROM events WHERE events.attempt_key=attempts.attempt_key AND stage IN ('transaction-landed','transaction-reverted','transaction-expired'));")?;
+    ensure_columns(
+        &connection,
         "bursts",
         &[
             "realized_paid_tip_lamports INTEGER NOT NULL DEFAULT 0",
@@ -171,21 +245,26 @@ pub fn initialize(path: &Path, retention_days: u64) -> Result<()> {
         "DELETE FROM attempts WHERE latest_observed_at_ms < ?1 AND terminal = 1",
         params![to_i64(cutoff)?],
     )?;
+    connection.execute("DELETE FROM collection_updates WHERE NOT EXISTS(SELECT 1 FROM attempts WHERE attempts.attempt_key=collection_updates.attempt_key)",[])?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .context("failed to secure Monitor database")?;
     Ok(())
 }
 
-pub fn spawn_writer(path: PathBuf, capacity: usize) -> Result<mpsc::Sender<WriteRequest>> {
-    let (sender, mut receiver) = mpsc::channel::<WriteRequest>(capacity);
+pub fn spawn_writer(path: PathBuf, capacity: usize) -> Result<mpsc::Sender<WriteMessage>> {
+    let (sender, mut receiver) = mpsc::channel::<WriteMessage>(capacity);
     thread::Builder::new()
         .name("monitor-sqlite-writer".to_owned())
         .spawn(move || {
             let Ok(mut connection) = open(&path) else {
                 while let Some(request) = receiver.blocking_recv() {
-                    let _ = request
-                        .acknowledgement
-                        .send(Err("Monitor database unavailable".to_owned()));
+                    let acknowledgement = match request {
+                        WriteMessage::Event(request) => request.acknowledgement,
+                        WriteMessage::Collection {
+                            acknowledgement, ..
+                        } => acknowledgement,
+                    };
+                    let _ = acknowledgement.send(Err("Monitor database unavailable".to_owned()));
                 }
                 return;
             };
@@ -198,10 +277,16 @@ pub fn spawn_writer(path: PathBuf, capacity: usize) -> Result<mpsc::Sender<Write
                         Err(_) => break,
                     }
                 }
-                let result = write_batch(&mut connection, &batch)
+                let result = write_messages(&mut connection, &batch)
                     .map_err(|_| "Monitor database write failed".to_owned());
                 for request in batch {
-                    let _ = request.acknowledgement.send(result.clone());
+                    let acknowledgement = match request {
+                        WriteMessage::Event(request) => request.acknowledgement,
+                        WriteMessage::Collection {
+                            acknowledgement, ..
+                        } => acknowledgement,
+                    };
+                    let _ = acknowledgement.send(result.clone());
                 }
             }
         })
@@ -210,15 +295,15 @@ pub fn spawn_writer(path: PathBuf, capacity: usize) -> Result<mpsc::Sender<Write
 }
 
 pub async fn persist(
-    sender: &mpsc::Sender<WriteRequest>,
+    sender: &mpsc::Sender<WriteMessage>,
     event: MonitorEvent,
 ) -> Result<(), String> {
     let (acknowledgement, receiver) = oneshot::channel();
     sender
-        .send(WriteRequest {
+        .send(WriteMessage::Event(Box::new(WriteRequest {
             event,
             acknowledgement,
-        })
+        })))
         .await
         .map_err(|_| "Monitor writer stopped".to_owned())?;
     receiver
@@ -226,13 +311,39 @@ pub async fn persist(
         .map_err(|_| "Monitor writer acknowledgement dropped".to_owned())?
 }
 
-pub fn pending_attempts(path: &Path) -> Result<Vec<PendingAttempt>> {
+pub fn collection_work(path: &Path, now_ms: u64) -> Result<CollectionWork> {
     let connection = open(path)?;
-    let mut statement = connection.prepare(
-        "SELECT trigger_id, attempt_id, candidate_id, target_mint, pump_pool, meteora_pool, signature, last_valid_block_height, burst_send_index FROM attempts WHERE terminal = 0 AND signature IS NOT NULL AND last_valid_block_height IS NOT NULL AND latest_stage IN ('broadcast-submitted','broadcast-acknowledged','broadcast-uncertain') ORDER BY first_observed_at_ms LIMIT 256",
-    )?;
-    let rows = statement.query_map([], |row| {
+    let statuses = read_work(&connection, CollectionPhase::Status, now_ms)?;
+    let details = read_work(&connection, CollectionPhase::Details, now_ms)?;
+    let mut statement = connection.prepare("SELECT attempt_key,signature,landed_slot,index_retry_count FROM attempts WHERE terminal=1 AND landed_slot IS NOT NULL AND index_ready=0 AND index_retry_at_ms<=?1 ORDER BY index_retry_at_ms,first_observed_at_ms LIMIT 512")?;
+    let indexes = statement
+        .query_map(params![to_i64(now_ms)?], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(CollectionWork {
+        statuses,
+        details,
+        indexes,
+    })
+}
+
+fn read_work(
+    connection: &Connection,
+    phase: CollectionPhase,
+    now_ms: u64,
+) -> Result<Vec<PendingAttempt>> {
+    let (next, retries) = phase.columns();
+    let condition = match phase {
+        CollectionPhase::Status => "terminal=0 AND latest_stage IN ('broadcast-submitted','broadcast-acknowledged','broadcast-uncertain')",
+        CollectionPhase::Details => "terminal=1 AND details_ready=0 AND latest_stage IN ('transaction-landed','transaction-reverted')",
+        CollectionPhase::Index => unreachable!("index work is slot-scoped"),
+    };
+    let mut statement = connection.prepare(&format!("SELECT trigger_id,attempt_id,candidate_id,target_mint,pump_pool,meteora_pool,signature,last_valid_block_height,burst_send_index,attempt_key,{retries} FROM attempts WHERE {condition} AND signature IS NOT NULL AND last_valid_block_height IS NOT NULL AND {next}<=?1 ORDER BY {next},first_observed_at_ms LIMIT 256"))?;
+    let rows = statement.query_map(params![to_i64(now_ms)?], |row| {
         Ok(PendingAttempt {
+            key: row.get(9)?,
+            retries: row.get(10)?,
             trigger_id: decode_trigger(row.get::<_, Option<String>>(0)?),
             attempt_id: row.get::<_, Option<u64>>(1)?.map(arb_contracts::AttemptId),
             candidate_id: decode_candidate(row.get::<_, Option<String>>(2)?),
@@ -246,6 +357,94 @@ pub fn pending_attempts(path: &Path) -> Result<Vec<PendingAttempt>> {
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
+}
+
+pub async fn update(
+    sender: &mpsc::Sender<WriteMessage>,
+    update: CollectionUpdate,
+) -> Result<(), String> {
+    let (acknowledgement, receiver) = oneshot::channel();
+    sender
+        .send(WriteMessage::Collection {
+            update,
+            acknowledgement,
+        })
+        .await
+        .map_err(|_| "Monitor writer stopped".to_owned())?;
+    receiver
+        .await
+        .map_err(|_| "Monitor writer acknowledgement dropped".to_owned())?
+}
+
+fn write_messages(connection: &mut Connection, batch: &[WriteMessage]) -> Result<()> {
+    let transaction = connection.transaction()?;
+    for message in batch {
+        match message {
+            WriteMessage::Event(request) => insert_event(&transaction, &request.event)?,
+            WriteMessage::Collection { update, .. } => {
+                apply_collection_update(&transaction, update)?;
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn apply_collection_update(transaction: &Transaction<'_>, update: &CollectionUpdate) -> Result<()> {
+    match update {
+        CollectionUpdate::Retry {
+            key,
+            phase,
+            next_at_ms,
+            retry_count,
+        } => {
+            let (next, retries) = phase.columns();
+            transaction.execute(
+                &format!("UPDATE attempts SET {next}=?1,{retries}=?2 WHERE attempt_key=?3"),
+                params![to_i64(*next_at_ms)?, retry_count, key],
+            )?;
+        }
+        CollectionUpdate::Details { key, details } => {
+            let stage = if details.succeeded {
+                "transaction-landed"
+            } else {
+                "transaction-reverted"
+            };
+            let error = details
+                .program_error
+                .as_deref()
+                .map(crate::classifier::program_error);
+            transaction.execute("UPDATE attempts SET terminal=1,latest_stage=?1,landed_slot=?2,compute_units=?3,fee_lamports=?4,paid_tip_lamports=?5,gross_wsol_delta_lamports=?6,net_wsol_delta_after_tx_fee_lamports=?7,net_wsol_delta_after_all_fees_lamports=?8,error_class=COALESCE(?9,error_class),normalized_error=COALESCE(?10,normalized_error),details_ready=1 WHERE attempt_key=?11", params![stage,details.landed_slot,details.units_consumed,details.fee_lamports,details.paid_tip_lamports,details.gross_wsol_delta_lamports,details.net_wsol_delta_after_tx_fee_lamports,details.net_wsol_delta_after_all_fees_lamports,error.as_ref().map(|e|e.0.as_str()),error.as_ref().map(|e|&e.1),key])?;
+            let body = serde_json::json!({"observed_at_ms":unix_ms()?,"stage":stage,"landed_slot":details.landed_slot,"compute_units":details.units_consumed,"fee_lamports":details.fee_lamports,"paid_tip_lamports":details.paid_tip_lamports,"gross_wsol_delta_lamports":details.gross_wsol_delta_lamports,"net_after_all_fees_lamports":details.net_wsol_delta_after_all_fees_lamports});
+            transaction.execute(
+                "INSERT INTO collection_updates(attempt_key,kind,body) VALUES(?1,'details',?2)",
+                params![key, body.to_string()],
+            )?;
+            refresh_attempt_burst(transaction, key)?;
+        }
+        CollectionUpdate::Index { positions } => {
+            for (key, index) in positions {
+                let changed = transaction.execute("UPDATE attempts SET transaction_index=?1,index_ready=1 WHERE attempt_key=?2 AND index_ready=0",params![index,key])?;
+                if changed != 0 {
+                    transaction.execute("INSERT INTO collection_updates(attempt_key,kind,body) VALUES(?1,'index',?2)",params![key,serde_json::json!({"transaction_index":index}).to_string()])?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn refresh_attempt_burst(transaction: &Transaction<'_>, key: &str) -> Result<()> {
+    transaction.execute("UPDATE bursts SET
+        landed_success_count=(SELECT COUNT(*) FROM attempts WHERE trigger_id=bursts.trigger_id AND latest_stage='transaction-landed'),
+        no_profit_reject_count=(SELECT COUNT(*) FROM attempts WHERE trigger_id=bursts.trigger_id AND latest_stage='transaction-reverted' AND normalized_error LIKE '%-no-profitable-direction'),
+        other_failure_count=(SELECT COUNT(*) FROM attempts WHERE trigger_id=bursts.trigger_id AND (latest_stage='transaction-expired' OR (latest_stage='transaction-reverted' AND COALESCE(normalized_error,'') NOT LIKE '%-no-profitable-direction'))),
+        realized_gross_wsol_lamports=COALESCE((SELECT SUM(gross_wsol_delta_lamports) FROM attempts WHERE trigger_id=bursts.trigger_id),0),
+        realized_net_wsol_lamports=COALESCE((SELECT SUM(net_wsol_delta_after_tx_fee_lamports) FROM attempts WHERE trigger_id=bursts.trigger_id),0),
+        realized_paid_tip_lamports=COALESCE((SELECT SUM(paid_tip_lamports) FROM attempts WHERE trigger_id=bursts.trigger_id),0),
+        realized_net_all_fees_lamports=COALESCE((SELECT SUM(net_wsol_delta_after_all_fees_lamports) FROM attempts WHERE trigger_id=bursts.trigger_id),0)
+        WHERE trigger_id=(SELECT trigger_id FROM attempts WHERE attempt_key=?1)",params![key])?;
+    Ok(())
 }
 
 fn ensure_columns(connection: &Connection, table: &str, definitions: &[&str]) -> Result<()> {
@@ -309,6 +508,7 @@ fn open(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
+#[cfg(test)]
 fn write_batch(connection: &mut Connection, batch: &[WriteRequest]) -> Result<()> {
     let transaction = connection.transaction()?;
     for request in batch {
@@ -396,6 +596,11 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
     let Some(attempt_key) = computed_attempt_key else {
         return Ok(());
     };
+    let incoming_stage = if payload.stage.is_terminal() {
+        payload.stage.as_str().to_owned()
+    } else {
+        transaction.query_row("SELECT CASE WHEN terminal=1 THEN latest_stage ELSE ?1 END FROM attempts WHERE attempt_key=?2",params![payload.stage.as_str(),attempt_key],|row|row.get::<_,String>(0)).optional()?.unwrap_or_else(||payload.stage.as_str().to_owned())
+    };
     transaction.execute(
         "INSERT INTO attempts(attempt_key,trigger_id,attempt_id,candidate_id,target_mint,pump_pool,meteora_pool,signature,first_observed_at_ms,latest_observed_at_ms,latest_stage,source_slot,valid_until_slot,blockhash_context_slot,last_valid_block_height,landed_slot,transaction_index,compute_units,fee_lamports,burst_send_index,burst_elapsed_ms,gross_wsol_delta_lamports,net_wsol_delta_after_tx_fee_lamports,error_class,normalized_error,terminal) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25) ON CONFLICT(attempt_key) DO UPDATE SET trigger_id=COALESCE(excluded.trigger_id,trigger_id),attempt_id=COALESCE(excluded.attempt_id,attempt_id),candidate_id=COALESCE(excluded.candidate_id,candidate_id),target_mint=COALESCE(excluded.target_mint,target_mint),pump_pool=COALESCE(excluded.pump_pool,pump_pool),meteora_pool=COALESCE(excluded.meteora_pool,meteora_pool),signature=COALESCE(excluded.signature,signature),latest_observed_at_ms=MAX(latest_observed_at_ms,excluded.latest_observed_at_ms),latest_stage=CASE WHEN excluded.latest_observed_at_ms>=latest_observed_at_ms THEN excluded.latest_stage ELSE latest_stage END,source_slot=COALESCE(excluded.source_slot,source_slot),valid_until_slot=COALESCE(excluded.valid_until_slot,valid_until_slot),blockhash_context_slot=COALESCE(excluded.blockhash_context_slot,blockhash_context_slot),last_valid_block_height=COALESCE(excluded.last_valid_block_height,last_valid_block_height),landed_slot=COALESCE(excluded.landed_slot,landed_slot),transaction_index=COALESCE(excluded.transaction_index,transaction_index),compute_units=COALESCE(excluded.compute_units,compute_units),fee_lamports=COALESCE(excluded.fee_lamports,fee_lamports),burst_send_index=COALESCE(excluded.burst_send_index,burst_send_index),burst_elapsed_ms=COALESCE(excluded.burst_elapsed_ms,burst_elapsed_ms),gross_wsol_delta_lamports=COALESCE(excluded.gross_wsol_delta_lamports,gross_wsol_delta_lamports),net_wsol_delta_after_tx_fee_lamports=COALESCE(excluded.net_wsol_delta_after_tx_fee_lamports,net_wsol_delta_after_tx_fee_lamports),error_class=COALESCE(excluded.error_class,error_class),normalized_error=COALESCE(excluded.normalized_error,normalized_error),terminal=MAX(terminal,excluded.terminal)",
         params![
@@ -408,7 +613,7 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
             payload.meteora_pool.map(|value| value.to_string()),
             payload.signature,
             to_i64(event.observed_at_unix_ms)?,
-            payload.stage.as_str(),
+            incoming_stage,
             payload.source_slot,
             payload.valid_until_slot,
             payload.blockhash_context_slot,
@@ -432,6 +637,14 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
             payload.configured_tip_lamports, payload.paid_tip_lamports, payload.broadcast_ack_latency_ms,
             payload.net_wsol_delta_after_all_fees_lamports, attempt_key],
     )?;
+    if payload.stage.is_terminal() {
+        // Outcome authority outranks cross-producer wall-clock ordering.
+        transaction.execute(
+            "UPDATE attempts SET latest_stage=?1 WHERE attempt_key=?2",
+            params![payload.stage.as_str(), attempt_key],
+        )?;
+        refresh_attempt_burst(transaction, &attempt_key)?;
+    }
     Ok(())
 }
 
@@ -785,6 +998,142 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite3-wal"));
         let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn phased_collection_preserves_terminal_and_does_not_double_count_costs() {
+        let path = std::env::temp_dir().join(format!(
+            "arb-monitor-phases-{}-{}.sqlite3",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        initialize(&path, 14).unwrap();
+        let mut connection = open(&path).unwrap();
+        let mut terminal = event(1, MonitorStage::TransactionReverted);
+        terminal.payload.burst_send_index = Some(1);
+        terminal.payload.last_valid_block_height = Some(100);
+        terminal.payload.normalized_error =
+            Some("instruction-2-no-profitable-direction".to_owned());
+        write_batch(
+            &mut connection,
+            &[WriteRequest {
+                event: terminal.clone(),
+                acknowledgement: oneshot::channel().0,
+            }],
+        )
+        .unwrap();
+        let work = collection_work(&path, unix_ms().unwrap()).unwrap();
+        assert!(work.statuses.is_empty());
+        assert_eq!(work.details.len(), 1);
+        let key = work.details[0].key.clone();
+        let details = LandedTransaction {
+            landed_slot: 99,
+            succeeded: false,
+            units_consumed: Some(60_000),
+            fee_lamports: Some(5090),
+            gross_wsol_delta_lamports: Some(0),
+            net_wsol_delta_after_tx_fee_lamports: Some(-5090),
+            paid_tip_lamports: Some(0),
+            net_wsol_delta_after_all_fees_lamports: Some(-5090),
+            program_error: None,
+        };
+        for _ in 0..2 {
+            let tx = connection.transaction().unwrap();
+            apply_collection_update(
+                &tx,
+                &CollectionUpdate::Details {
+                    key: key.clone(),
+                    details: details.clone(),
+                },
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let mut late_ack = terminal;
+        late_ack.sequence = 2;
+        late_ack.observed_at_unix_ms += 10;
+        late_ack.payload.stage = MonitorStage::BroadcastAcknowledged;
+        write_batch(
+            &mut connection,
+            &[WriteRequest {
+                event: late_ack,
+                acknowledgement: oneshot::channel().0,
+            }],
+        )
+        .unwrap();
+        let (stage,count,net):(String,u64,i64)=connection.query_row("SELECT a.latest_stage,b.no_profit_reject_count,b.realized_net_all_fees_lamports FROM attempts a JOIN bursts b ON a.trigger_id=b.trigger_id",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(stage, "transaction-reverted");
+        assert_eq!(count, 1);
+        assert_eq!(net, -5090);
+        let work = collection_work(&path, unix_ms().unwrap()).unwrap();
+        assert!(work.details.is_empty());
+        assert_eq!(work.indexes.len(), 1);
+        let tx = connection.transaction().unwrap();
+        apply_collection_update(
+            &tx,
+            &CollectionUpdate::Index {
+                positions: vec![(key, 0)],
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(collection_work(&path, unix_ms().unwrap())
+            .unwrap()
+            .indexes
+            .is_empty());
+        initialize(&path, 14).unwrap();
+        assert!(collection_work(&path, unix_ms().unwrap())
+            .unwrap()
+            .statuses
+            .is_empty());
+        drop(connection);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn older_terminal_observation_outranks_newer_broadcast_timestamp() {
+        let path = std::env::temp_dir().join(format!(
+            "arb-monitor-clock-order-{}-{}.sqlite3",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        initialize(&path, 14).unwrap();
+        let mut connection = open(&path).unwrap();
+        let mut submitted = event(1, MonitorStage::BroadcastSubmitted);
+        submitted.payload.signature = Some("clock-order-public-signature".to_owned());
+        submitted.payload.burst_send_index = Some(1);
+        submitted.payload.last_valid_block_height = Some(100);
+        submitted.observed_at_unix_ms = 2000;
+        let mut terminal = submitted.clone();
+        terminal.sequence = 2;
+        terminal.observed_at_unix_ms = 1900;
+        terminal.payload.stage = MonitorStage::TransactionReverted;
+        for item in [submitted, terminal] {
+            write_batch(
+                &mut connection,
+                &[WriteRequest {
+                    event: item,
+                    acknowledgement: oneshot::channel().0,
+                }],
+            )
+            .unwrap();
+        }
+        let (stage, terminal): (String, bool) = connection
+            .query_row("SELECT latest_stage,terminal FROM attempts", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(stage, "transaction-reverted");
+        assert!(terminal);
+        assert_eq!(
+            collection_work(&path, unix_ms().unwrap())
+                .unwrap()
+                .details
+                .len(),
+            1
+        );
+        drop(connection);
+        let _ = fs::remove_file(path);
     }
 
     #[test]

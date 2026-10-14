@@ -7,7 +7,7 @@ set -e
 cd /Users/bitlayer/mev/sol-arb-searcher
 
 # Start the bounded 10-minute run: 200ms interval, at most 100 sends per 20s burst.
-exec env \
+env \
   CANDIDATE_FEED_URL=http://127.0.0.1:50171 \
   TRIGGER_FEED_URL=http://127.0.0.1:50171 \
   MONITOR_ENABLED=true \
@@ -37,3 +37,7 @@ exec env \
   ATA_PREPARER_STATE_FILE=/tmp/arb-smoke-15m-RiG3ep/ata-cache-state.json \
   RUST_LOG=info \
   ./target/debug/sol-arb-executor-client
+
+# Executor 停止发送后，独立 Monitor 按本轮签名清单导出统计。
+# 该步骤只读数据库，不会追加交易；等待有明确截止时间。
+bash ./ops/scripts/finish-smoke.sh /tmp/arb-smoke-15m-RiG3ep/smoke-report.json /tmp/arb-smoke-15m-RiG3ep/monitor.sqlite3

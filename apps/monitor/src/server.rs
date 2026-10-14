@@ -12,11 +12,11 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::store::{self, WriteRequest};
+use crate::store::{self, WriteMessage};
 
 const MAX_FRAME_BYTES: usize = 64 * 1_024;
 
-pub async fn serve(path: PathBuf, writer: mpsc::Sender<WriteRequest>) -> Result<()> {
+pub async fn serve(path: PathBuf, writer: mpsc::Sender<WriteMessage>) -> Result<()> {
     prepare_socket(&path)?;
     let listener = UnixListener::bind(&path).context("failed to bind Monitor Unix socket")?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
@@ -62,7 +62,7 @@ fn prepare_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn receive_one(mut stream: UnixStream, writer: &mpsc::Sender<WriteRequest>) -> Result<()> {
+async fn receive_one(mut stream: UnixStream, writer: &mpsc::Sender<WriteMessage>) -> Result<()> {
     let length = stream
         .read_u32()
         .await

@@ -1707,6 +1707,60 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   functions were separately executed in all six scenarios. No operator runtime
   configuration was edited and no real Sender/mainnet transaction was submitted.
 
+## ADR-070: Bounded outcome collection and single-owner Smoke reporting
+
+- Date: 2026-10-14
+- Status: accepted; verification evidence recorded below after acceptance.
+- Scope: off-chain Monitor, Executor shutdown/reporting and local Smoke export.
+  No Program, protocol pin, trade request, Feed ABI or selection-policy change.
+- Decision: record batch signature terminal states immediately, enrich metadata
+  with bounded query concurrency, and resolve canonical indexes separately with
+  slot single-flight/cache. All queries share a non-bursting start-rate budget
+  and request timeout. Database retries are deferred and restartable. A slow
+  oldest signature must not starve newer work.
+- Storage: preserve the single SQLite writer and additive migration. Collection
+  updates carry only decoded public metrics and are journaled separately.
+  Enrichment/replayed terminal observations cannot duplicate transaction or Burst
+  terminal counts/costs. Late acknowledgements cannot regress terminal state.
+- Ownership: Monitor is the full-outcome authority when enabled. Executor keeps
+  status-only runtime safety feedback, writes an atomic public-signature manifest
+  and explicitly provisional submission report, and avoids a second full RPC
+  collection. Exact-manifest CLI reports read the database without new IPC or
+  hidden query fallback. Standalone Executor retains bounded fallback collection.
+- Deadline: a run ending cancels readiness before reporting and forbids new
+  ATA-control submission after its deadline. Already submitted transactions are
+  not cancelled. Standalone collection deadlines cover every query/rate wait;
+  report expiry preserves known terminal states and unknown financial fields.
+- Reporting: financial completeness and index completeness are distinct. Unknown
+  values/totals are not zero, and index unavailability does not delay a financially
+  complete report. Monitor continues enrichment after a bounded export expires.
+- Verification: deterministic query-budget tests, full-collector pressure,
+  transient metadata/index failures, migrations/enrichment idempotency, shutdown
+  guards and exact-manifest export. Provider acceptance uses copied local journals
+  and read-only public-signature queries, never signing or submitting transactions.
+- Acceptance (2026-10-14): the four-thousand-attempt collector test uses explicit
+  tenfold time compression with real SQLite/timers; it completes every terminal,
+  fee and index record under bounded concurrency and a single shared-slot query.
+  Separate virtual-clock tests verify the unscaled query budget and hard deadline.
+  Fault injection verifies metadata backoff and financial completion despite
+  unavailable indexes. Parallel full-workspace testing exposed cross-producer
+  timestamp inversion; authoritative terminal stages now outrank wall-clock
+  ordering, with an additive repair and regression test.
+- Read-only provider acceptance: a copied incomplete journal of 3,911 public
+  signatures reached complete terminal state by the 30-second progress sample,
+  and all financial metadata by about 213 seconds at eight workers / 20 query
+  requests per second. Counts and fees matched the independent prior verification.
+  Index enrichment remained explicitly partial and did not block the report.
+  This was historical-backlog catch-up, not a live-send or profitability test.
+- Restart continuation: a separate bounded index-only observation reduced missing
+  indexes from 2,209 to 585 while retaining exactly the same terminal/financial
+  totals. Remaining indexes were explicitly unknown at the stop boundary.
+- Quality gates: 308 normal workspace tests passed, including the pressure and
+  injected-failure scenarios; the three externally gated Surfpool cases were not
+  run because no Program/transaction ABI changed. Formatting, strict workspace
+  Clippy and offline operations orchestration passed. Operator configuration and
+  wallet contents were not inspected or changed, and no transaction was sent.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

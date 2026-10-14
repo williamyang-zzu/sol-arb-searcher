@@ -52,6 +52,7 @@ pub struct RpcAtaBackend {
     confirmation_timeout: Duration,
     startup_max_attempts: u32,
     startup_initial_backoff: Duration,
+    stop_at: Option<Instant>,
 }
 
 impl RpcAtaBackend {
@@ -69,10 +70,26 @@ impl RpcAtaBackend {
             confirmation_timeout,
             startup_max_attempts,
             startup_initial_backoff,
+            stop_at: None,
         }
     }
 
+    /// Stops new account-control submissions at the authorized run boundary.
+    #[must_use]
+    pub fn with_deadline(mut self, stop_at: Option<Instant>) -> Self {
+        self.stop_at = stop_at;
+        self
+    }
+
+    fn check_deadline(&self) -> Result<()> {
+        if self.stop_at.is_some_and(|end| Instant::now() >= end) {
+            bail!("ATA preparation run stopped");
+        }
+        Ok(())
+    }
+
     async fn submit(&self, instruction: Instruction) -> Result<()> {
+        self.check_deadline()?;
         let blockhash = startup_retry::retry(
             "ATA control-plane blockhash acquisition",
             self.startup_max_attempts,
@@ -81,6 +98,7 @@ impl RpcAtaBackend {
         )
         .await?;
         let prepared = build_and_sign_instructions(&[instruction], &[], &blockhash, &self.signer)?;
+        self.check_deadline()?;
         self.transport.broadcast(&prepared).await?;
         let deadline = Instant::now() + self.confirmation_timeout;
         loop {
@@ -706,6 +724,29 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn expired_control_deadline_rejects_before_any_network_request() {
+        let rpc =
+            RpcTransport::new("http://127.0.0.1:9".to_owned(), Duration::from_secs(10)).unwrap();
+        let backend = RpcAtaBackend::new(
+            rpc,
+            Arc::new(SigningKey::from_test_seed([17; 32])),
+            Duration::from_secs(10),
+            3,
+            Duration::from_secs(1),
+        )
+        .with_deadline(Some(Instant::now()));
+        let instruction = Instruction {
+            program_id: Pubkey::default(),
+            accounts: Vec::new(),
+            data: Vec::new(),
+        };
+        let began = Instant::now();
+        let error = backend.submit(instruction).await.unwrap_err();
+        assert!(error.to_string().contains("run stopped"));
+        assert!(began.elapsed() < Duration::from_millis(100));
+    }
 
     #[derive(Default)]
     struct FakeState {

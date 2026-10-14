@@ -14,6 +14,8 @@ pub struct MonitorConfig {
     pub poll_interval: Duration,
     pub queue_capacity: usize,
     pub retention_days: u64,
+    pub rpc_max_in_flight: usize,
+    pub rpc_requests_per_second: u32,
 }
 
 impl MonitorConfig {
@@ -23,6 +25,12 @@ impl MonitorConfig {
             bail!("MONITOR_SERVER_QUEUE_CAPACITY must be between 64 and 65536");
         }
         let retention_days = parse("MONITOR_RETENTION_DAYS", "14")?;
+        let rpc_max_in_flight = parse("MONITOR_RPC_MAX_IN_FLIGHT", "8")?;
+        let rpc_requests_per_second = parse("MONITOR_RPC_REQUESTS_PER_SECOND", "20")?;
+        if !(2..=64).contains(&rpc_max_in_flight) || !(1..=1000).contains(&rpc_requests_per_second)
+        {
+            bail!("Monitor RPC concurrency or rate is outside its bounded range");
+        }
         if !(1..=365).contains(&retention_days) {
             bail!("MONITOR_RETENTION_DAYS must be between 1 and 365");
         }
@@ -42,6 +50,8 @@ impl MonitorConfig {
             poll_interval,
             queue_capacity,
             retention_days,
+            rpc_max_in_flight,
+            rpc_requests_per_second,
         })
     }
 }

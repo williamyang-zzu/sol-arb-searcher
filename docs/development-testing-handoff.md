@@ -339,6 +339,12 @@ off-chain adapter.
 
 - Monitor remains outside the transaction hot path and cannot select or retry a
   trade.
+- ADR-070 separates terminal status, transaction metrics and slot-index work.
+  All collection RPC work is bounded and rate-limited. Executor retains runtime
+  status-only quote-incomplete feedback but delegates full Smoke metrics to
+  Monitor when enabled. Exact-run reports use public-signature manifests;
+  incomplete financial totals are null. Do not restore duplicate finalizers or
+  couple terminal visibility to index availability.
 - Material Event telemetry may retain public trigger and concrete pool identities,
   but must not persist runtime policy thresholds or private ranking inputs.
 - Preserve bounded `try_send`, redacted events, idempotent SQLite writes, commit

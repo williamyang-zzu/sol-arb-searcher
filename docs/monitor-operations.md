@@ -81,6 +81,70 @@ SMOKE_REPORT_FILE=/var/lib/sol-arb-executor-client/executor-smoke-report.json
 
 ## Replay and summaries
 
+### Bounded collection and exact-run Smoke reports
+
+Monitor collection has three independent completion levels: signature terminal
+state, decoded transaction metrics, and block transaction index. A confirmed
+success/revert is recorded before metadata is fetched. Missing metrics/indexes
+remain unknown and do not turn a known terminal state back into pending.
+Metadata/index enrichment is journaled locally and does not count a transaction
+or its costs twice. Additive database migration preserves existing records;
+restart resumes incomplete work with bounded backoff.
+
+Query-only controls (not transaction TPS) are:
+
+```ini
+MONITOR_RPC_MAX_IN_FLIGHT=8
+MONITOR_RPC_REQUESTS_PER_SECOND=20
+```
+
+Status, metadata and slot-index RPCs share both limits. Match them to the query
+provider's allowance. Concurrent Sender sends do not increase that allowance.
+Slot lookups are single-flight and cached; indexes are lower priority than
+terminal state and financial metrics. Transient failures are classified without
+printing endpoints or provider error bodies. Persistent failures remain visible
+and deferred rather than entering a tight retry loop.
+
+With Monitor enabled, Executor's runtime status-only quote-incomplete feedback
+remains active, but its Smoke finalizer does not duplicate full metadata reads.
+It writes the submission summary and a sibling `*.broadcasts.json` manifest.
+The summary is explicitly `monitor-pending`, not a complete financial result.
+Executor standalone mode retains bounded collection with a hard 90-second
+deadline covering rate waits, network calls and retries.
+
+Keep Monitor running while exporting the exact manifest, not an approximate time
+window. The export command reads SQLite only and does not query RPC, load a
+wallet, sign, send or create an account:
+
+```bash
+sol-arb-monitor smoke-report \
+  --manifest /path/to/smoke-report.broadcasts.json \
+  --output /path/to/smoke-report.monitor.json \
+  --wait-ms 90000
+
+# Local debug binaries; optional second argument overrides only the DB path.
+bash ops/scripts/finish-smoke.sh target/smoke-report.json /path/to/monitor.sqlite3
+```
+
+The checked-in local `run-executor.sh` calls the helper after Executor exits,
+without changing its existing trading settings. Other launchers must call the
+helper explicitly. `--wait-ms 0` takes one available snapshot without waiting
+for further enrichment (the local read itself is bounded to five seconds);
+the same command can be rerun as Monitor fills missing fields. Waits above
+600,000 ms are rejected. Output is atomically published with mode 0600.
+
+Reports separately expose `terminal_states_complete`, `missing_details`,
+`missing_indexes`, and `financial_totals_complete`. `complete` means terminal
+states and financial/details coverage are complete; it does not require all
+indexes. Incomplete totals are JSON null, with clearly named known subtotals.
+Missing manifest records remain unresolved; reporting never silently queries a
+different provider or invents missing observations.
+
+Smoke exit cancels account-readiness workers before final reporting. The ATA
+control backend also checks the run deadline immediately before submission.
+Transactions submitted before that boundary can still land afterwards; stopping
+preparation does not cancel already submitted transactions.
+
 The query commands read only the local SQLite journal. Their default window is
 12 hours and may be changed with `--since` using `m`, `h`, or `d`.
 
