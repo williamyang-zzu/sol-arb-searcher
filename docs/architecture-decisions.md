@@ -1786,6 +1786,39 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   assertions passed, but the timing failure was not waived; live Smoke startup
   was withheld pending separate investigation.
 
+## ADR-072: Fence query admission through the initial request poll
+
+- Date: 2026-10-15
+- Status: accepted.
+- Scope: shared query-only RPC budget used by Monitor and standalone outcome
+  collection. No transaction submission/cadence, Program, ABI, fee, configuration
+  default or selection change.
+- Evidence: a controlled slow-initial-poll fixture reproduced compressed RPC
+  starts in the old implementation: a nominal 50-ms spacing became approximately
+  7 ms. The old gate advanced its next-start clock before the first request poll,
+  so preparation or scheduling delay consumed the reserved spacing.
+- Decision: keep the async admission lock only through one initial poll of the
+  timeout-wrapped request; anchor the next-start clock after that poll and release
+  the lock before awaiting the response. Preserve bounded concurrent network
+  requests and hard deadlines covering rate/queue/network waits. This fences the
+  application's request-start boundary, not remote server arrival time.
+- Verification: preserve strict existing timing assertions. Add a controlled
+  multi-thread setup-delay regression and explicitly check that query RTTs still
+  overlap. Pressure diagnostics report the minimum observed interval on failure;
+  no tolerance was added and no failing case was skipped.
+- Resolution of ADR-071's preparation gate depends on the complete pressure and
+  workspace regression results; live Smoke remains separately operator-gated.
+- Acceptance (2026-10-15): all 310 normal workspace tests passed, including the
+  unchanged strict four-thousand-attempt pressure gate and controlled-delay
+  regression. The three externally gated Surfpool cases remain ignored because
+  no Program or transaction ABI changed. Strict all-target Clippy and formatting
+  passed; the query-only fix resolves the previously recorded preparation gate.
+- Isolated confirmation: the formerly failing pressure fixture also passed in
+  serial execution while live read-only dependencies were starting. Four thousand
+  attempts completed in approximately 61 seconds under the explicit tenfold
+  time compression, with peak query concurrency seven and one shared-slot lookup.
+  The original strict minimum-spacing assertion remained unchanged.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

@@ -1,5 +1,10 @@
 //! Bounded query-only RPC work. This budget never controls transaction sending.
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::{poll_fn, Future},
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 
 use anyhow::{anyhow, Result};
 use tokio::{
@@ -47,18 +52,23 @@ impl QueryBudget {
                 .acquire()
                 .await
                 .map_err(|_| anyhow!("query budget stopped"))?;
-            {
-                let mut next = self.next_start.lock().await;
-                tokio::time::sleep_until(*next).await;
-                *next = Instant::now() + self.spacing;
-            }
+            let mut next = self.next_start.lock().await;
+            tokio::time::sleep_until(*next).await;
             let request_deadline = deadline.map_or_else(
                 || Instant::now() + self.timeout,
                 |end| end.min(Instant::now() + self.timeout),
             );
-            timeout_at(request_deadline, request)
-                .await
-                .map_err(|_| anyhow!("query RPC timeout"))?
+            let mut request = std::pin::pin!(timeout_at(request_deadline, request));
+            // Fence only initial polling, not the network RTT. Anchoring before
+            // this poll lets setup/scheduling delay compress later RPC starts.
+            let initial = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+            *next = Instant::now() + self.spacing;
+            drop(next);
+            match initial {
+                Poll::Ready(result) => result,
+                Poll::Pending => request.await,
+            }
+            .map_err(|_| anyhow!("query RPC timeout"))?
         };
         if let Some(end) = deadline {
             timeout_at(end, work)
@@ -102,10 +112,53 @@ mod tests {
         }
         while tasks.join_next().await.is_some() {}
         assert!(high.load(Ordering::SeqCst) <= 4);
+        assert!(
+            high.load(Ordering::SeqCst) > 1,
+            "query RTTs must remain concurrent"
+        );
         let starts = starts.lock().await;
         assert!(starts
             .windows(2)
             .all(|pair| pair[1] - pair[0] >= Duration::from_millis(50)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_initial_poll_cannot_compress_query_start_spacing() {
+        let budget = QueryBudget::new(2, 20, Duration::from_secs(2)).unwrap();
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (entered_sender, entered_receiver) = tokio::sync::oneshot::channel();
+        let first_budget = budget.clone();
+        let first_starts = starts.clone();
+        let first = tokio::spawn(async move {
+            first_budget
+                .call(None, async {
+                    entered_sender.send(()).unwrap();
+                    // Reproduce a scheduling/setup delay after admission but before RPC start.
+                    std::thread::sleep(Duration::from_millis(40));
+                    first_starts.lock().unwrap().push((1, Instant::now()));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        entered_receiver.await.unwrap();
+        budget
+            .call(None, async {
+                starts.lock().unwrap().push((2, Instant::now()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        first.await.unwrap();
+        let starts = starts.lock().unwrap();
+        let first = starts.iter().find(|(id, _)| *id == 1).unwrap().1;
+        let second = starts.iter().find(|(id, _)| *id == 2).unwrap().1;
+        let spacing = second.saturating_duration_since(first);
+        assert!(
+            spacing >= Duration::from_millis(50),
+            "query starts compressed to {spacing:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

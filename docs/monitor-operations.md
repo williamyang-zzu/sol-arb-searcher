@@ -100,6 +100,9 @@ MONITOR_RPC_REQUESTS_PER_SECOND=20
 
 Status, metadata and slot-index RPCs share both limits. Match them to the query
 provider's allowance. Concurrent Sender sends do not increase that allowance.
+The rate gate covers initial request polling, then releases before awaiting the
+network response; query RTTs remain concurrent. This bounds application request
+starts rather than guaranteeing their arrival spacing at the remote provider.
 Slot lookups are single-flight and cached; indexes are lower priority than
 terminal state and financial metrics. Transient failures are classified without
 printing endpoints or provider error bodies. Persistent failures remain visible

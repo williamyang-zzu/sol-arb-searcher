@@ -259,9 +259,13 @@ async fn four_thousand_attempts_at_ten_tps_drain_with_bounded_parallel_queries()
         "one shared slot must be queried once"
     );
     let starts = rpc.starts.lock().await;
-    assert!(starts
-        .windows(2)
-        .all(|p| p[1] - p[0] >= Duration::from_millis(5)));
+    let minimum_spacing = starts.windows(2).map(|p| p[1] - p[0]).min();
+    assert!(
+        starts
+            .windows(2)
+            .all(|p| p[1] - p[0] >= Duration::from_millis(5)),
+        "minimum observed query-start spacing: {minimum_spacing:?}"
+    );
     println!("monitor_pressure attempts=4000 time_compression=10 physical_input_interval_ms=10 physical_query_delay_ms=40 physical_query_budget_rps=200 physical_elapsed_ms={} max_in_flight={} block_queries={}",elapsed.as_millis(),rpc.high.load(Ordering::SeqCst),rpc.blocks.load(Ordering::SeqCst));
     drop(starts);
     drop(writer);
