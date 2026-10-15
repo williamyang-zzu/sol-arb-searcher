@@ -97,8 +97,9 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
   relationships, fee state and complete coverage must all pass before a Trigger
   can be published.
 - Executor owns exactly one active burst and one short-lived pending activation.
-  The first attempt is scheduled immediately and later attempts use an absolute
-  interval without waiting for prior confirmation. A pending activation can
+  The first attempt is scheduled immediately. Later attempts use absolute
+  intervals for ordinary RPC; Sender re-anchors to request-start minimum spacing
+  under ADR-073. Neither waits for prior confirmation. A pending activation can
   preempt only when its price move clears the configured margin; V1 does not use
   amount ratios or a composite score for preemption.
 - Trigger Feed remains the only source that may start or preempt a burst.
@@ -181,6 +182,12 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
   use Monitor schema 4 with additive SQLite migration. Upgrade binaries together;
   execution/Trigger/Candidate ABI is unchanged. See ADR-069 and
   `helius-sender.md` for configuration, security boundaries and gated testing.
+  ADR-073 replaces bucket pacing with a process-owned minimum-spacing clock:
+  start each admitted Sender request on the owner task, anchor the next wake
+  after its initial poll, then await only ACK/completion concurrently. Late or
+  preempted schedules cannot reset spacing or accumulate catch-up credit.
+  Ordinary RPC/simulation, Burst lifetime/count and configured interval remain
+  unchanged. Local start pacing does not guarantee remote quota compliance.
 
 - Yellowstone gRPC is the primary real-time account/transaction/slot plane.
   HTTP RPC remains necessary for complete filtered snapshots, bounded account

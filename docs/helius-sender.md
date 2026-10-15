@@ -35,10 +35,21 @@ Reuse existing interval, in-flight, burst and smoke controls. Ten TPS means
 its full duration. In-flight capacity bounds outstanding submission requests,
 not unconfirmed on-chain transactions. Capacity/stale ticks are skipped rather
 than queued for catch-up. Measure actual cadence and ACK latency.
-Sender's Material Event path also keeps a global interval-bucket gate across
-burst preemption, so a switch cannot authorize two sends in the same bucket.
-It reuses the existing interval; no extra policy parameter is added and the
-ordinary RPC path is unchanged.
+Sender submission uses one process-owned minimum-spacing gate across burst
+preemption. The configured interval is measured after the initial poll of the
+previous submission request, not from a fixed time bucket or a worker reservation.
+The owner task starts the request once and hands only its ACK/completion future
+to a concurrent worker. A late start shifts the next eligible wake; it cannot
+compress the following interval, accumulate idle credit or queue catch-up work.
+Early work is skipped without polling/submitting it. The Burst deadline/count
+limits are unchanged, and ACKs/confirmations never gate the next request.
+
+Material Event and compatibility-mode Sender entry points share this mechanism;
+ordinary RPC and simulate-only retain their prior scheduling. The gate follows
+`TRANSACTION_INTERVAL_MS` (20 ms at 50 TPS); no new setting is required. It is
+process-local, not a distributed per-key quota. It bounds application request
+starts, not remote arrival times: network jitter, shared-key traffic and provider
+limiter behavior may still cause 429 responses at the quota boundary.
 
 Sender adds an allowlisted System SOL transfer after Program/memo instructions,
 before signing. Existing Program instruction bytes/index remain unchanged.
@@ -77,6 +88,12 @@ Official references (checked 2026-10-13):
 [limits](https://www.helius.dev/docs/sending-transactions/sender#rate-limits-and-scaling),
 [SWQoS-only](https://www.helius.dev/docs/sending-transactions/sender-swqos-only),
 [Max](https://www.helius.dev/docs/sending-transactions/sender-max).
+
+Minimum-spacing correction (2026-10-15): see ADR-073. Local acceptance covers
+the former late-start/cross-bucket compression, non-queued admission, one-second
+start-count bounds at the configured maximum cadence, slow initial polls,
+concurrent delayed ACKs over loopback HTTP, preemption and deadline preservation.
+This is not evidence that real-provider 429 responses are eliminated.
 
 ## Verification
 

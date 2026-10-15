@@ -31,6 +31,7 @@ use sol_arb_executor_client::{
     query_budget::QueryBudget,
     readiness,
     scheduler::AbsoluteScheduler,
+    sender::CadenceGate,
     signer::SigningKey,
     startup_retry,
     transaction_builder::{
@@ -885,12 +886,7 @@ async fn run_material_burst_loop(
         stop_at,
     );
     let mut controller = BurstController::new(config.burst.clone(), config.interval);
-    let mut sender_cadence = config
-        .sender
-        .as_ref()
-        .filter(|_| config.submission_mode == SubmissionMode::Send)
-        .map(|_| sol_arb_executor_client::sender::CadenceGate::new(config.interval))
-        .transpose()?;
+    let mut sender_cadence = submission_cadence(&config)?;
     let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
     let mut submission_nonces = SubmissionNonceSequence::new()?;
     let mut signature_guard = RecentSignatureGuard::default();
@@ -1090,10 +1086,11 @@ async fn run_material_burst_loop(
                     send_index,
                     elapsed_ms,
                 } => {
-                    if sender_cadence
+                    if let Some(gate) = sender_cadence
                         .as_ref()
-                        .is_some_and(|gate| !gate.allows(Instant::now()))
+                        .filter(|gate| !gate.allows(Instant::now()))
                     {
+                        controller.pace_next_send_at(gate.next_start());
                         let mut payload =
                             trigger_monitor_payload(&trigger, MonitorStage::BurstTickSkipped);
                         payload.burst_send_index = Some(send_index);
@@ -1231,16 +1228,11 @@ async fn run_material_burst_loop(
                                 );
                                 break;
                             }
-                            if let Some(gate) = sender_cadence.as_mut() {
-                                gate.submitted(Instant::now());
-                            }
-                            controller.mark_submitted(trigger_id_value);
-                            attempted = attempted.saturating_add(1);
-                            let sequence = attempted;
+                            let sequence = attempted.saturating_add(1);
                             let transport = transport.clone();
                             let outcome_sender = outcome_sender.clone();
                             let monitor = monitor.clone();
-                            broadcasts.spawn(async move {
+                            let request = async move {
                                 let permit = permit;
                                 let broadcast_started = Instant::now();
                                 monitor_context.emit_prepared(
@@ -1297,7 +1289,19 @@ async fn run_material_burst_loop(
                                     ))
                                     .await;
                                 attempt
-                            });
+                            };
+                            // Start on this task; only the ACK/completion moves
+                            // to a worker. No scheduling gap can consume spacing.
+                            if let Some(completion) =
+                                CadenceGate::start(sender_cadence.as_mut(), request).await
+                            {
+                                controller.mark_submitted(trigger_id_value);
+                                attempted = sequence;
+                                broadcasts.spawn(completion);
+                            }
+                            if let Some(gate) = sender_cadence.as_ref() {
+                                controller.pace_next_send_at(gate.next_start());
+                            }
                         }
                     }
                     break;
@@ -1327,6 +1331,15 @@ fn unix_ms() -> Result<u64> {
         .context("Unix timestamp does not fit u64")
 }
 
+fn submission_cadence(config: &ExecutorConfig) -> Result<Option<CadenceGate>> {
+    config
+        .sender
+        .as_ref()
+        .filter(|_| config.submission_mode == SubmissionMode::Send)
+        .map(|_| CadenceGate::new(config.interval))
+        .transpose()
+}
+
 async fn run_continuous(
     config: ExecutorConfig,
     transport: RpcTransport,
@@ -1345,6 +1358,7 @@ async fn run_continuous(
 
     let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
     let mut scheduler = AbsoluteScheduler::new(config.interval);
+    let mut sender_cadence = submission_cadence(&config)?;
     let mut submission_nonces = SubmissionNonceSequence::new()?;
     let mut signature_guard = RecentSignatureGuard::default();
     let (outcome_sender, _) = spawn_outcome_feedback(transport.clone(), runtime.rejection_sender);
@@ -1401,7 +1415,7 @@ async fn run_continuous(
         }
         let transport = transport.clone();
         let outcome_sender = outcome_sender.clone();
-        tokio::spawn(async move {
+        let request = async move {
             let _permit = permit;
             let blockhash_context_slot = prepared.blockhash_context_slot;
             let last_valid_block_height = prepared.last_valid_block_height;
@@ -1423,7 +1437,13 @@ async fn run_continuous(
                     &prepared,
                 ))
                 .await;
-        });
+        };
+        if let Some(completion) = CadenceGate::start(sender_cadence.as_mut(), request).await {
+            tokio::spawn(completion);
+        }
+        if let Some(gate) = sender_cadence.as_ref() {
+            scheduler.pace_next_tick_at(gate.next_start());
+        }
     }
 }
 
@@ -1527,6 +1547,7 @@ async fn run_smoke(
 
     let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
     let mut scheduler = AbsoluteScheduler::new(config.interval);
+    let mut sender_cadence = submission_cadence(&config)?;
     let mut broadcasts = JoinSet::new();
     let mut attempted = 0_usize;
     let mut submission_nonces = SubmissionNonceSequence::new()?;
@@ -1579,13 +1600,13 @@ async fn run_smoke(
             tracing::error!("duplicate smoke signature rejected before broadcast");
             continue;
         }
-        attempted = attempted.saturating_add(1);
+        let sequence = attempted.saturating_add(1);
         let transport = transport.clone();
         let outcome_sender = outcome_sender.clone();
-        broadcasts.spawn(async move {
+        let request = async move {
             let _permit = permit;
             let attempt = SmokeAttempt {
-                sequence: attempted,
+                sequence,
                 trigger_id: None,
                 signature: prepared.signature,
                 last_valid_block_height: prepared.last_valid_block_height,
@@ -1601,7 +1622,14 @@ async fn run_smoke(
                 ))
                 .await;
             attempt
-        });
+        };
+        if let Some(completion) = CadenceGate::start(sender_cadence.as_mut(), request).await {
+            attempted = sequence;
+            broadcasts.spawn(completion);
+        }
+        if let Some(gate) = sender_cadence.as_ref() {
+            scheduler.pace_next_tick_at(gate.next_start());
+        }
     }
 
     drop(readiness_task);

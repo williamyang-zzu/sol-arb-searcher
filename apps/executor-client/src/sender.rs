@@ -1,6 +1,13 @@
 //! Optional Sender submission envelope. RPC reads and control transactions stay separate.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    future::{poll_fn, Future},
+    pin::Pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -241,13 +248,14 @@ impl SenderTransport {
 
 pub struct ConnectionWarmer(JoinHandle<()>);
 
-/// One submission per global interval bucket, even when a burst is preempted.
-/// This is non-blocking and never queues missed work.
+/// One process-owned request-start clock, retained across burst preemption.
+/// Admission never waits or queues work, and response futures remain concurrent.
 pub struct CadenceGate {
-    epoch: Instant,
-    interval_ms: u128,
-    last_bucket: Option<u128>,
+    interval: Duration,
+    next_start: Instant,
 }
+
+pub type SubmissionCompletion<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 impl CadenceGate {
     /// # Errors
@@ -257,21 +265,54 @@ impl CadenceGate {
             bail!("Sender cadence interval must be positive");
         }
         Ok(Self {
-            epoch: Instant::now(),
-            interval_ms: interval.as_millis(),
-            last_bucket: None,
+            interval,
+            next_start: Instant::now(),
         })
     }
 
     #[must_use]
     pub fn allows(&self, now: Instant) -> bool {
-        let bucket = now.saturating_duration_since(self.epoch).as_millis() / self.interval_ms;
-        self.last_bucket.is_none_or(|last| bucket > last)
+        now >= self.next_start
     }
 
-    pub fn submitted(&mut self, now: Instant) {
-        self.last_bucket =
-            Some(now.saturating_duration_since(self.epoch).as_millis() / self.interval_ms);
+    fn submitted(&mut self, now: Instant) {
+        self.next_start = now + self.interval;
+    }
+
+    #[must_use]
+    pub fn next_start(&self) -> Instant {
+        self.next_start
+    }
+
+    /// Starts one request on the owner task, then hands off only its completion.
+    /// A late task cannot consume spacing before the HTTP future is first polled.
+    /// A rejected future is dropped without polling, journaling or sending it.
+    /// `None` preserves ordinary RPC's existing asynchronous start behavior.
+    pub async fn start<F>(
+        gate: Option<&mut Self>,
+        request: F,
+    ) -> Option<SubmissionCompletion<F::Output>>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let Some(gate) = gate else {
+            return Some(Box::pin(request));
+        };
+        if !gate.allows(Instant::now()) {
+            return None;
+        }
+        let mut request = Box::pin(request);
+        // Poll exactly once before advancing the clock. No sleep, ACK wait or
+        // detached worker can intervene between admission and this first poll.
+        let initial = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+        gate.submitted(Instant::now());
+        Some(Box::pin(async move {
+            match initial {
+                Poll::Ready(output) => output,
+                Poll::Pending => request.await,
+            }
+        }))
     }
 }
 
@@ -291,7 +332,18 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn preemption_cannot_restart_the_global_submission_bucket() {
+    async fn late_submission_cannot_use_the_next_bucket_six_ms_later() {
+        let mut gate = CadenceGate::new(Duration::from_millis(20)).unwrap();
+        tokio::time::advance(Duration::from_millis(34)).await;
+        gate.submitted(Instant::now());
+        tokio::time::advance(Duration::from_millis(6)).await;
+        assert!(!gate.allows(Instant::now()));
+        tokio::time::advance(Duration::from_millis(14)).await;
+        assert!(gate.allows(Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preemption_cannot_restart_the_global_submission_clock() {
         let mut gate = CadenceGate::new(Duration::from_millis(100)).unwrap();
         assert!(gate.allows(Instant::now()));
         gate.submitted(Instant::now());
@@ -307,6 +359,112 @@ mod tests {
             !gate.allows(Instant::now()),
             "missed intervals must not cause catch-up sends"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn denied_submission_is_never_polled_or_queued() {
+        let mut gate = CadenceGate::new(Duration::from_millis(20)).unwrap();
+        // Even a synchronous rejection consumes one submission interval.
+        let completion = CadenceGate::start(Some(&mut gate), async { Err::<(), _>(429) })
+            .await
+            .unwrap();
+        assert_eq!(completion.await, Err(429));
+        let (sent, received) = tokio::sync::oneshot::channel();
+        assert!(CadenceGate::start(Some(&mut gate), async move {
+            sent.send(()).unwrap();
+        })
+        .await
+        .is_none());
+        assert!(received.await.is_err(), "denied work must be dropped");
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(gate.allows(Instant::now()));
+        let completion = CadenceGate::start(Some(&mut gate), async {}).await.unwrap();
+        completion.await;
+        assert!(
+            !gate.allows(Instant::now()),
+            "idle time is not burst credit"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fifty_tps_starts_overlap_ack_without_compressed_windows() {
+        let mut gate = CadenceGate::new(Duration::from_millis(20)).unwrap();
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..120 {
+            tokio::time::sleep_until(gate.next_start()).await;
+            // One late wake must not consume the next interval's spacing.
+            if index == 2 {
+                tokio::time::advance(Duration::from_millis(14)).await;
+            }
+            let starts = starts.clone();
+            let finished_for_request = finished.clone();
+            let completion = CadenceGate::start(Some(&mut gate), async move {
+                starts.lock().unwrap().push(Instant::now());
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                finished_for_request.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+            if index == 10 {
+                assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), 0);
+            }
+            tasks.spawn(completion);
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        let starts = starts.lock().unwrap();
+        assert_eq!(starts.len(), 120);
+        assert!(starts
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= Duration::from_millis(20)));
+        assert!(starts
+            .windows(51)
+            .all(|window| window[50] - window[0] >= Duration::from_secs(1)));
+        assert_eq!(starts[119] - starts[0], Duration::from_millis(2_394));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_initial_poll_does_not_consume_submission_spacing() {
+        let mut gate = CadenceGate::new(Duration::from_millis(20)).unwrap();
+        let started = Instant::now();
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_starts = starts.clone();
+        let first = CadenceGate::start(Some(&mut gate), async move {
+            std::thread::sleep(Duration::from_millis(40));
+            first_starts.lock().unwrap().push(Instant::now());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        })
+        .await
+        .unwrap();
+        let after_initial_poll = Instant::now();
+        assert!(after_initial_poll - started >= Duration::from_millis(40));
+        assert!(gate.next_start() >= starts.lock().unwrap()[0] + Duration::from_millis(20));
+        assert!(!gate.allows(after_initial_poll));
+        let first = tokio::spawn(first);
+        tokio::time::sleep_until(gate.next_start()).await;
+        assert!(!first.is_finished(), "ACK must not serialize requests");
+        CadenceGate::start(Some(&mut gate), async {})
+            .await
+            .unwrap()
+            .await;
+        first.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_rpc_keeps_deferred_unpaced_start() {
+        let (sent, mut received) = tokio::sync::oneshot::channel();
+        let request = CadenceGate::start(None, async move { sent.send(()).unwrap() })
+            .await
+            .unwrap();
+        assert!(matches!(
+            received.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        request.await;
+        received.await.unwrap();
     }
     use solana_signature::Signature;
     use tokio::{
@@ -451,20 +609,26 @@ mod tests {
         rpc.broadcast(&prepared(99)).await.unwrap();
         let semaphore = Arc::new(Semaphore::new(10));
         let mut requests = JoinSet::new();
-        let start = Instant::now();
+        let mut gate = CadenceGate::new(Duration::from_millis(100)).unwrap();
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut peak = 0;
         for index in 0..10_u8 {
-            tokio::time::sleep_until(start + Duration::from_millis(u64::from(index) * 100)).await;
+            tokio::time::sleep_until(gate.next_start()).await;
             let permit = semaphore.clone().try_acquire_owned().unwrap();
             peak = peak.max(10 - semaphore.available_permits());
             let transport = rpc.clone();
-            requests.spawn(async move {
+            let starts = starts.clone();
+            let completion = CadenceGate::start(Some(&mut gate), async move {
                 let _permit = permit;
+                starts.lock().unwrap().push(Instant::now());
                 transport
                     .broadcast_arbitrage(&prepared(index))
                     .await
                     .unwrap();
-            });
+            })
+            .await
+            .unwrap();
+            requests.spawn(completion);
         }
         assert!(peak >= 4, "must not wait for previous ACK");
         while let Some(result) = requests.join_next().await {
@@ -472,6 +636,92 @@ mod tests {
         }
         rpc_server.await.unwrap();
         sender_server.await.unwrap();
+        assert!(starts
+            .lock()
+            .unwrap()
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= Duration::from_millis(100)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fifty_tps_loopback_http_uses_paced_starts_with_concurrent_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = SenderTransport::new(
+            local_config(listener.local_addr().unwrap()),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let (release_first_ack, hold_first_ack) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut replies = JoinSet::new();
+            let mut signatures = std::collections::HashSet::new();
+            let mut hold_first_ack = Some(hold_first_ack);
+            for index in 0..60 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let body = read_body(&mut stream).await;
+                assert_eq!(body["method"], "sendTransaction");
+                assert!(signatures.insert(body["id"].as_str().unwrap().to_owned()));
+                let hold_ack = if index == 0 {
+                    hold_first_ack.take()
+                } else {
+                    None
+                };
+                replies.spawn(async move {
+                    if let Some(hold_ack) = hold_ack {
+                        hold_ack.await.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    respond(&mut stream, 200, &json!({"result": body["id"]})).await;
+                });
+            }
+            while let Some(result) = replies.join_next().await {
+                result.unwrap();
+            }
+        });
+        let mut gate = CadenceGate::new(Duration::from_millis(20)).unwrap();
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut requests = JoinSet::new();
+        let first_acknowledged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut release_first_ack = Some(release_first_ack);
+        for index in 0..60_u8 {
+            tokio::time::sleep_until(gate.next_start()).await;
+            let transport = transport.clone();
+            let starts = starts.clone();
+            let acknowledged = first_acknowledged.clone();
+            let completion = CadenceGate::start(Some(&mut gate), async move {
+                starts.lock().unwrap().push(Instant::now());
+                let result = transport.broadcast(&prepared(index)).await.unwrap();
+                if index == 0 {
+                    acknowledged.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                result
+            })
+            .await
+            .unwrap();
+            requests.spawn(completion);
+            if index == 10 {
+                assert!(
+                    !first_acknowledged.load(std::sync::atomic::Ordering::SeqCst),
+                    "do not await the first ACK"
+                );
+                release_first_ack.take().unwrap().send(()).unwrap();
+            }
+        }
+        let mut acknowledged = 0;
+        while let Some(result) = requests.join_next().await {
+            result.unwrap();
+            acknowledged += 1;
+        }
+        server.await.unwrap();
+        let starts = starts.lock().unwrap();
+        assert_eq!(acknowledged, 60);
+        assert_eq!(starts.len(), 60);
+        assert!(starts
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= Duration::from_millis(20)));
+        assert!(starts
+            .windows(51)
+            .all(|window| window[50] - window[0] >= Duration::from_secs(1)));
     }
 
     #[test]

@@ -234,6 +234,15 @@ impl BurstController {
         }
     }
 
+    /// Sender-only wake alignment after a real request start or denied tick.
+    /// Replaces the speculative absolute tick with the shared pacing deadline;
+    /// never changes the burst lifetime, counter, trigger or preemption policy.
+    pub fn pace_next_send_at(&mut self, not_before: Instant) {
+        if let Some(active) = self.active.as_mut() {
+            active.next_send_at = not_before;
+        }
+    }
+
     pub fn mark_execution_context_failure(&mut self, burst_id: TriggerId) {
         let Some(version) = self.active.as_ref().and_then(|active| {
             (active.trigger.trigger_id == burst_id).then_some((
@@ -430,6 +439,111 @@ mod tests {
             activation_max_age: Duration::from_secs(2),
             preempt_price_move_margin_bps: 200,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sender_late_start_realigns_next_wake_without_changing_lifetime() {
+        let mut controller = BurstController::new(policy(), Duration::from_millis(20));
+        let start = Instant::now();
+        controller.offer_ready(trigger(1, 1, 800, 50_000_000, 1000), start, 1000, 100);
+        assert!(matches!(
+            controller.poll(start, 1000, 100),
+            BurstAction::Send { .. }
+        ));
+        controller.mark_submitted(TriggerId([1; 32]));
+        controller.pace_next_send_at(start + Duration::from_millis(20));
+        tokio::time::advance(Duration::from_millis(34)).await;
+        assert!(matches!(
+            controller.poll(Instant::now(), 1034, 100),
+            BurstAction::Send { .. }
+        ));
+        controller.mark_submitted(TriggerId([1; 32]));
+        controller.pace_next_send_at(Instant::now() + Duration::from_millis(20));
+        assert_eq!(
+            controller.next_wake_at(),
+            Some(start + Duration::from_millis(54))
+        );
+        assert_eq!(controller.active.as_ref().unwrap().submitted_count, 2);
+        assert_eq!(
+            controller.active.as_ref().unwrap().deadline,
+            start + policy().duration
+        );
+        tokio::time::advance(Duration::from_millis(6)).await;
+        assert!(matches!(
+            controller.poll(Instant::now(), 1040, 100),
+            BurstAction::None
+        ));
+        tokio::time::advance(Duration::from_millis(14)).await;
+        assert!(matches!(
+            controller.poll(Instant::now(), 1054, 100),
+            BurstAction::Send { .. }
+        ));
+        controller.pace_next_send_at(start + Duration::from_secs(30));
+        assert_eq!(controller.next_wake_at(), Some(start + policy().duration));
+        tokio::time::sleep_until(start + policy().duration).await;
+        assert!(matches!(
+            controller.poll(Instant::now(), 21_000, 100),
+            BurstAction::Ended {
+                reason: BurstEndReason::Timeout,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sender_preemption_waits_for_shared_clock_not_an_extra_absolute_tick() {
+        use crate::sender::CadenceGate;
+        let mut controller = BurstController::new(policy(), Duration::from_millis(20));
+        let mut gate = CadenceGate::new(Duration::from_millis(20)).unwrap();
+        controller.offer_ready(
+            trigger(1, 1, 800, 50_000_000, 1000),
+            Instant::now(),
+            1000,
+            100,
+        );
+        assert!(matches!(
+            controller.poll(Instant::now(), 1000, 100),
+            BurstAction::Send { .. }
+        ));
+        let first = CadenceGate::start(Some(&mut gate), async {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        })
+        .await
+        .unwrap();
+        let first = tokio::spawn(first);
+        controller.mark_submitted(TriggerId([1; 32]));
+        controller.pace_next_send_at(gate.next_start());
+        tokio::time::advance(Duration::from_millis(6)).await;
+        controller.offer_ready(
+            trigger(2, 2, 1200, 50_000_000, 1006),
+            Instant::now(),
+            1006,
+            100,
+        );
+        assert!(matches!(
+            controller.poll(Instant::now(), 1006, 100),
+            BurstAction::Switched {
+                previous_reason: BurstEndReason::Preempted,
+                ..
+            }
+        ));
+        assert!(matches!(
+            controller.poll(Instant::now(), 1006, 100),
+            BurstAction::Send { .. }
+        ));
+        assert!(!gate.allows(Instant::now()));
+        controller.pace_next_send_at(gate.next_start());
+        assert_eq!(controller.next_wake_at(), Some(gate.next_start()));
+        tokio::time::sleep_until(gate.next_start()).await;
+        assert!(
+            !first.is_finished(),
+            "preemption must not cancel the old ACK"
+        );
+        assert!(
+            matches!(controller.poll(Instant::now(), 1020, 100), BurstAction::Send { trigger, .. }
+            if trigger.trigger_id == TriggerId([2; 32]))
+        );
+        first.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

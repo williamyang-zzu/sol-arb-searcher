@@ -1675,7 +1675,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 ## ADR-069: Opt-in arbitrage submission and atomic Sender tip
 
 - Date: 2026-10-13
-- Status: accepted; real-provider acceptance is a separate live gate.
+- Status: accepted; request-start pacing detail superseded by ADR-073.
+  Real-provider acceptance is a separate live gate.
 - Scope: Executor envelope/broadcast and Monitor telemetry only. No Program
   source/artifact, protocol pin, strategy, execution request or feed ABI change.
 - Decision: ordinary RPC remains default and the sole read/simulation/ATA
@@ -1818,6 +1819,46 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   attempts completed in approximately 61 seconds under the explicit tenfold
   time compression, with peak query concurrency seven and one shared-slot lookup.
   The original strict minimum-spacing assertion remained unchanged.
+
+## ADR-073: Pace Sender from actual request starts, not time buckets
+
+- Date: 2026-10-15
+- Status: accepted; supersedes ADR-069's interval-bucket pacing detail only.
+- Scope: off-chain Sender-enabled submission paths and their next-wake alignment.
+  No Program, ABI, envelope, fee policy, runtime setting/default, selection or
+  Monitor schema change. Ordinary RPC and simulate-only scheduling are unchanged.
+- Evidence: a late request can occupy the end of one fixed interval bucket and
+  the next request the beginning of the following bucket, compressing their
+  actual start spacing. Fixed-second counts do not prove rolling-window compliance.
+  The provider publishes a per-key/per-region quota, not its limiter algorithm.
+- Decision: retain one process-owned monotonic minimum-spacing clock across
+  activation/preemption. Admit non-blockingly, first-poll the request on its
+  scheduling owner, then set the next eligible time after that initial poll.
+  Move only completion/ACK waiting to a concurrent worker. Denied work is dropped
+  without first polling, recording a submitted attempt or starting a network call.
+- Wake alignment: re-anchor Sender's next eligible tick to the actual start
+  boundary, avoiding alternating early/denied absolute ticks and accidental
+  rate halving. Preserve the original lifetime, count, pending/expiry and in-flight
+  guards. Idle/late work does not accumulate burst credit or a transaction queue.
+- Compatibility: apply the same mechanism to retained historical Sender paths;
+  no new configuration, pacing dependency, sliding-log buffer or retry is added.
+  Independent ACKs/outcome monitoring remain concurrent. A synchronous submission
+  error still consumes its interval; it cannot immediately retry around the gate.
+- Boundary: this is one application's initial-request-poll guarantee, not socket
+  wire timing, server arrival spacing, a cross-process/shared-key limit or a
+  promise of zero 429s. Provider acceptance remains a separate authorized test.
+- Verification: deterministic delayed-start, no-catch-up, non-polled rejection,
+  rolling-count and preemption/deadline cases; slow-initial-poll regression and
+  persistent-client loopback HTTP with overlapping ACKs and unique attempts.
+- Acceptance (2026-10-15): 319 normal workspace tests passed, including the
+  unchanged strict four-thousand-attempt Monitor pressure gate. Nine new cases
+  cover pacing/admission/wake behavior; the virtual-clock run submits 120
+  attempts with no sub-interval starts or excess rolling-second count, and the
+  loopback HTTP case acknowledges all 60 unique attempts while ACKs overlap.
+  Strict all-target Clippy, formatting and fresh workspace binary builds passed.
+  Three gated Surfpool cases were not run: Program/envelope/account order are
+  unchanged. No real endpoint, wallet, operator configuration or live process
+  was used or changed. Actual provider 429 reduction remains unverified.
 
 ## Decision update rule
 
