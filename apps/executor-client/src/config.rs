@@ -300,8 +300,8 @@ fn validate_burst_policy(
     if duration.is_zero() || duration > Duration::from_secs(300) {
         bail!("EXECUTOR_BURST_DURATION_MS must be between 1 and 300000");
     }
-    if !(1..=1_000).contains(&max_transactions) {
-        bail!("EXECUTOR_MAX_BURST_TX must be between 1 and 1000");
+    if !(1..=3_000).contains(&max_transactions) {
+        bail!("EXECUTOR_MAX_BURST_TX must be between 1 and 3000");
     }
     if activation_max_age.is_zero() || activation_max_age > duration {
         bail!("EXECUTOR_MATERIAL_ACTIVATION_MAX_AGE_MS must be positive and no greater than the burst duration");
@@ -348,8 +348,8 @@ fn validate_smoke_limits(
     if !(1..=3_600).contains(&duration_secs) {
         bail!("SMOKE_RUN_DURATION_SECS must be between 1 and 3600");
     }
-    if !(1..=10_000).contains(&max_broadcasts) {
-        bail!("SMOKE_MAX_BROADCASTS must be between 1 and 10000");
+    if !(1..=15_000).contains(&max_broadcasts) {
+        bail!("SMOKE_MAX_BROADCASTS must be between 1 and 15000");
     }
     if max_new_target_atas > 50 {
         bail!("SMOKE_MAX_NEW_TARGET_ATAS must not exceed 50");
@@ -501,6 +501,22 @@ mod tests {
         assert_eq!(policy.duration, Duration::from_secs(60));
         assert_eq!(policy.max_transactions, 60);
         assert_eq!(policy.activation_max_age, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn larger_submission_counts_remain_explicitly_bounded() {
+        let burst = validate_burst_policy(60_000, 3_000, 10_000, 200).unwrap();
+        assert_eq!(burst.max_transactions, 3_000);
+        assert!(validate_burst_policy(60_000, 3_001, 10_000, 200).is_err());
+
+        let path = || PathBuf::from("target/smoke.json");
+        let smoke = validate_smoke_limits(300, 15_000, 10, path()).unwrap();
+        assert_eq!(smoke.max_broadcasts, 15_000);
+        assert_eq!(smoke.duration, Duration::from_secs(300));
+        assert_eq!(smoke.max_new_target_atas, 10);
+        assert!(validate_smoke_limits(300, 15_001, 10, path()).is_err());
+        assert!(validate_smoke_limits(300, 15_000, 51, path()).is_err());
+        assert!(validate_smoke_limits(3_601, 15_000, 10, path()).is_err());
     }
 
     #[test]

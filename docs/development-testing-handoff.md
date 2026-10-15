@@ -169,6 +169,9 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
 - Requires the existing live-send acknowledgement and separate user authority.
 - A deployment, read-only observation, or simulation request never authorizes
   smoke mode.
+- Client count validation accepts explicitly configured Burst counts up to
+  3,000 and Smoke totals up to 15,000; defaults and the independent duration,
+  in-flight and ATA guards remain unchanged. See ADR-071.
 
 ## State and materialization decisions
 

@@ -1761,6 +1761,31 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   Clippy and offline operations orchestration passed. Operator configuration and
   wallet contents were not inspected or changed, and no transaction was sent.
 
+## ADR-071: Explicit larger client submission-count bounds
+
+- Date: 2026-10-15
+- Status: accepted.
+- Scope: configuration validation only; no Program, amount-search, wire-format,
+  selection, scheduling or fee-policy change.
+- Decision: permit explicitly configured per-Burst counts up to 3,000 and Smoke
+  totals up to 15,000. Existing defaults remain unchanged. The old smaller
+  validation ceilings rejected an operator-approved higher-cadence envelope.
+- Safety: preserve the independent duration, interval, global in-flight,
+  activation-validity and new-target-ATA limits, explicit mainnet acknowledgements,
+  and single-active-Burst scheduling. Larger accepted count ceilings neither
+  enable broadcasting nor raise a runtime setting automatically.
+- Verification: pure boundary tests cover exact ceilings, one-over rejection,
+  unchanged duration and ATA-count guards. Virtual-clock controller regression
+  covers both existing cadence and the larger supported Burst, including one
+  send per interval and termination at the exact count. Mainnet acceptance
+  remains a separate explicitly authorized operator action.
+- Preparation gate (2026-10-15): count/cadence regressions, formatting and strict
+  Clippy passed. Full workspace acceptance remains open: the existing Monitor
+  pressure fixture repeatedly failed its physical inter-query-start spacing
+  assertion, including isolated serial execution. Its completion/concurrency
+  assertions passed, but the timing failure was not waived; live Smoke startup
+  was withheld pending separate investigation.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

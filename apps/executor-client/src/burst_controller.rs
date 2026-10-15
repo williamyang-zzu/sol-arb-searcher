@@ -433,40 +433,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ten_tps_has_absolute_cadence_and_stops_at_two_hundred() {
-        let mut policy = policy();
-        policy.max_transactions = 200;
-        let mut controller = BurstController::new(policy, Duration::from_millis(100));
-        let start = Instant::now();
-        assert_eq!(
-            controller.offer_ready(trigger(1, 1, 800, 50_000_000, 1000), start, 1000, 100),
-            OfferOutcome::Started
-        );
-        for index in 0..200_u64 {
-            match controller.poll(Instant::now(), 1000 + index * 100, 100) {
-                BurstAction::Send {
-                    trigger,
-                    elapsed_ms,
-                    ..
-                } => {
-                    assert_eq!(elapsed_ms, index * 100);
-                    controller.mark_submitted(trigger.trigger_id);
-                }
-                _ => panic!("expected one tick"),
-            }
-            assert!(matches!(
-                controller.poll(Instant::now(), 1000 + index * 100, 100),
-                BurstAction::None
-                    | BurstAction::Ended {
-                        reason: BurstEndReason::MaxTransactions,
+    async fn supported_cadences_stop_at_the_explicit_submission_count() {
+        for (interval_ms, duration_secs, count) in [(100_u64, 20, 200_u32), (20, 60, 3_000)] {
+            let mut policy = policy();
+            policy.duration = Duration::from_secs(duration_secs);
+            policy.max_transactions = count;
+            let mut controller = BurstController::new(policy, Duration::from_millis(interval_ms));
+            let start = Instant::now();
+            assert_eq!(
+                controller.offer_ready(trigger(1, 1, 800, 50_000_000, 1000), start, 1000, 100),
+                OfferOutcome::Started
+            );
+            for index in 0..u64::from(count) {
+                match controller.poll(Instant::now(), 1000 + index * interval_ms, 100) {
+                    BurstAction::Send {
+                        trigger,
+                        elapsed_ms,
                         ..
+                    } => {
+                        assert_eq!(elapsed_ms, index * interval_ms);
+                        controller.mark_submitted(trigger.trigger_id);
                     }
-            ));
-            if index < 199 {
-                tokio::time::advance(Duration::from_millis(100)).await;
+                    _ => panic!("expected one tick"),
+                }
+                assert!(matches!(
+                    controller.poll(Instant::now(), 1000 + index * interval_ms, 100),
+                    BurstAction::None
+                        | BurstAction::Ended {
+                            reason: BurstEndReason::MaxTransactions,
+                            ..
+                        }
+                ));
+                if index + 1 < u64::from(count) {
+                    tokio::time::advance(Duration::from_millis(interval_ms)).await;
+                }
             }
+            assert!(controller.active_id().is_none());
         }
-        assert!(controller.active_id().is_none());
     }
 
     fn trigger(id: u8, mint: u8, move_bps: u32, amount: u64, observed_ms: u64) -> ExecutionTrigger {
