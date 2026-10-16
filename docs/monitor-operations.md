@@ -130,8 +130,11 @@ bash ops/scripts/finish-smoke.sh target/smoke-report.json /path/to/monitor.sqlit
 ```
 
 The checked-in local `run-executor.sh` calls the helper after Executor exits,
-without changing its existing trading settings. Other launchers must call the
-helper explicitly. `--wait-ms 0` takes one available snapshot without waiting
+including a non-zero exit, without changing its existing trading settings. It
+preserves an Executor failure and also fails when export fails. Other launchers
+must call the helper explicitly and preserve both exit statuses. Keep Monitor
+running until the bounded export finishes; a completion marker or a returned
+shell prompt alone is not acceptance. `--wait-ms 0` takes one available snapshot without waiting
 for further enrichment (the local read itself is bounded to five seconds);
 the same command can be rerun as Monitor fills missing fields. Waits above
 600,000 ms are rejected. Output is atomically published with mode 0600.
@@ -147,6 +150,27 @@ Smoke exit cancels account-readiness workers before final reporting. The ATA
 control backend also checks the run deadline immediately before submission.
 Transactions submitted before that boundary can still land afterwards; stopping
 preparation does not cancel already submitted transactions.
+
+Under ADR-075, readiness-channel closure at the run deadline is normal. An
+unexpected earlier scheduling failure stops new submissions, but still reaches
+report finalization with `stop_reason=execution-error` and a non-zero exit.
+Executor retains every started submission identity independently of ACK tasks,
+waits at most 10 seconds for outstanding acknowledgements, then writes the
+manifest and sending summary. Cleanup never retries a transaction. A task panic
+or ACK timeout leaves `rpc_ack_received=false` in the manifest/attempt report
+and increases `rpc_ack_unknown`, not `rpc_ack_errors`. The compatibility field
+`rpc_acknowledged=false` alone is not a rejection or an unlanded result. Monitor
+must determine the actual chain outcome for all submitted signatures, including
+unknown ACKs. No Trigger/Candidate/Monitor wire-schema or Program upgrade is
+required. Hard process kills and unwritable disks cannot guarantee these files;
+their absence must remain a failed/incomplete run, never an empty success.
+
+Offline shutdown and wrapper regression commands (no wallet or network use):
+
+```bash
+cargo test --locked -p sol-arb-executor-client --bin sol-arb-executor-client
+bash ops/scripts/test-smoke-wrapper.sh
+```
 
 The query commands read only the local SQLite journal. Their default window is
 12 hours and may be changed with `--since` using `m`, `h`, or `d`.

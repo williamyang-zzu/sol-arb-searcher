@@ -173,6 +173,12 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
 - Client count validation accepts explicitly configured Burst counts up to
   3,000 and Smoke totals up to 15,000; defaults and the independent duration,
   in-flight and ATA guards remain unchanged. See ADR-071.
+- ADR-075: deadline/readiness-close races end normally; an early scheduling
+  failure still exports the submitted-signature manifest and sending report,
+  labels `execution-error`, and returns non-zero. ACK workers receive a bounded
+  shutdown grace period; unknown acknowledgements never mean unlanded. Keep
+  Monitor running until exact-manifest reporting finishes. A shell completion
+  marker alone is not evidence of a successful run.
 
 ## State and materialization decisions
 

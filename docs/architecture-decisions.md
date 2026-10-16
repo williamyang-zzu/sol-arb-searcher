@@ -1916,6 +1916,48 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   or real endpoint was used; no mainnet services/trades were started. The
   underlying provider/network/consumer lag cause remains a separate diagnosis.
 
+## ADR-075: Preserve submitted evidence across bounded Smoke shutdown
+
+- Status: accepted (2026-10-16); off-chain lifecycle/reporting fix only.
+- Problem: readiness and the scheduling loop share a Smoke deadline. Normal
+  readiness-channel closure could win a simultaneous select and be mistaken for
+  a fatal early exit, dropping pending ACK tasks and skipping manifest/report
+  export. This is not a strategy, fee, CU or Program failure.
+- Decision: check the deadline before scheduling/build-to-send transitions and
+  prioritize it when receiving readiness. Treat readiness closure before the
+  deadline as a real failure. Capture fallible Material scheduling outcomes
+  outside ownership of submitted attempts, then use the shared finalizer on
+  normal and error exits. An error report uses `execution-error` and preserves
+  a non-zero process exit.
+- Retain only public submission identity/status, independently of worker
+  completion, in the bounded Smoke sender. Drain existing ACK tasks for at most
+  10 seconds; on timeout/panic retain the signature with unknown ACK. Do not
+  retry, resend, cancel on-chain transactions, infer terminal failure or count
+  unknown as an RPC rejection. Additive `rpc_ack_received` and
+  `rpc_ack_unknown` reporting leaves the existing manifest-reader shape valid.
+  Continuous operation does not accumulate this bounded-run identity ledger.
+- Operations: run exact-manifest Monitor export even after Executor failure;
+  preserve either phase's failure and leave Monitor alive through export. A
+  finished marker is not proof of success. Hard kills/filesystem failures may
+  prevent export and must remain explicitly incomplete.
+- Scope: no new dependencies/configuration, no on-chain/IDL/pin/feed-schema
+  changes, no changes to strategy admission, fees, pacing, freshness, Burst
+  limits or transaction construction. Only shutdown waits for ACK completion;
+  ordinary sending still does not wait for prior ACK/confirmation.
+- Verification: virtual-clock deadline/closed-channel and buffered-trigger
+  boundaries, early-error report/manifest persistence with error propagation,
+  reordered ACKs, panic/timeout identity retention, and offline wrapper status
+  propagation. These tests do not authorize or perform real trades.
+- Acceptance (2026-10-16): 330 normal workspace tests passed, including the
+  unchanged strict 4,000-attempt Monitor pressure gate and Sender cadence tests;
+  three explicitly gated Surfpool tests remain ignored. Four new Rust cases
+  cover early-failure export, deadline/closure, buffered events at cutoff and
+  bounded ACK drain (including late/reordered ACKs and worker panic). The four
+  offline shell exit-status combinations and existing operations orchestration
+  tests pass. Strict all-target Clippy, formatting and fresh workspace binary
+  builds pass. No private runtime configuration/wallet or mainnet service was
+  used. Real-run shutdown observation remains a separately authorized gate.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

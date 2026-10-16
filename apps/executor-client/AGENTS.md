@@ -26,6 +26,10 @@ selection belong to the searcher process.
   before material readiness, activation and each send (ADR-074). Pause future
   scheduling on stale evidence, drop pending activation, preserve the original
   active Burst deadline/count and never cancel an already submitted transaction.
+- Smoke deadline shutdown must be normal even when readiness closes at the
+  same instant. Early worker/feed errors remain non-zero exits, but retain
+  submitted identities and finalize reports first. Bound ACK draining, classify
+  missing ACKs as unknown (not failed/unlanded), and never resend during cleanup.
 
 ## Deferred choices
 
