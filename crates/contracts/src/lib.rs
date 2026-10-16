@@ -1,6 +1,7 @@
 //! Versioned, transport-neutral contracts shared across processes.
 
 pub mod execution;
+pub mod freshness;
 pub mod market;
 pub mod monitor;
 pub mod outcome;
@@ -10,6 +11,7 @@ pub use execution::{
     CandidateEnvelope, CandidateUpdate, ContractError, ExecutionMode, ExecutionProfileId,
     FeedPayload, MarketExecutionContext, CURRENT_SCHEMA_VERSION, MAX_CANDIDATES_PER_UPDATE,
 };
+pub use freshness::{SourceFreshnessPolicy, SourceHealth, SourceHealthSample};
 pub use market::{Address, CandidateId, CandidateKey, SnapshotRef};
 pub use monitor::{
     MonitorBurstEndReason, MonitorContractError, MonitorErrorClass, MonitorEvent,

@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -79,7 +79,7 @@ impl Geyser for Provider {
         self.requests.lock().unwrap().push(first.from_slot);
         let output: Self::SubscribeStream = if first.from_slot.is_some() {
             Box::pin(
-                stream::iter([Ok(pool_update(1200)), Ok(fence(1202))]).chain(stream::pending()),
+                stream::iter([Ok(pool_update(2690)), Ok(fence(2692))]).chain(stream::pending()),
             )
         } else {
             let rx = self
@@ -106,7 +106,7 @@ impl Geyser for Provider {
         &self,
         _: Request<GetSlotRequest>,
     ) -> Result<Response<GetSlotResponse>, Status> {
-        Ok(Response::new(GetSlotResponse { slot: 1200 }))
+        Ok(Response::new(GetSlotResponse { slot: 2690 }))
     }
     async fn ping(&self, _: Request<PingRequest>) -> Result<Response<PongResponse>, Status> {
         Err(Status::unimplemented("unused"))
@@ -163,10 +163,15 @@ async fn await_log(log: &Arc<Mutex<String>>, expected: &str) {
     });
 }
 
-async fn rpc(listener: tokio::net::TcpListener, scans: Arc<AtomicUsize>) {
+async fn rpc(
+    listener: tokio::net::TcpListener,
+    scans: Arc<AtomicUsize>,
+    head: Option<Arc<AtomicU64>>,
+) {
     loop {
         let (mut socket, _) = listener.accept().await.unwrap();
         let scans = scans.clone();
+        let head = head.clone();
         tokio::spawn(async move {
             let mut bytes = Vec::new();
             let request: Value = loop {
@@ -194,7 +199,9 @@ async fn rpc(listener: tokio::net::TcpListener, scans: Arc<AtomicUsize>) {
             };
             let account = |data: Vec<u8>, owner: String| json!({"data":[base64::Engine::encode(&base64::engine::general_purpose::STANDARD,data),"base64"],"owner":owner,"lamports":1,"executable":false,"rentEpoch":0});
             let result = match request["method"].as_str().unwrap() {
-                "getSlot" => json!(1100),
+                "getSlot" => json!(head
+                    .as_ref()
+                    .map_or(1100, |head| head.load(Ordering::SeqCst))),
                 "getMultipleAccounts" => {
                     let mut data = vec![0; pump::GLOBAL_CONFIG_PREFIX_LEN];
                     data[..8].copy_from_slice(&pump::GLOBAL_CONFIG_DISCRIMINATOR);
@@ -246,6 +253,7 @@ async fn rpc(listener: tokio::net::TcpListener, scans: Arc<AtomicUsize>) {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // Keep the actual process lifetime and ordered recovery assertions together.
 async fn real_searcher_waits_for_snapshot_fence_then_replays_without_rpc_scan() {
     let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let grpc_address = grpc_listener.local_addr().unwrap();
@@ -265,7 +273,11 @@ async fn real_searcher_waits_for_snapshot_fence_then_replays_without_rpc_scan() 
     let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rpc_address = rpc_listener.local_addr().unwrap();
     let scans = Arc::new(AtomicUsize::new(0));
-    let rpc_task = tokio::spawn(rpc(rpc_listener, scans.clone()));
+    let rpc_task = tokio::spawn(rpc(rpc_listener, scans.clone(), None));
+    let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_address = live_listener.local_addr().unwrap();
+    let head = Arc::new(AtomicU64::new(2590));
+    let live_task = tokio::spawn(rpc(live_listener, scans.clone(), Some(head.clone())));
     let path = std::env::temp_dir().join(format!(
         "arb-recovery-process-{}-{}",
         std::process::id(),
@@ -280,13 +292,15 @@ async fn real_searcher_waits_for_snapshot_fence_then_replays_without_rpc_scan() 
         Command::new(env!("CARGO_BIN_EXE_sol-arb-searcher"))
             .env_clear()
             .current_dir(&path)
-            .env("SEARCHER_RPC_URL", format!("http://{rpc_address}"))
+            .env("SEARCHER_RPC_URL", format!("http://{live_address}"))
+            .env("SEARCHER_SNAPSHOT_RPC_URL", format!("http://{rpc_address}"))
             .env("SEARCHER_GRPC_URL", format!("http://{grpc_address}"))
             .env("SEARCHER_SNAPSHOT_RPC_MODE", "standard")
             .env("CANDIDATE_FEED_BIND", "127.0.0.1:0")
             .env("SEARCHER_CHECKPOINT_PATH", path.join("checkpoint.bin"))
             .env("MONITOR_ENABLED", "false")
             .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -309,6 +323,13 @@ async fn real_searcher_waits_for_snapshot_fence_then_replays_without_rpc_scan() 
     assert_eq!(scans.load(Ordering::SeqCst), 3);
     tx.send(Ok(fence(1100))).await.unwrap();
     await_log(&log, "consumer catch-up completed; synchronized").await;
+    // A native Synced marker at an old snapshot fence is not trade readiness.
+    await_log(&log, "consumer-slot-lag").await;
+    assert!(!log.lock().unwrap().contains("reason=\"ready\""));
+    tx.send(Ok(fence(2590))).await.unwrap();
+    await_log(&log, "reason=\"ready\"").await;
+    // Repeated/absent fences must not keep an otherwise connected stream live.
+    await_log(&log, "consumer-stalled").await;
     tx.send(Err(Status::unavailable("controlled disconnect")))
         .await
         .unwrap();
@@ -333,11 +354,12 @@ async fn real_searcher_waits_for_snapshot_fence_then_replays_without_rpc_scan() 
     })
     .await
     .unwrap();
-    assert_eq!(*provider.requests.lock().unwrap(), vec![None, Some(1068)]);
+    assert_eq!(*provider.requests.lock().unwrap(), vec![None, Some(2558)]);
     assert_eq!(scans.load(Ordering::SeqCst), 3);
     drop(child);
     reader.join().unwrap();
     grpc_task.abort();
     rpc_task.abort();
+    live_task.abort();
     std::fs::remove_dir_all(path).unwrap();
 }

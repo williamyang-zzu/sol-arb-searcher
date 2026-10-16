@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::market::{Address, CandidateId, CandidateKey, SnapshotRef};
 
-pub const CURRENT_SCHEMA_VERSION: u16 = 3;
+pub const CURRENT_SCHEMA_VERSION: u16 = 4;
 pub const MAX_CANDIDATES_PER_UPDATE: usize = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -94,6 +94,7 @@ pub struct CandidateEnvelope {
     pub schema_version: u16,
     pub stream_epoch: u64,
     pub sequence: u64,
+    pub source_health: crate::SourceHealth,
     pub payload: FeedPayload,
 }
 
@@ -202,6 +203,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION,
             stream_epoch: 1,
             sequence: 1,
+            source_health: crate::SourceHealth::default(),
             payload: FeedPayload::Set(vec![candidate.clone(), candidate]),
         };
         assert_eq!(

@@ -36,6 +36,8 @@ impl From<CandidateEnvelope> for pb::CandidateEnvelope {
             schema_version: u32::from(value.schema_version),
             stream_epoch: value.stream_epoch,
             sequence: value.sequence,
+            source_ready: value.source_health.ready,
+            source_slot: value.source_health.observed_slot,
             payload: Some(payload),
         }
     }
@@ -104,6 +106,10 @@ impl TryFrom<pb::CandidateEnvelope> for CandidateEnvelope {
             schema_version,
             stream_epoch: value.stream_epoch,
             sequence: value.sequence,
+            source_health: arb_contracts::SourceHealth {
+                ready: value.source_ready,
+                observed_slot: value.source_slot,
+            },
             payload,
         })
     }
@@ -233,6 +239,10 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION,
             stream_epoch: 9,
             sequence: 4,
+            source_health: arb_contracts::SourceHealth {
+                ready: true,
+                observed_slot: 100,
+            },
             payload: FeedPayload::Clear,
         };
         let decoded = CandidateEnvelope::try_from(pb::CandidateEnvelope::from(input.clone()));
@@ -245,6 +255,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION,
             stream_epoch: 9,
             sequence: 4,
+            source_health: arb_contracts::SourceHealth::default(),
             payload: FeedPayload::Set(vec![candidate_update()]),
         };
         let decoded = CandidateEnvelope::try_from(pb::CandidateEnvelope::from(input.clone()));

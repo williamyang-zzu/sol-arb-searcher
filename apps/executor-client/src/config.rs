@@ -96,6 +96,7 @@ pub struct BurstPolicy {
 
 #[derive(Clone, Debug)]
 pub struct ExecutorConfig {
+    pub source_freshness: arb_contracts::SourceFreshnessPolicy,
     pub rpc_url: String,
     pub sender: Option<SenderConfig>,
     pub candidate_feed_url: String,
@@ -132,6 +133,7 @@ impl ExecutorConfig {
     /// Returns an error when a required value is missing, malformed, unsafe,
     /// or inconsistent with another timing/sending setting.
     pub fn from_env() -> Result<Self> {
+        let source_freshness = source_freshness_policy()?;
         let submission_mode = submission_mode()?;
         let ata_preparer = ata_preparer_config(submission_mode)?;
         let one_shot = parse("EXECUTOR_ONE_SHOT", "false")?;
@@ -203,6 +205,7 @@ impl ExecutorConfig {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| candidate_feed_url.clone());
         Ok(Self {
+            source_freshness,
             rpc_url: required("EXECUTOR_RPC_URL")?,
             sender,
             candidate_feed_url,
@@ -231,6 +234,17 @@ impl ExecutorConfig {
             ata_preparer,
         })
     }
+}
+
+fn source_freshness_policy() -> Result<arb_contracts::SourceFreshnessPolicy> {
+    let policy = arb_contracts::SourceFreshnessPolicy {
+        max_lag_slots: parse("SOURCE_FRESHNESS_MAX_LAG_SLOTS", "32")?,
+        max_age: Duration::from_millis(parse("SOURCE_FRESHNESS_MAX_AGE_MS", "5000")?),
+    };
+    if policy.max_lag_slots == 0 || policy.max_age < Duration::from_secs(2) {
+        bail!("source freshness requires positive slot lag and max age >= 2000ms");
+    }
+    Ok(policy)
 }
 
 fn sender_config(price: u64, interval: Duration) -> Result<Option<SenderConfig>> {

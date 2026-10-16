@@ -625,6 +625,11 @@ async fn assert_real_ata_creation(
 
 async fn candidate_feed_round_trip(candidate: CandidateUpdate) -> Result<CandidateUpdate> {
     let (mut publisher, feed_receiver) = CandidatePublisher::new(1);
+    // Isolated fixture evidence, not a production freshness bypass.
+    publisher.refresh_health(arb_contracts::SourceHealth {
+        ready: true,
+        observed_slot: candidate.snapshot.source_slot,
+    });
     publisher.set(vec![candidate]);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;

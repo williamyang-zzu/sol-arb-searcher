@@ -22,6 +22,10 @@ selection belong to the searcher process.
 - Never expose key material. Signing interfaces may return only public keys,
   signatures, or signed transaction bytes.
 - Real mainnet sending must be explicit and fail closed.
+- Require an unexpired Candidate Feed source-health lease and a fresh blockhash
+  before material readiness, activation and each send (ADR-074). Pause future
+  scheduling on stale evidence, drop pending activation, preserve the original
+  active Burst deadline/count and never cancel an already submitted transaction.
 
 ## Deferred choices
 

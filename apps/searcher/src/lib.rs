@@ -4,6 +4,7 @@ pub mod candidate;
 pub mod checkpoint;
 pub mod config;
 pub mod coverage;
+pub mod freshness;
 pub mod ingestion;
 pub mod material_event;
 pub mod materializer;

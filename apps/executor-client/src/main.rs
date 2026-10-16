@@ -56,13 +56,28 @@ const SIGNATURE_STATUS_BATCH_SIZE: usize = 256;
 const OUTCOME_FEEDBACK_CHANNEL_CAPACITY: usize = 4_096;
 
 struct ExecutionRuntime {
+    health_receiver: watch::Receiver<Option<arb_contracts::SourceHealthSample>>,
     lookup_table: Arc<AddressLookupTableAccount>,
     blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
     candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
     rejection_sender: mpsc::Sender<QuoteIncompleteFeedback>,
 }
 
+fn live_source(
+    receiver: &watch::Receiver<Option<arb_contracts::SourceHealthSample>>,
+    config: &ExecutorConfig,
+    blockhash: &BlockhashSnapshot,
+) -> bool {
+    source_is_fresh(
+        receiver,
+        config.source_freshness,
+        blockhash,
+        config.blockhash_max_age,
+    )
+}
+
 struct MaterialExecutionRuntime {
+    health_receiver: watch::Receiver<Option<arb_contracts::SourceHealthSample>>,
     lookup_table: Arc<AddressLookupTableAccount>,
     blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
     trigger_queue: TriggerQueue,
@@ -73,6 +88,18 @@ struct MaterialExecutionRuntime {
 
 fn candidate_validity(candidate: &arb_contracts::CandidateUpdate) -> (u64, u64) {
     (candidate.snapshot.source_slot, candidate.valid_until_slot)
+}
+
+fn source_is_fresh(
+    receiver: &watch::Receiver<Option<arb_contracts::SourceHealthSample>>,
+    policy: arb_contracts::SourceFreshnessPolicy,
+    blockhash: &BlockhashSnapshot,
+    blockhash_max_age: Duration,
+) -> bool {
+    blockhash.fetched_at.elapsed() <= blockhash_max_age
+        && receiver
+            .borrow()
+            .is_some_and(|sample| sample.is_fresh(policy, blockhash.context_slot))
 }
 
 fn envelope_config(config: &ExecutorConfig, nonce: SubmissionNonce) -> EnvelopeConfig {
@@ -201,8 +228,9 @@ async fn run() -> Result<()> {
     }
 
     let (candidate_sender, candidate_receiver) = watch::channel(Vec::new());
+    let (health_sender, health_receiver) = watch::channel(None);
     let intake = CandidateIntake::new(config.candidate_feed_url.clone(), config.profile_id);
-    tokio::spawn(intake.run(candidate_sender));
+    tokio::spawn(intake.run_with_health(candidate_sender, health_sender, config.source_freshness));
     let (selected_sender, selected_receiver) = watch::channel(None);
     let (selector_rejection_sender, selector_rejection_receiver) =
         mpsc::channel(OUTCOME_FEEDBACK_CHANNEL_CAPACITY);
@@ -228,6 +256,7 @@ async fn run() -> Result<()> {
         return run_one_shot(&config, transport, signer, &lookup_table, selected_receiver).await;
     }
     let runtime = ExecutionRuntime {
+        health_receiver,
         lookup_table,
         blockhash_receiver,
         candidate_receiver: selected_receiver,
@@ -273,9 +302,15 @@ async fn run_material_mode(
     let trigger_intake = TriggerIntake::new(config.trigger_feed_url.clone(), config.profile_id);
     let trigger_task = AbortOnDrop(tokio::spawn(trigger_intake.run(trigger_queue.clone())));
     let (context_sender, context_receiver) = watch::channel(Vec::new());
+    let (health_sender, health_receiver) = watch::channel(None);
     let context_intake = CandidateIntake::new(config.candidate_feed_url.clone(), config.profile_id);
-    let context_task = AbortOnDrop(tokio::spawn(context_intake.run(context_sender)));
+    let context_task = AbortOnDrop(tokio::spawn(context_intake.run_with_health(
+        context_sender,
+        health_sender,
+        config.source_freshness,
+    )));
     let runtime = MaterialExecutionRuntime {
+        health_receiver,
         lookup_table,
         blockhash_receiver,
         trigger_queue,
@@ -627,8 +662,11 @@ fn classify_readiness_error(error: &anyhow::Error) -> (MonitorErrorClass, &'stat
 fn spawn_material_readiness_worker(
     mut readiness: MaterialAccountReadiness,
     transport: RpcTransport,
-    signer: Arc<SigningKey>,
+    trader: solana_pubkey::Pubkey,
     blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
+    health_receiver: watch::Receiver<Option<arb_contracts::SourceHealthSample>>,
+    freshness_policy: arb_contracts::SourceFreshnessPolicy,
+    blockhash_max_age: Duration,
     trigger_queue: TriggerQueue,
     maximum_age: Duration,
     monitor: MonitorClient,
@@ -675,11 +713,20 @@ fn spawn_material_readiness_worker(
                 continue;
             }
             let readiness_started = Instant::now();
+            if !source_is_fresh(
+                &health_receiver,
+                freshness_policy,
+                &blockhash_receiver.borrow(),
+                blockhash_max_age,
+            ) {
+                emit_trigger_expired(&context, &monitor, "source-not-fresh-before-readiness");
+                continue;
+            }
             let readiness_result = tokio::select! {
                 biased;
                 () = ready_sender.closed() => break,
                 () = wait_stop(stop_at) => break,
-                result = readiness.ensure(&transport, signer.pubkey(), &trigger.candidate) => result,
+                result = readiness.ensure(&transport, trader, &trigger.candidate) => result,
             };
             let readiness_elapsed_ms = readiness_started
                 .elapsed()
@@ -727,6 +774,15 @@ fn spawn_material_readiness_worker(
                 ReadinessExpiryPhase::After,
             ) {
                 emit_trigger_expired(&context, &monitor, label);
+                continue;
+            }
+            if !source_is_fresh(
+                &health_receiver,
+                freshness_policy,
+                &blockhash_receiver.borrow(),
+                blockhash_max_age,
+            ) {
+                emit_trigger_expired(&context, &monitor, "source-not-fresh-after-readiness");
                 continue;
             }
             if ready_sender.send(trigger).await.is_err() {
@@ -855,6 +911,7 @@ async fn run_material_burst_loop(
     smoke_limits: Option<SmokeLimits>,
 ) -> Result<MaterialBurstLoopResult> {
     let MaterialExecutionRuntime {
+        mut health_receiver,
         lookup_table,
         blockhash_receiver,
         trigger_queue,
@@ -878,9 +935,12 @@ async fn run_material_burst_loop(
     let (mut ready_receiver, _readiness_task) = spawn_material_readiness_worker(
         readiness,
         transport.clone(),
-        signer.clone(),
+        signer.pubkey(),
         blockhash_receiver.clone(),
-        trigger_queue,
+        health_receiver.clone(),
+        config.source_freshness,
+        config.blockhash_max_age,
+        trigger_queue.clone(),
         config.burst.activation_max_age,
         monitor.clone(),
         stop_at,
@@ -921,6 +981,12 @@ async fn run_material_burst_loop(
                 };
                 let offered_trigger = trigger.clone();
                 let blockhash = blockhash_receiver.borrow().clone();
+                if !source_is_fresh(&health_receiver, config.source_freshness, &blockhash, config.blockhash_max_age) {
+                    let mut payload = trigger_monitor_payload(&trigger, MonitorStage::TriggerExpired);
+                    payload.normalized_error = Some("source-not-fresh-before-activation".to_owned());
+                    let _ = monitor.try_emit(payload);
+                    continue;
+                }
                 let outcome = controller.offer_ready(
                     trigger,
                     Instant::now(),
@@ -959,6 +1025,14 @@ async fn run_material_burst_loop(
                     }
                     OfferOutcome::SameTargetIgnored => tracing::info!("same-target material activation recorded without restarting burst"),
                     OfferOutcome::WeakerPendingIgnored => tracing::info!("weaker material pending candidate ignored"),
+                }
+            }
+            changed = health_receiver.changed() => {
+                if changed.is_err() { anyhow::bail!("candidate health feed stopped"); }
+                let blockhash = blockhash_receiver.borrow().clone();
+                if !source_is_fresh(&health_receiver, config.source_freshness, &blockhash, config.blockhash_max_age) {
+                    controller.discard_pending();
+                    trigger_queue.clear().await;
                 }
             }
             changed = context_receiver.changed() => {
@@ -1033,6 +1107,15 @@ async fn run_material_burst_loop(
 
         loop {
             let blockhash = blockhash_receiver.borrow().clone();
+            let fresh = source_is_fresh(
+                &health_receiver,
+                config.source_freshness,
+                &blockhash,
+                config.blockhash_max_age,
+            );
+            if !fresh {
+                controller.discard_pending();
+            }
             match controller.poll(Instant::now(), unix_ms()?, blockhash.context_slot) {
                 BurstAction::None => break,
                 BurstAction::Ended { trigger, reason } => {
@@ -1086,6 +1169,15 @@ async fn run_material_burst_loop(
                     send_index,
                     elapsed_ms,
                 } => {
+                    if !fresh {
+                        let mut payload =
+                            trigger_monitor_payload(&trigger, MonitorStage::BurstTickSkipped);
+                        payload.burst_send_index = Some(send_index);
+                        payload.elapsed_since_burst_start_ms = Some(elapsed_ms);
+                        payload.normalized_error = Some("source-not-fresh".to_owned());
+                        let _ = monitor.try_emit(payload);
+                        break;
+                    }
                     if let Some(gate) = sender_cadence
                         .as_ref()
                         .filter(|gate| !gate.allows(Instant::now()))
@@ -1368,7 +1460,7 @@ async fn run_continuous(
             continue;
         };
         let blockhash = runtime.blockhash_receiver.borrow().clone();
-        if blockhash.fetched_at.elapsed() > config.blockhash_max_age {
+        if !live_source(&runtime.health_receiver, &config, &blockhash) {
             continue;
         }
         let (candidate_source_slot, candidate_valid_until_slot) = candidate_validity(&candidate);
@@ -1566,7 +1658,7 @@ async fn run_smoke(
             continue;
         };
         let blockhash = runtime.blockhash_receiver.borrow().clone();
-        if blockhash.fetched_at.elapsed() > config.blockhash_max_age {
+        if !live_source(&runtime.health_receiver, &config, &blockhash) {
             continue;
         }
         let (candidate_source_slot, candidate_valid_until_slot) = candidate_validity(&candidate);
@@ -2386,6 +2478,117 @@ mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn submission_guard_rejects_unknown_stale_lagging_or_revoked_health() {
+        use arb_contracts::{SourceFreshnessPolicy, SourceHealth, SourceHealthSample};
+        let policy = SourceFreshnessPolicy::default();
+        let blockhash = BlockhashSnapshot {
+            blockhash: Hash::default(),
+            context_slot: 100,
+            last_valid_block_height: 200,
+            fetched_at: Instant::now(),
+        };
+        let (sender, receiver) = watch::channel(None);
+        let fresh = || source_is_fresh(&receiver, policy, &blockhash, Duration::from_secs(5));
+        assert!(!fresh());
+        let sample = SourceHealthSample {
+            health: SourceHealth {
+                ready: true,
+                observed_slot: 100,
+            },
+            received_at: std::time::Instant::now(),
+        };
+        sender.send_replace(Some(sample));
+        assert!(fresh());
+        sender.send_replace(Some(SourceHealthSample {
+            received_at: sample
+                .received_at
+                .checked_sub(Duration::from_secs(6))
+                .unwrap(),
+            ..sample
+        }));
+        assert!(!fresh());
+        sender.send_replace(Some(SourceHealthSample {
+            health: SourceHealth {
+                ready: true,
+                observed_slot: 67,
+            },
+            ..sample
+        }));
+        assert!(!fresh());
+        sender.send_replace(Some(SourceHealthSample {
+            health: SourceHealth {
+                ready: false,
+                observed_slot: 100,
+            },
+            ..sample
+        }));
+        assert!(!fresh());
+        sender.send_replace(Some(sample));
+        let stale_blockhash = BlockhashSnapshot {
+            fetched_at: Instant::now() - Duration::from_secs(6),
+            ..blockhash.clone()
+        };
+        assert!(!source_is_fresh(
+            &receiver,
+            policy,
+            &stale_blockhash,
+            Duration::from_secs(5)
+        ));
+        assert!(fresh());
+    }
+
+    #[tokio::test]
+    async fn material_readiness_drops_unhealthy_trigger_and_accepts_a_new_live_one() {
+        use arb_contracts::{SourceFreshnessPolicy, SourceHealth, SourceHealthSample};
+        let policy = SourceFreshnessPolicy::default();
+        let (_blockhash_sender, blockhash_receiver) = watch::channel(BlockhashSnapshot {
+            blockhash: Hash::default(),
+            context_slot: 100,
+            last_valid_block_height: 200,
+            fetched_at: Instant::now(),
+        });
+        let (health_sender, health_receiver) = watch::channel(None);
+        let queue = TriggerQueue::new(2);
+        // No signer, account file, or network request is needed to test this boundary.
+        let rpc =
+            RpcTransport::new("http://127.0.0.1:9".to_owned(), Duration::from_secs(1)).unwrap();
+        let (mut ready, _task) = spawn_material_readiness_worker(
+            MaterialAccountReadiness::CheckOnly { skip: true },
+            rpc,
+            solana_pubkey::Pubkey::new_from_array([1; 32]),
+            blockhash_receiver,
+            health_receiver,
+            policy,
+            Duration::from_secs(5),
+            queue.clone(),
+            Duration::from_secs(10),
+            MonitorClient::disabled(),
+            None,
+        );
+        queue.push(trigger(unix_ms().unwrap(), 132)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), ready.recv())
+                .await
+                .is_err()
+        );
+        health_sender.send_replace(Some(SourceHealthSample {
+            health: SourceHealth {
+                ready: true,
+                observed_slot: 100,
+            },
+            received_at: std::time::Instant::now(),
+        }));
+        let mut new_trigger = trigger(unix_ms().unwrap(), 132);
+        new_trigger.trigger_id = TriggerId([5; 32]);
+        queue.push(new_trigger.clone()).await;
+        let accepted = tokio::time::timeout(Duration::from_secs(1), ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.trigger_id, new_trigger.trigger_id);
     }
 
     #[test]

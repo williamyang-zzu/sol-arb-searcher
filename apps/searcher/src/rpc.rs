@@ -855,6 +855,23 @@ impl RpcReconciler {
         Ok((context_slot, snapshots))
     }
 
+    /// Reads the processed head through the ordinary RPC, not the snapshot endpoint.
+    ///
+    /// # Errors
+    /// Returns a sanitized transport/protocol error for an unavailable head.
+    pub async fn live_slot(&self) -> Result<u64> {
+        self.call_with_client(
+            &self.client,
+            &self.endpoint,
+            "getSlot",
+            json!([{"commitment":"processed"}]),
+        )
+        .await?
+        .as_u64()
+        .filter(|slot| *slot > 0)
+        .ok_or_else(|| anyhow!("getSlot response is not a positive slot"))
+    }
+
     async fn snapshot_slot(&self) -> Result<u64> {
         self.call_with_client(
             &self.snapshot_client,

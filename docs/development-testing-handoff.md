@@ -202,6 +202,22 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
   Searcher mark Synced, restart live metrics and publish. With a complete
   in-process directory baseline, that same consumer fence authorizes the runtime
   Replay cursor. See ADR-067.
+- Live readiness is a second gate, not the Synced marker (ADR-074). Searcher
+  probes ordinary `SEARCHER_RPC_URL` in a bounded background task and requires
+  recent advancing FIFO consumer progress near that RPC head. Candidate Feed
+  schema 4 carries periodic full-state source-health leases. Executor requires
+  a locally unexpired ready lease plus fresh blockhash/head proximity before
+  Material preparation/activation and every send; legacy sends are also gated.
+  Source/IPC stalls pause new work, discard pending activation and preserve an
+  active Burst's original deadline/count. No catch-up sends or automatic restart
+  of an expired session. Rebuild and restart both binaries together. No Program
+  upgrade, IDL/pin change or new transaction envelope is involved.
+  Operational settings: `SOURCE_FRESHNESS_MAX_LAG_SLOTS` and
+  `SOURCE_FRESHNESS_MAX_AGE_MS`; these do not replace the separate event-age,
+  ingest-lag, route-TTL and blockhash-age guards. Diagnose readiness with
+  `searcher source freshness changed` (`ready`, `reason`, consumer/RPC slots)
+  and Monitor's `source-not-fresh*` expired/skipped records. Do not treat a
+  snapshot's synchronized log alone as permission to start real trading.
 - The pinned provider slicing implementation skips a slice whose end exceeds
   account length; it does not clamp it. A contiguous, layout-derived staircase
   preserves small directory/Pool prefixes and bounds large support payloads.

@@ -21,6 +21,8 @@ message CandidateEnvelope {
     CandidateBatch set_candidates = 7;
   }
   reserved 4;
+  bool source_ready = 8;
+  uint64 source_slot = 9;
 }
 
 message CandidateBatch {

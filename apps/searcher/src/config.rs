@@ -65,6 +65,7 @@ impl fmt::Debug for SecretString {
 
 #[derive(Clone)]
 pub struct SearcherConfig {
+    pub source_freshness: arb_contracts::SourceFreshnessPolicy,
     pub rpc_url: String,
     pub snapshot_rpc_url: String,
     pub snapshot_rpc_mode: SnapshotRpcMode,
@@ -114,6 +115,14 @@ impl SearcherConfig {
     /// or violates a feed/timing/ranking invariant.
     #[allow(clippy::too_many_lines)] // Keep cross-field startup validation in one auditable path.
     pub fn from_env() -> Result<Self> {
+        let source_freshness = arb_contracts::SourceFreshnessPolicy {
+            max_lag_slots: parse("SOURCE_FRESHNESS_MAX_LAG_SLOTS", "32")?,
+            max_age: Duration::from_millis(parse("SOURCE_FRESHNESS_MAX_AGE_MS", "5000")?),
+        };
+        if source_freshness.max_lag_slots == 0 || source_freshness.max_age < Duration::from_secs(2)
+        {
+            bail!("source freshness requires positive slot lag and max age >= 2000ms");
+        }
         let rpc_url = required("SEARCHER_RPC_URL")?;
         let snapshot_rpc_url = env::var("SEARCHER_SNAPSHOT_RPC_URL")
             .ok()
@@ -312,6 +321,7 @@ impl SearcherConfig {
             SelectionMode::HistoricalSpam => parse("SEARCHER_MIN_PUMP_SWAP_QUOTE_LAMPORTS", "0")?,
         };
         Ok(Self {
+            source_freshness,
             rpc_url,
             snapshot_rpc_url,
             snapshot_rpc_mode,

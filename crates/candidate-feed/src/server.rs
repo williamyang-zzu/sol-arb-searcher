@@ -70,6 +70,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION,
             stream_epoch: 7,
             sequence: 3,
+            source_health: arb_contracts::SourceHealth::default(),
             payload: FeedPayload::Clear,
         };
         let (_sender, receiver) = watch::channel(envelope);
@@ -95,6 +96,18 @@ mod tests {
             .into_inner();
         let message = stream.message().await.unwrap().unwrap();
         assert!(matches!(message.payload, Some(Payload::ClearCandidate(_))));
+        assert!(!message.source_ready);
+        assert_eq!(
+            client
+                .subscribe(SubscribeRequest {
+                    supported_schema_version: 3,
+                    execution_profile_id: 9,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
         server.abort();
     }
 }

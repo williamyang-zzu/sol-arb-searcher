@@ -82,6 +82,10 @@ pub struct BurstController {
 }
 
 impl BurstController {
+    /// Stop queued activations on lost live evidence; preserve the active deadline.
+    pub fn discard_pending(&mut self) {
+        self.pending = None;
+    }
     #[must_use]
     pub fn new(policy: BurstPolicy, interval: Duration) -> Self {
         Self {
@@ -439,6 +443,42 @@ mod tests {
             activation_max_age: Duration::from_secs(2),
             preempt_price_move_margin_bps: 200,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn freshness_pause_drops_pending_without_restarting_active_lifetime() {
+        let mut controller = BurstController::new(policy(), Duration::from_millis(200));
+        let start = Instant::now();
+        controller.offer_ready(trigger(1, 1, 800, 50_000_000, 1000), start, 1000, 100);
+        let original_deadline = controller.active.as_ref().unwrap().deadline;
+        controller.offer_ready(trigger(2, 2, 1200, 50_000_000, 1001), start, 1001, 100);
+        controller.discard_pending();
+        assert!(controller.pending.is_none());
+        // A skipped send is not a submission, and the original session survives.
+        assert!(matches!(
+            controller.poll(start, 1001, 100),
+            BurstAction::Send { .. }
+        ));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(
+            controller.poll(Instant::now(), 3000, 100),
+            BurstAction::Send { .. }
+        ));
+        assert_eq!(controller.active_id(), Some(TriggerId([1; 32])));
+        assert_eq!(controller.active.as_ref().unwrap().submitted_count, 0);
+        assert_eq!(
+            controller.active.as_ref().unwrap().deadline,
+            original_deadline
+        );
+        tokio::time::sleep_until(original_deadline).await;
+        assert!(matches!(
+            controller.poll(Instant::now(), 21000, 100),
+            BurstAction::Ended {
+                reason: BurstEndReason::Timeout,
+                ..
+            }
+        ));
+        assert!(controller.active_id().is_none());
     }
 
     #[tokio::test(start_paused = true)]

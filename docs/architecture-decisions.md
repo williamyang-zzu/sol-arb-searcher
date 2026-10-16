@@ -1860,6 +1860,62 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   unchanged. No real endpoint, wallet, operator configuration or live process
   was used or changed. Actual provider 429 reduction remains unverified.
 
+## ADR-074: Require live-source evidence independently of snapshot consistency
+
+- Status: accepted (2026-10-16).
+- Problem: crossing a snapshot's FIFO fence establishes consistency at that
+  fence, not proximity to the current chain head. A Synced registry can still
+  be far behind; route TTL and fresh recent blockhash alone do not prove that
+  its triggering data is live.
+- Decision: retain ADR-067's account-consumer/Replay fences unchanged. Separately
+  compare strictly advancing current-connection FIFO consumer progress with a
+  recent `getSlot(processed)` sample from `SEARCHER_RPC_URL`. Probe in a bounded
+  side task, one request at a time, with at most a two-second request timeout;
+  never use the snapshot endpoint, registry materialization slot or source's
+  ahead-of-consumer slot watch as liveness evidence. Timestamp RPC evidence at
+  request start. Missing, failed, stale or excessively lagging evidence blocks
+  new Material admission, materialization scheduling and Trigger publication.
+- Lease: Candidate Feed schema **4** adds source-ready and FIFO-source-slot
+  metadata. Publish a full latest Set/Clear approximately once per second and
+  immediately on ready/unready transitions; a lease refresh must not replace
+  the full reconnect snapshot with a standalone heartbeat. Clear visible routes
+  on degradation and discard pending activations, retaining only bounded cached
+  execution contexts for possible refresh. Trigger schema 2, Monitor schema 4
+  and the on-chain request/Program remain unchanged. Upgrade Searcher and
+  Executor together; old Candidate Feed schemas are rejected.
+- Executor: locally timestamp only accepted, non-replayed envelopes. Disconnect,
+  invalid schema/data, unavailable evidence, lease expiry, excessive distance
+  from its ordinary-RPC blockhash context, or an expired blockhash fails closed.
+  Check before Material account preparation, before activation, and every send;
+  legacy continuous/Smoke paths use the same send guard. No per-attempt RPC is
+  added. An unhealthy active Burst skips future attempts and discards pending
+  activation; it retains its original deadline/count and cannot accumulate
+  catch-up credit. Already-started preparation/submission and outcome collection
+  are not cancelled. Recovery within the original Burst deadline may resume it.
+- Configuration: shared operational `SOURCE_FRESHNESS_MAX_LAG_SLOTS` and
+  `SOURCE_FRESHNESS_MAX_AGE_MS` (see `.env.example`); independent of event age,
+  route coverage TTL, opportunity criteria, fee policy and submission cadence.
+  This safety guard does not repair or diagnose the underlying ingestion lag,
+  authenticate a remote feed, or independently prove a provider's own RPC head
+  is correct. Health diagnostics contain only classifications/slots, not URLs.
+- Verification: deterministic boundary/lease tests, duplicate-frame and legacy
+  schema rejection over loopback, full-state health refresh/revocation,
+  Burst deadline/count preservation, and the actual Searcher process against
+  separate loopback snapshot/head RPCs (Synced while 1,490 slots behind,
+  catch-up, stalled consumer, then unchanged cached Replay).
+- Acceptance (2026-10-16): 326 normal workspace tests passed, including the
+  unchanged strict 4,000-attempt Monitor gate and existing Sender pacing cases.
+  Seven new tests cover health boundaries, full-state lease preservation,
+  duplicate-frame lease expiry/schema rejection, pre-readiness and per-send
+  fail-closed decisions, and unchanged Burst lifetime/count. The real-process
+  recovery test additionally verifies Synced-versus-live separation, consumer
+  stall revocation and cached Replay without a new directory scan. Strict
+  all-target Clippy, formatting, fresh workspace binary builds and whitespace
+  checks passed. Three gated Surfpool tests remain unrun: no Program, account
+  order, instruction or transaction envelope change. No operator `.env`, wallet
+  or real endpoint was used; no mainnet services/trades were started. The
+  underlying provider/network/consumer lag cause remains a separate diagnosis.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

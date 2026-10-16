@@ -23,6 +23,7 @@ use sol_arb_searcher::{
     candidate::RankedCandidateSet,
     checkpoint::{CheckpointData, CheckpointHandle, CheckpointLoad, CheckpointStore},
     config::{IngestionTransport, SearcherConfig},
+    freshness::{spawn_head_probe, StreamFreshness, HEALTH_INTERVAL},
     ingestion::{
         ChainEvent, RealtimeSource, ResumeRequest, StartupMode, SubscriptionPlan, WssRealtimeSource,
     },
@@ -644,6 +645,11 @@ async fn main() -> Result<()> {
         config.snapshot_rpc_mode,
         config.snapshot_page_size,
     )?;
+    let mut head_receiver = spawn_head_probe(reconciler.clone(), config.source_freshness.max_age);
+    let mut stream_freshness = StreamFreshness::default();
+    let mut last_health_publish = None::<Instant>;
+    let mut last_health_ready = false;
+    let mut last_health_reason = "starting";
     let (sender, mut receiver) = mpsc::channel(config.event_channel_capacity);
     let (swap_sender, mut swap_receiver) = mpsc::channel(config.swap_event_channel_capacity);
     let (runtime_cursor_sender, runtime_cursor_receiver) =
@@ -823,10 +829,12 @@ async fn main() -> Result<()> {
                 }
                 if accept_swap_metrics && registry.health() == RegistryHealth::Synced
                     && *source_ready_receiver.borrow()
+                    && stream_freshness.evaluate(config.source_freshness, true, *head_receiver.borrow(), Instant::now()).0.ready
                     && (config.ingestion_transport != IngestionTransport::Yellowstone
                         || *connection_epoch_receiver.borrow() == source_connection_id)
                 {
-                    let live_head_slot = (*slot_receiver.borrow()).max(registry.latest_slot());
+                    let live_head_slot = head_receiver.borrow().map_or(0, |head| head.health.observed_slot)
+                        .max(*slot_receiver.borrow());
                     registry.observe_slot(live_head_slot);
                     registry.observe_slot(swap.slot());
                     let material_observation = swap.clone();
@@ -990,6 +998,9 @@ async fn main() -> Result<()> {
                 emit_diagnostics = true;
                 dirty_candidates.merge(DirtyImpact::All);
             }
+            changed = head_receiver.changed() => {
+                if changed.is_err() { anyhow::bail!("source head probe stopped"); }
+            }
             changed = slot_receiver.changed() => {
                 if changed.is_err() {
                     break;
@@ -1002,6 +1013,8 @@ async fn main() -> Result<()> {
                 }
                 let source_ready = *source_ready_receiver.borrow_and_update();
                 if !source_ready {
+                    publisher.refresh_health(arb_contracts::SourceHealth::default());
+                    stream_freshness.reset();
                     accept_swap_metrics = false;
                     registry.reset_rolling_metrics(Instant::now());
                     ingestion_diagnostics.reset_swap_funnel();
@@ -1317,6 +1330,8 @@ async fn main() -> Result<()> {
                         let is_initial = source_connection_id == 0;
                         source_connection_id = connection_id;
                         consumer_progress.begin_connection(connection_id);
+                        stream_freshness.reset();
+                        publisher.refresh_health(arb_contracts::SourceHealth::default());
                         if is_initial { continue; }
                         pending_sync_slot = None;
                         while swap_receiver.try_recv().is_ok() {}
@@ -1351,6 +1366,11 @@ async fn main() -> Result<()> {
                     }
                     ChainEvent::AppliedSlotFence { connection_id, completed_slot } => {
                         consumer_progress.observe(connection_id, completed_slot);
+                        if connection_id == source_connection_id
+                            && *connection_epoch_receiver.borrow() == connection_id
+                        {
+                            stream_freshness.observe(completed_slot, Instant::now());
+                        }
                         if connection_id == source_connection_id
                             && *connection_epoch_receiver.borrow() == connection_id
                             && registry.health() == RegistryHealth::Synced
@@ -1648,6 +1668,38 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        let consistent = registry.health() == RegistryHealth::Synced
+            && *source_ready_receiver.borrow()
+            && (config.ingestion_transport != IngestionTransport::Yellowstone
+                || *connection_epoch_receiver.borrow() == source_connection_id);
+        let (source_health, freshness_reason) = stream_freshness.evaluate(
+            config.source_freshness,
+            consistent,
+            *head_receiver.borrow(),
+            Instant::now(),
+        );
+        if source_health.ready != last_health_ready || freshness_reason != last_health_reason {
+            tracing::info!(
+                ready = source_health.ready,
+                reason = freshness_reason,
+                consumer_slot = source_health.observed_slot,
+                rpc_head_slot = head_receiver.borrow().map(|head| head.health.observed_slot),
+                "searcher source freshness changed"
+            );
+            if !source_health.ready {
+                // Never resurrect a queued event after loss of live evidence.
+                // Context caches/leases remain bounded and can be refreshed on recovery.
+                material_runtime.pending.clear();
+            }
+            last_health_reason = freshness_reason;
+        }
+        if source_health.ready != last_health_ready
+            || last_health_publish.is_none_or(|at| at.elapsed() >= HEALTH_INTERVAL)
+        {
+            publisher.refresh_health(source_health);
+            last_health_publish = Some(Instant::now());
+        }
+        last_health_ready = source_health.ready;
         if emit_diagnostics {
             tracing::info!(
                 connection_id = source_connection_id,
@@ -1672,6 +1724,7 @@ async fn main() -> Result<()> {
                 || !material_runtime.context_leases.is_empty());
         if evaluation_due
             && (dirty_candidates.is_dirty() || material_preparation_due)
+            && source_health.ready
             && registry.health() == RegistryHealth::Synced
             && *source_ready_receiver.borrow()
             && (config.ingestion_transport != IngestionTransport::Yellowstone
@@ -1694,11 +1747,7 @@ async fn main() -> Result<()> {
                 },
             );
         }
-        if config.selection_mode == SelectionMode::MaterialEvent
-            && (!*source_ready_receiver.borrow()
-                || (config.ingestion_transport == IngestionTransport::Yellowstone
-                    && *connection_epoch_receiver.borrow() != source_connection_id))
-        {
+        if !source_health.ready {
             publisher.clear();
             continue;
         }
