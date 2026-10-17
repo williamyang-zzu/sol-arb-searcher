@@ -280,6 +280,18 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
   wholly covered by the default bitmap and contains no initialized BinArray;
   a Pump-anchored scope may then fall back to another compatible Pair. Coverage
   planning repeats the check after optional bitmap-extension hydration.
+- ADR-076 adds an event-specific output-presence preflight before Material
+  activation publication. Only on-demand preferred/fallback pools read full
+  BinArrays; Pair and Bin contents share one small RPC response. Both bounded
+  directions definitely empty rejects that event; one non-empty direction
+  remains eligible without an amount/profit quote. Missing/malformed state is
+  not classified as empty. Pump-anchored fallback retains the same mint/Pump;
+  Meteora-triggered events retain their exact Pair. A later independent event
+  receives a fresh check, with no mint cooldown/blacklist. Background context
+  revisions, legacy compatibility and activated Burst lifecycle/feedback keep
+  their existing behavior. An old cached route cannot authorize an unchecked
+  new activation. See the loopback acceptance test:
+  `cargo test --locked -p sol-arb-searcher --test materialization_liquidity`.
 - Searcher plans BinArray **account coverage**, not an off-chain DLMM quote. It
   supplies a conservative bidirectional/drift-aware superset so the Program can
   use current execution-time state.

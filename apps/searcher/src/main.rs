@@ -105,11 +105,25 @@ struct MaterialDiagnostics {
     published: u64,
     no_subscriber: u64,
     expired_pending: u64,
+    empty_window_events_rejected: u64,
 }
 
 struct PendingMaterialEvent {
     selection: MaterialRouteSelection,
     signal: MaterialSignal,
+}
+
+fn event_window_checked(
+    checked: &BTreeMap<MaterializationScope, TriggerId>,
+    pending: &PendingMaterialEvent,
+) -> bool {
+    checked.get(&pending.selection.scope) == Some(&pending.signal.trigger_id)
+}
+
+fn empty_window_rejection_payload(signal: &MaterialSignal) -> MonitorEventPayload {
+    let mut payload = material_event_monitor_payload(signal, MonitorStage::AccountReadinessFailed);
+    payload.normalized_error = Some("empty-reachable-bin-window".to_owned());
+    payload
 }
 
 struct MaterialContextLease {
@@ -136,6 +150,20 @@ struct MaterialRuntime {
 }
 
 impl MaterialRuntime {
+    fn reject_empty_window_event(&mut self, trigger_id: TriggerId) {
+        self.pending.retain(|pending| {
+            if pending.signal.trigger_id != trigger_id {
+                return true;
+            }
+            let payload = empty_window_rejection_payload(&pending.signal);
+            let _ = self.monitor.try_emit(payload);
+            self.diagnostics.empty_window_events_rejected = self
+                .diagnostics
+                .empty_window_events_rejected
+                .saturating_add(1);
+            false
+        });
+    }
     fn new(sender: broadcast::Sender<TriggerEnvelope>, epoch: u64, capacity: usize) -> Self {
         Self {
             detector: MaterialEventDetector::default(),
@@ -497,6 +525,7 @@ type MaterializationMessage = (
     MaterializationScope,
     u64,
     u64,
+    Option<TriggerId>,
     Result<MaterializationOutcome, MaterializationFailureClass>,
 );
 
@@ -533,6 +562,7 @@ struct CachedRoute {
 
 #[derive(Default)]
 struct MaterializationState {
+    checked_triggers: BTreeMap<MaterializationScope, TriggerId>,
     desired: BTreeSet<MaterializationScope>,
     generations: HashMap<MaterializationScope, u64>,
     in_flight: BTreeSet<MaterializationScope>,
@@ -551,6 +581,7 @@ impl MaterializationState {
     fn invalidate_removed(&mut self, desired: &BTreeSet<MaterializationScope>) {
         let removed: Vec<_> = self.desired.difference(desired).copied().collect();
         for scope in removed {
+            self.checked_triggers.remove(&scope);
             self.next_generation(scope);
             self.in_flight.remove(&scope);
             self.materialized_at.remove(&scope);
@@ -572,6 +603,7 @@ impl MaterializationState {
             .copied()
             .collect();
         for scope in keys {
+            self.checked_triggers.remove(&scope);
             self.next_generation(scope);
             self.in_flight.remove(&scope);
             self.materialized_at.remove(&scope);
@@ -1043,7 +1075,7 @@ async fn main() -> Result<()> {
                 }
             }
             materialization = materialization_receiver.recv() => {
-                let Some((scope, generation, latency_ms, result)) = materialization else {
+                let Some((scope, generation, latency_ms, checked_trigger, result)) = materialization else {
                     break;
                 };
                 materialization_state.in_flight.remove(&scope);
@@ -1073,6 +1105,9 @@ async fn main() -> Result<()> {
                         let now = Instant::now();
                         let cached_route = outcome.route.clone();
                         if registry.apply_materialized_route(outcome.route) {
+                            if let Some(trigger_id) = checked_trigger {
+                                materialization_state.checked_triggers.insert(scope, trigger_id);
+                            }
                             materialization_state.materialized_at.insert(scope, now);
                             materialization_state.retry_after.remove(&scope);
                             materialization_state.cache.insert(scope, CachedRoute {
@@ -1087,6 +1122,7 @@ async fn main() -> Result<()> {
                             dirty_candidates.merge(DirtyImpact::Target(scope.target_mint()));
                             tracing::info!(
                                 empty_reserve_pools_filtered = outcome.diagnostics.empty_reserve_pairs,
+                                empty_quote_window_pools_filtered = outcome.diagnostics.empty_quote_window_pairs,
                                 incompatible_pools = outcome.diagnostics.incompatible_pairs,
                                 "warm route materialized"
                             );
@@ -1100,11 +1136,25 @@ async fn main() -> Result<()> {
                             .entry(class)
                             .or_default();
                         *class_count = class_count.saturating_add(1);
-                        registry.evict_materialized_target(scope.target_mint());
-                        materialization_state.retry_after.insert(
-                            scope,
-                            Instant::now() + Duration::from_secs(1),
-                        );
+                        if let Some(trigger_id) = checked_trigger.filter(|_| class == MaterializationFailureClass::AllMeteoraPoolsHaveEmptyQuoteWindow) {
+                            // Reject only the event that requested this check. A
+                            // newer event queued while RPC was in flight survives.
+                            material_runtime.reject_empty_window_event(trigger_id);
+                            materialization_state.checked_triggers.remove(&scope);
+                            materialization_state.cache.remove(&scope);
+                            materialization_state.retry_after.remove(&scope);
+                            // Admission failure does not add a new pause/end rule
+                            // to an already activated context lease/Burst.
+                            if !material_runtime.context_leases.values().any(|lease| lease.scope == scope) {
+                                registry.evict_materialized_target(scope.target_mint());
+                            }
+                        } else {
+                            registry.evict_materialized_target(scope.target_mint());
+                            materialization_state.retry_after.insert(
+                                scope,
+                                Instant::now() + Duration::from_secs(1),
+                            );
+                        }
                         dirty_candidates.merge(DirtyImpact::Target(scope.target_mint()));
                         if *class_count == 1 {
                             tracing::warn!(
@@ -1734,6 +1784,16 @@ async fn main() -> Result<()> {
         {
             let pinned_scopes = material_runtime.pinned_scopes();
             let minimum_context_slots = material_runtime.minimum_context_slots();
+            let pending_triggers = material_runtime
+                .pending
+                .iter()
+                .map(|pending| (pending.selection.scope, pending.signal.trigger_id))
+                .collect();
+            let context_routes = material_runtime
+                .context_leases
+                .values()
+                .map(|lease| (lease.scope, lease.candidate.key))
+                .collect();
             reconcile_materializations(
                 &mut registry,
                 &mut materialization_state,
@@ -1744,6 +1804,8 @@ async fn main() -> Result<()> {
                     semaphore: &materialization_semaphore,
                     pinned_scopes: &pinned_scopes,
                     minimum_context_slots: &minimum_context_slots,
+                    pending_triggers: &pending_triggers,
+                    context_routes: &context_routes,
                 },
             );
         }
@@ -1757,7 +1819,13 @@ async fn main() -> Result<()> {
                 || *connection_epoch_receiver.borrow() == source_connection_id)
         {
             let now_unix_ms = unix_ms()?;
-            publish_ready_material_triggers(&registry, &config, &mut material_runtime, now_unix_ms);
+            publish_ready_material_triggers(
+                &registry,
+                &config,
+                &mut material_runtime,
+                &materialization_state.checked_triggers,
+                now_unix_ms,
+            );
             publish_material_contexts(
                 &registry,
                 &config,
@@ -1784,10 +1852,12 @@ async fn main() -> Result<()> {
                     material_events_coalesced = material_runtime.diagnostics.coalesced,
                     cross_venue_rejected = material_runtime.diagnostics.cross_venue_rejected,
                     triggers_published = material_runtime.diagnostics.published,
+                    empty_window_events_rejected = material_runtime.diagnostics.empty_window_events_rejected,
                     trigger_no_subscriber = material_runtime.diagnostics.no_subscriber,
                     materialization_attempts = materialization_diagnostics.attempts,
                     materialization_successes = materialization_diagnostics.successes,
                     materialization_failures = materialization_diagnostics.failures,
+                    materialization_failures_by_class = ?materialization_diagnostics.failures_by_class,
                     materialization_average_latency_ms =
                         materialization_diagnostics.average_latency_ms(),
                     materialization_max_latency_ms = materialization_diagnostics.max_latency_ms,
@@ -1984,6 +2054,8 @@ struct MaterializationReconcileContext<'a> {
     semaphore: &'a Arc<Semaphore>,
     pinned_scopes: &'a BTreeSet<MaterializationScope>,
     minimum_context_slots: &'a BTreeMap<MaterializationScope, u64>,
+    pending_triggers: &'a BTreeMap<MaterializationScope, TriggerId>,
+    context_routes: &'a BTreeMap<MaterializationScope, CandidateKey>,
 }
 
 fn reconcile_materializations(
@@ -2059,6 +2131,9 @@ fn reconcile_materialization_scope(
     now: Instant,
     scope: MaterializationScope,
 ) {
+    let checked_trigger = context.pending_triggers.get(&scope).copied();
+    let admission_due =
+        checked_trigger.is_some_and(|id| state.checked_triggers.get(&scope) != Some(&id));
     if state.in_flight.contains(&scope)
         || state
             .retry_after
@@ -2076,7 +2151,8 @@ fn reconcile_materialization_scope(
                     .candidate_for_scope(scope)
                     .is_none_or(|context| context.source_slot < *minimum_slot)
             });
-    let refresh_due = context_is_too_old
+    let refresh_due = admission_due
+        || context_is_too_old
         || state
             .materialized_at
             .get(&scope)
@@ -2087,7 +2163,7 @@ fn reconcile_materialization_scope(
     if !refresh_due {
         return;
     }
-    if !registry.is_materialized_scope(scope) {
+    if !admission_due && !registry.is_materialized_scope(scope) {
         if let Some(cached) = state.cache.get(&scope) {
             let slot_is_fresh = cached
                 .route
@@ -2104,12 +2180,21 @@ fn reconcile_materialization_scope(
             }
         }
     }
-    let Some(request) = registry.materialization_request(scope) else {
+    let Some(mut request) = registry.materialization_request(scope) else {
         state
             .retry_after
             .insert(scope, now + Duration::from_secs(1));
         return;
     };
+    if !admission_due && context.config.selection_mode == SelectionMode::MaterialEvent {
+        if let Some(key) = context.context_routes.get(&scope).copied().or_else(|| {
+            registry
+                .candidate_for_scope(scope)
+                .map(|current| current.key)
+        }) {
+            request.retain_context_pair(key);
+        }
+    }
     let generation = state.next_generation(scope);
     state.in_flight.insert(scope);
     let reconciler = context.reconciler.clone();
@@ -2121,11 +2206,19 @@ fn reconcile_materialization_scope(
             return;
         };
         let started = Instant::now();
-        let result = materializer::materialize(&reconciler, &request, policy)
+        let result = materializer::materialize(&reconciler, &request, policy, admission_due)
             .await
             .map_err(|error| materializer::classify_failure(&error));
         let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        let _ = sender.send((scope, generation, latency_ms, result)).await;
+        let _ = sender
+            .send((
+                scope,
+                generation,
+                latency_ms,
+                checked_trigger.filter(|_| admission_due),
+                result,
+            ))
+            .await;
     });
 }
 
@@ -2134,6 +2227,7 @@ fn publish_ready_material_triggers(
     registry: &PoolRegistry,
     config: &SearcherConfig,
     runtime: &mut MaterialRuntime,
+    checked_triggers: &BTreeMap<MaterializationScope, TriggerId>,
     now_unix_ms: u64,
 ) {
     runtime.prune_pending(now_unix_ms, config.material_activation_max_age);
@@ -2143,6 +2237,10 @@ fn publish_ready_material_triggers(
     let current_slot = registry.latest_slot();
     let mut retained = VecDeque::with_capacity(runtime.pending.len());
     while let Some(mut pending) = runtime.pending.pop_front() {
+        if !event_window_checked(checked_triggers, &pending) {
+            retained.push_back(pending);
+            continue;
+        }
         let route_evaluation = registry.evaluate_material_route_for_event(
             pending.signal.target_mint,
             pending.signal.trigger_venue,
@@ -2158,6 +2256,10 @@ fn publish_ready_material_triggers(
             runtime.diagnostics.route_changed = runtime.diagnostics.route_changed.saturating_add(1);
         }
         pending.selection = current_selection;
+        if !event_window_checked(checked_triggers, &pending) {
+            retained.push_back(pending);
+            continue;
+        }
         let Some(context) = registry.candidate_for_scope(pending.selection.scope) else {
             retained.push_back(pending);
             continue;
@@ -2870,10 +2972,73 @@ mod tests {
         };
 
         runtime.retain_context_lease(selection, candidate, &signal, Duration::from_secs(60));
+        let mut later = signal.clone();
+        later.trigger_id = TriggerId([5; 32]);
+        runtime.enqueue(selection, later);
+        runtime.reject_empty_window_event(TriggerId([5; 32]));
+        assert!(runtime.pending.is_empty());
+        assert_eq!(
+            runtime.context_leases[&key.target_mint].expires_at_unix_ms,
+            61_000
+        );
         assert!(runtime.pinned_scopes().contains(&selection.scope));
         runtime.prune_context_leases(60_999);
         assert!(runtime.pinned_scopes().contains(&selection.scope));
         runtime.prune_context_leases(61_001);
         assert!(!runtime.pinned_scopes().contains(&selection.scope));
+    }
+
+    #[test]
+    fn empty_window_rejects_one_event_without_cooldown_or_rejecting_newer_work() {
+        let (sender, _) = broadcast::channel(4);
+        let mut runtime = MaterialRuntime::new(sender, 1, 2);
+        let key = CandidateKey {
+            target_mint: Address::new([1; 32]),
+            pump_pool: Address::new([2; 32]),
+            meteora_pool: Address::new([3; 32]),
+        };
+        let selection = MaterialRouteSelection {
+            key,
+            scope: MaterializationScope::Exact(key),
+        };
+        let mut signal = MaterialSignal {
+            trigger_id: TriggerId([1; 32]),
+            trigger_venue: TriggerVenue::Pump,
+            target_mint: key.target_mint,
+            trigger_pool: key.pump_pool,
+            trigger_slot: 100,
+            observed_at: Instant::now(),
+            observed_at_unix_ms: 1000,
+            trigger_signature: "event-one".to_owned(),
+            trigger_trade_quote_lamports: 1,
+            trigger_trade_side: MaterialTradeSide::Buy,
+            price_move_bps: 1,
+        };
+        runtime.enqueue(selection, signal.clone());
+        let event = arb_contracts::MonitorEvent {
+            schema_version: arb_contracts::CURRENT_MONITOR_SCHEMA_VERSION,
+            producer: MonitorProducer::Searcher,
+            boot_id: [1; 16],
+            sequence: 1,
+            observed_at_unix_ms: 1000,
+            payload: empty_window_rejection_payload(&signal),
+        };
+        assert!(event.validate().is_ok());
+        let mut checked = BTreeMap::new();
+        assert!(!event_window_checked(&checked, &runtime.pending[0]));
+        checked.insert(selection.scope, signal.trigger_id);
+        assert!(event_window_checked(&checked, &runtime.pending[0]));
+        runtime.reject_empty_window_event(signal.trigger_id);
+        runtime.enqueue(selection, signal.clone());
+        assert!(runtime.pending.is_empty()); // same event stays deduplicated
+        signal.trigger_id = TriggerId([2; 32]);
+        signal.trigger_slot += 1;
+        runtime.enqueue(selection, signal.clone());
+        assert_eq!(runtime.pending.len(), 1); // new event, same mint: no cooldown
+        assert!(!event_window_checked(&checked, &runtime.pending[0]));
+        runtime.reject_empty_window_event(TriggerId([1; 32])); // late result of older RPC
+        assert_eq!(runtime.pending.len(), 1);
+        assert_eq!(runtime.pending[0].signal.trigger_id, signal.trigger_id);
+        assert_eq!(runtime.diagnostics.empty_window_events_rejected, 1);
     }
 }

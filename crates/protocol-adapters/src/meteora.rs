@@ -1,6 +1,6 @@
 //! Meteora DLMM account decoding and public protocol interpretation.
 
-use std::str::FromStr;
+use std::{collections::BTreeMap, str::FromStr};
 
 use arb_contracts::Address;
 use solana_pubkey::Pubkey;
@@ -20,6 +20,8 @@ pub const SWAP2_EVENT_LEN: usize = 155;
 pub const LB_PAIR_PREFIX_LEN: usize = 712;
 pub const LB_PAIR_DIRECTORY_PREFIX_LEN: usize = LB_PAIR_TOKEN_Y_OFFSET + 32;
 pub const BIN_ARRAY_PREFIX_LEN: usize = 56;
+/// Pinned full `BinArray` layout; only on-demand liquidity preflight needs it.
+pub const BIN_ARRAY_ACCOUNT_LEN: usize = BIN_ARRAY_PREFIX_LEN + 70 * 144;
 pub const BITMAP_EXTENSION_PREFIX_LEN: usize = 1_576;
 pub const SUPPORT_ACCOUNT_PREFIX_LEN: usize = BITMAP_EXTENSION_PREFIX_LEN;
 pub const BINS_PER_ARRAY: i32 = 70;
@@ -371,6 +373,110 @@ pub fn parse_bin_array(account: &AccountSnapshot) -> Result<BinArraySnapshot, Me
     })
 }
 
+/// Output-asset presence, not a quote, fill guarantee or profitability estimate.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WindowLiquidity {
+    pub swap_for_y: bool,
+    pub swap_for_x: bool,
+}
+
+impl WindowLiquidity {
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        !self.swap_for_y && !self.swap_for_x
+    }
+}
+
+/// Checks directional output assets in a caller-bounded current-active window.
+/// Empty/uninitialized bins consume visits, matching the pinned Executor. Only
+/// the currently initialized arrays are consulted. Unsupported limit orders
+/// and orders on the wrong output side do not make a direction non-empty.
+///
+/// # Errors
+///
+/// Missing, truncated, mismatched or unsupported state is an error, never proof
+/// of an empty window. Positive output assets are conservative evidence only:
+/// this deliberately does not evaluate prices, fees, input sizes or rounding.
+pub fn current_window_liquidity(
+    pair_account: &AccountSnapshot,
+    accounts: &[AccountSnapshot],
+    bitmap_extension: Option<&BitmapExtensionSnapshot>,
+    visited_bins_per_direction: u32,
+) -> Result<WindowLiquidity, MeteoraDecodeError> {
+    if visited_bins_per_direction == 0 {
+        return Err(MeteoraDecodeError::InvalidLiquidityState);
+    }
+    let pair = parse_pair(pair_account)?;
+    let mut arrays = BTreeMap::new();
+    for account in accounts {
+        if account.data.get(..8) != Some(BIN_ARRAY_DISCRIMINATOR.as_slice()) {
+            continue;
+        }
+        let array = parse_bin_array(account)?;
+        if array.lb_pair != pair.address
+            || array.address != bin_array_address(pair.address, array.index)
+            || arrays.insert(array.index, account).is_some()
+        {
+            return Err(MeteoraDecodeError::InvalidLiquidityState);
+        }
+    }
+    let supports_orders = match pair_account.data.get(8 + 27).copied() {
+        Some(2) => true,
+        Some(1) => false,
+        Some(0) => {
+            read_address(&pair_account.data, 8 + 256)? == Address::new([0; 32])
+                && read_address(&pair_account.data, 8 + 400)? == Address::new([0; 32])
+        }
+        _ => return Err(MeteoraDecodeError::InvalidLiquidityState),
+    };
+    let mut result = WindowLiquidity::default();
+    for swap_for_y in [true, false] {
+        let mut bin_id = pair.active_id;
+        for _ in 0..visited_bins_per_direction {
+            let index = bin_array_index(bin_id);
+            let initialized = if (-512..=511).contains(&index) {
+                default_bitmap_contains(&pair.bitmap, index)
+            } else {
+                let bitmap = bitmap_extension
+                    .filter(|bitmap| bitmap.lb_pair == pair.address)
+                    .ok_or(MeteoraDecodeError::InvalidLiquidityState)?;
+                extension_bitmap_contains(bitmap, index)
+            };
+            if initialized {
+                let account = arrays
+                    .get(&index)
+                    .ok_or(MeteoraDecodeError::InvalidLiquidityState)?;
+                if account.data.len() < BIN_ARRAY_ACCOUNT_LEN {
+                    return Err(MeteoraDecodeError::DataTooShort);
+                }
+                let offset = usize::try_from(i64::from(bin_id).rem_euclid(70))
+                    .map_err(|_| MeteoraDecodeError::ArithmeticOverflow)?;
+                let base = BIN_ARRAY_PREFIX_LEN + offset * 144;
+                let mm_out = read_u64(&account.data, base + if swap_for_y { 8 } else { 0 })?;
+                let ask_side = account.data[base + 140] != 0;
+                let order_side_matches = swap_for_y != ask_side;
+                let has_order = supports_orders
+                    && order_side_matches
+                    && (read_u64(&account.data, base + 112)? > 0
+                        || read_u64(&account.data, base + 128)? > 0);
+                if mm_out > 0 || has_order {
+                    if swap_for_y {
+                        result.swap_for_y = true;
+                    } else {
+                        result.swap_for_x = true;
+                    }
+                }
+            }
+            bin_id = if swap_for_y {
+                bin_id.saturating_sub(1)
+            } else {
+                bin_id.saturating_add(1)
+            };
+        }
+    }
+    Ok(result)
+}
+
 /// Decodes the pinned DLMM bitmap-extension prefix.
 ///
 /// # Errors
@@ -538,6 +644,8 @@ pub enum MeteoraDecodeError {
     ArithmeticOverflow,
     #[error("Meteora boolean field is not encoded as zero or one")]
     InvalidBoolean,
+    #[error("Meteora liquidity state is missing, mismatched or unsupported")]
+    InvalidLiquidityState,
     #[error("Meteora swap event consumed no input")]
     ZeroConsumedEventInput,
     #[error("Meteora swap event produced no output")]
@@ -547,6 +655,190 @@ pub enum MeteoraDecodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn liquidity_fixture(active: i32) -> (AccountSnapshot, Vec<AccountSnapshot>) {
+        let mut pair = account(vec![0; LB_PAIR_PREFIX_LEN]);
+        pair.data[..8].copy_from_slice(&LB_PAIR_DISCRIMINATOR);
+        pair.data[ACTIVE_ID_OFFSET..ACTIVE_ID_OFFSET + 4].copy_from_slice(&active.to_le_bytes());
+        let first = bin_array_index(active.saturating_sub(15));
+        let last = bin_array_index(active.saturating_add(15));
+        let arrays = (first..=last)
+            .map(|index| {
+                if (-512..=511).contains(&index) {
+                    let bit = usize::try_from(index + 512).unwrap();
+                    let base = DEFAULT_BITMAP_OFFSET + bit / 64 * 8;
+                    let word = read_u64(&pair.data, base).unwrap() | (1 << (bit % 64));
+                    pair.data[base..base + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                let mut a = account(vec![0; BIN_ARRAY_ACCOUNT_LEN]);
+                a.address = bin_array_address(pair.address, index);
+                a.data[..8].copy_from_slice(&BIN_ARRAY_DISCRIMINATOR);
+                a.data[8..16].copy_from_slice(&index.to_le_bytes());
+                a.data[BIN_ARRAY_PAIR_OFFSET..BIN_ARRAY_PAIR_OFFSET + 32]
+                    .copy_from_slice(&pair.address.to_bytes());
+                a
+            })
+            .collect();
+        (pair, arrays)
+    }
+
+    fn put_bin(arrays: &mut [AccountSnapshot], id: i32, field: usize, amount: u64) {
+        let a = arrays
+            .iter_mut()
+            .find(|a| read_i64(&a.data, 8).unwrap() == bin_array_index(id))
+            .unwrap();
+        let base = BIN_ARRAY_PREFIX_LEN + usize::try_from(id.rem_euclid(70)).unwrap() * 144;
+        a.data[base + field..base + field + 8].copy_from_slice(&amount.to_le_bytes());
+    }
+
+    #[test]
+    fn window_counts_empty_bins_and_includes_only_the_directional_output_side() {
+        let (pair, mut arrays) = liquidity_fixture(30);
+        put_bin(&mut arrays, 14, 8, 99); // just beyond the descending window
+        put_bin(&mut arrays, 46, 0, 99); // just beyond the ascending window
+        assert!(current_window_liquidity(&pair, &arrays, None, 16)
+            .unwrap()
+            .is_empty());
+        put_bin(&mut arrays, 15, 0, 99); // wrong output side below active
+        put_bin(&mut arrays, 45, 8, 99); // wrong output side above active
+        assert!(current_window_liquidity(&pair, &arrays, None, 16)
+            .unwrap()
+            .is_empty());
+        put_bin(&mut arrays, 15, 8, 1);
+        assert_eq!(
+            current_window_liquidity(&pair, &arrays, None, 16).unwrap(),
+            WindowLiquidity {
+                swap_for_y: true,
+                swap_for_x: false
+            }
+        );
+        put_bin(&mut arrays, 45, 0, 1);
+        assert_eq!(
+            current_window_liquidity(&pair, &arrays, None, 16).unwrap(),
+            WindowLiquidity {
+                swap_for_y: true,
+                swap_for_x: true
+            }
+        );
+    }
+
+    #[test]
+    fn active_bin_counts_for_both_sides_and_negative_array_boundary_is_euclidean() {
+        let (pair, mut arrays) = liquidity_fixture(-1);
+        put_bin(&mut arrays, -16, 8, 1);
+        put_bin(&mut arrays, 14, 0, 1);
+        assert_eq!(
+            current_window_liquidity(&pair, &arrays, None, 16).unwrap(),
+            WindowLiquidity {
+                swap_for_y: true,
+                swap_for_x: true
+            }
+        );
+        let (pair, mut arrays) = liquidity_fixture(0);
+        put_bin(&mut arrays, 0, 0, u64::MAX);
+        assert_eq!(
+            current_window_liquidity(&pair, &arrays, None, 16).unwrap(),
+            WindowLiquidity {
+                swap_for_y: false,
+                swap_for_x: true
+            }
+        );
+    }
+
+    #[test]
+    fn limit_orders_follow_function_reward_and_output_side_semantics() {
+        let (mut pair, mut arrays) = liquidity_fixture(30);
+        put_bin(&mut arrays, 29, 112, 1); // bid-side order: output Y descending
+        pair.data[35] = 1; // liquidity-mining, no limit-order support
+        assert!(current_window_liquidity(&pair, &arrays, None, 16)
+            .unwrap()
+            .is_empty());
+        pair.data[35] = 2;
+        assert!(
+            current_window_liquidity(&pair, &arrays, None, 16)
+                .unwrap()
+                .swap_for_y
+        );
+        pair.data[35] = 0;
+        assert!(
+            current_window_liquidity(&pair, &arrays, None, 16)
+                .unwrap()
+                .swap_for_y
+        );
+        pair.data[8 + 256] = 1;
+        assert!(current_window_liquidity(&pair, &arrays, None, 16)
+            .unwrap()
+            .is_empty());
+        pair.data[8 + 256] = 0;
+        put_bin(&mut arrays, 29, 112, 0);
+        put_bin(&mut arrays, 31, 128, 1); // bid-side is wrong for ascending
+        assert!(current_window_liquidity(&pair, &arrays, None, 16)
+            .unwrap()
+            .is_empty());
+        let base = BIN_ARRAY_PREFIX_LEN + 31 * 144;
+        arrays[0].data[base + 140] = 1;
+        assert!(
+            current_window_liquidity(&pair, &arrays, None, 16)
+                .unwrap()
+                .swap_for_x
+        );
+        pair.data[35] = 3;
+        assert_eq!(
+            current_window_liquidity(&pair, &arrays, None, 16),
+            Err(MeteoraDecodeError::InvalidLiquidityState)
+        );
+    }
+
+    #[test]
+    fn incomplete_or_mismatched_bin_data_is_not_empty_liquidity() {
+        let (pair, mut arrays) = liquidity_fixture(30);
+        assert!(current_window_liquidity(&pair, &[], None, 16).is_err());
+        arrays[0].data.truncate(SUPPORT_ACCOUNT_PREFIX_LEN);
+        assert_eq!(
+            current_window_liquidity(&pair, &arrays, None, 16),
+            Err(MeteoraDecodeError::DataTooShort)
+        );
+        let (pair, mut arrays) = liquidity_fixture(30);
+        arrays[0].data[BIN_ARRAY_PAIR_OFFSET] ^= 1;
+        assert!(current_window_liquidity(&pair, &arrays, None, 16).is_err());
+        let (pair, mut arrays) = liquidity_fixture(30);
+        arrays[0].owner = Address::new([1; 32]);
+        assert_eq!(
+            current_window_liquidity(&pair, &arrays, None, 16),
+            Err(MeteoraDecodeError::InvalidOwner)
+        );
+    }
+
+    #[test]
+    fn bitmap_extension_and_clear_bits_do_not_invent_liquidity() {
+        for index in [512, -513] {
+            let active = index * 70 + 30;
+            let (pair, mut arrays) = liquidity_fixture(active);
+            put_bin(&mut arrays, active, 0, 1);
+            let mut bitmap = BitmapExtensionSnapshot {
+                address: bitmap_extension_address(pair.address),
+                slot: 42,
+                local_sequence: 0,
+                lb_pair: pair.address,
+                positive_bitmap: [[0; 8]; 12],
+                negative_bitmap: [[0; 8]; 12],
+            };
+            assert!(current_window_liquidity(&pair, &arrays, None, 16).is_err());
+            assert!(current_window_liquidity(&pair, &arrays, Some(&bitmap), 16)
+                .unwrap()
+                .is_empty());
+            if index > 0 {
+                bitmap.positive_bitmap[0][0] = 1;
+            } else {
+                bitmap.negative_bitmap[0][0] = 1;
+            }
+            assert!(
+                current_window_liquidity(&pair, &arrays, Some(&bitmap), 16)
+                    .unwrap()
+                    .swap_for_x
+            );
+        }
+    }
 
     fn account(data: Vec<u8>) -> AccountSnapshot {
         AccountSnapshot {

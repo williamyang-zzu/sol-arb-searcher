@@ -71,6 +71,15 @@ pub struct MaterializationRequest {
     pub min_context_slot: u64,
 }
 
+impl MaterializationRequest {
+    /// Refresh an already admitted concrete route, without reselecting a pool
+    /// that the activation preflight just excluded. This is not an event gate.
+    pub fn retain_context_pair(&mut self, key: CandidateKey) {
+        self.meteora_pairs
+            .retain(|pair| self.scope.accepts(key) && pair.address == key.meteora_pool);
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaterializedRoute {
     pub target_mint: Address,
@@ -125,6 +134,7 @@ pub enum MaterializationFailureClass {
     NoKnownBinArray,
     CoveragePolicyBudget,
     CoverageExecutorCapability,
+    InvalidBinLiquidityState,
     Other,
 }
 
@@ -161,6 +171,8 @@ pub fn classify_failure(error: &anyhow::Error) -> MaterializationFailureClass {
         MaterializationFailureClass::AllMeteoraPoolsHaveEmptyQuoteWindow
     } else if message.contains("no reserve-eligible compatible Meteora pool") {
         MaterializationFailureClass::NoUsableMeteoraPool
+    } else if message.contains("Bin liquidity state is incomplete") {
+        MaterializationFailureClass::InvalidBinLiquidityState
     } else if message.contains("BitmapExtensionUnavailable") {
         MaterializationFailureClass::BitmapExtensionUnavailable
     } else if message.contains("MissingRequiredBinArray") {
@@ -179,6 +191,8 @@ pub fn classify_failure(error: &anyhow::Error) -> MaterializationFailureClass {
 }
 
 /// Materializes one warm Token without performing a price or profit quote.
+/// Material activation sets `check_output_liquidity`; background revisions and
+/// historical compatibility retain their existing prefix-only preparation.
 ///
 /// # Errors
 ///
@@ -190,6 +204,7 @@ pub async fn materialize(
     rpc: &RpcReconciler,
     request: &MaterializationRequest,
     policy: CoveragePolicy,
+    check_output_liquidity: bool,
 ) -> Result<MaterializationOutcome> {
     if request.meteora_pairs.is_empty() {
         return Err(anyhow!("warm route has no Meteora pair reference"));
@@ -307,14 +322,97 @@ pub async fn materialize(
     }
     if selectable.is_empty()
         && compatible_pair_count > 0
-        && diagnostics.empty_quote_window_pairs == compatible_pair_count
+        && diagnostics.empty_quote_window_pairs + diagnostics.empty_reserve_pairs
+            == compatible_pair_count
     {
         return Err(anyhow!(
             "all compatible Meteora pools have an empty quote window"
         ));
     }
-    let selected = select_best_pair(selectable)
-        .context("no reserve-eligible compatible Meteora pool could be materialized")?;
+    if selectable.is_empty() {
+        return Err(anyhow!(
+            "no reserve-eligible compatible Meteora pool could be materialized"
+        ));
+    }
+    // Hydrate only the preferred pool, then its next eligible alternative if
+    // that pool's actual directional window is definitely empty. No all-market
+    // preload, profit quote, input-size estimate or permanent pool exclusion.
+    selectable.sort_by(compare_pairs);
+    let mut prepared = None;
+    for mut selected in selectable {
+        let mut addresses = support_addresses(&selected.pair, policy);
+        if check_output_liquidity {
+            // Read the Pair and Bin contents in the same small RPC batch. A
+            // moved active id must not be judged against an older Pair prefix.
+            addresses.push(selected.pair.address);
+        }
+        let (slot, support_accounts) = rpc
+            .accounts(
+                addresses,
+                Some(if check_output_liquidity {
+                    meteora::BIN_ARRAY_ACCOUNT_LEN
+                } else {
+                    meteora::SUPPORT_ACCOUNT_PREFIX_LEN
+                }),
+                Some(context_slot),
+            )
+            .await?;
+        context_slot = context_slot.max(slot);
+        let pair_account = if check_output_liquidity {
+            let account = support_accounts
+                .iter()
+                .find(|account| account.address == selected.pair.address)
+                .context("warm Meteora Bin liquidity state is incomplete")?;
+            let latest = meteora::parse_pair(account)
+                .context("warm Meteora Bin liquidity state is incomplete")?;
+            if latest.token_x_mint != selected.pair.token_x_mint
+                || latest.token_y_mint != selected.pair.token_y_mint
+                || latest.reserve_x != selected.pair.reserve_x
+                || latest.reserve_y != selected.pair.reserve_y
+            {
+                return Err(anyhow!("warm Meteora Bin liquidity state is incomplete"));
+            }
+            selected.pair = latest;
+            Some(account)
+        } else {
+            None
+        };
+        let mut arrays = BTreeMap::new();
+        let mut bitmap_extension = None;
+        for account in &support_accounts {
+            if let Ok(array) = meteora::parse_bin_array(account) {
+                if array.lb_pair == selected.pair.address {
+                    arrays.insert(array.index, array);
+                }
+            } else if let Ok(bitmap) = meteora::parse_bitmap_extension(account) {
+                if bitmap.lb_pair == selected.pair.address {
+                    bitmap_extension = Some(bitmap);
+                }
+            }
+        }
+        let coverage =
+            coverage::plan(&selected.pair, bitmap_extension.as_ref(), &arrays, policy)
+                .map_err(|error| anyhow!("warm Meteora coverage is incomplete: {error:?}"))?;
+        if let Some(pair_account) = pair_account {
+            let liquidity = meteora::current_window_liquidity(
+                pair_account,
+                &support_accounts,
+                bitmap_extension.as_ref(),
+                u32::try_from(coverage::EXECUTOR_QUOTE_VISITED_BINS_PER_DIRECTION)
+                    .context("pinned Executor visit budget is invalid")?,
+            )
+            .context("warm Meteora Bin liquidity state is incomplete")?;
+            if liquidity.is_empty() {
+                diagnostics.empty_quote_window_pairs += 1;
+                continue;
+            }
+        }
+        context_slot = context_slot.max(coverage.source_slot);
+        prepared = Some((selected, arrays, bitmap_extension, coverage));
+        break;
+    }
+    let (selected, arrays, bitmap_extension, coverage) =
+        prepared.context("all compatible Meteora pools have an empty quote window")?;
 
     let (slot, pump_accounts) = rpc
         .accounts(
@@ -341,32 +439,6 @@ pub async fn materialize(
         .context("warm target mint account is missing")?;
     token::classify_owner(target_token_program)
         .context("warm target mint uses an unsupported token program")?;
-
-    let support_addresses = support_addresses(&selected.pair, policy);
-    let (slot, support_accounts) = rpc
-        .accounts(
-            support_addresses,
-            Some(meteora::SUPPORT_ACCOUNT_PREFIX_LEN),
-            Some(request.min_context_slot),
-        )
-        .await?;
-    context_slot = context_slot.max(slot);
-    let mut arrays = BTreeMap::new();
-    let mut bitmap_extension = None;
-    for account in &support_accounts {
-        if let Ok(array) = meteora::parse_bin_array(account) {
-            if array.lb_pair == selected.pair.address {
-                arrays.insert(array.index, array);
-            }
-        } else if let Ok(bitmap) = meteora::parse_bitmap_extension(account) {
-            if bitmap.lb_pair == selected.pair.address {
-                bitmap_extension = Some(bitmap);
-            }
-        }
-    }
-    let coverage = coverage::plan(&selected.pair, bitmap_extension.as_ref(), &arrays, policy)
-        .map_err(|error| anyhow!("warm Meteora coverage is incomplete: {error:?}"))?;
-    context_slot = context_slot.max(coverage.source_slot);
 
     Ok(MaterializationOutcome {
         route: MaterializedRoute {
@@ -398,13 +470,16 @@ fn pool_has_empty_reserve(first_reserve_amount: u64, second_reserve_amount: u64)
     first_reserve_amount == 0 || second_reserve_amount == 0
 }
 
+fn compare_pairs(left: &SelectablePair, right: &SelectablePair) -> std::cmp::Ordering {
+    left.fee_rate
+        .cmp(&right.fee_rate)
+        .then_with(|| right.swap_count_1m.cmp(&left.swap_count_1m))
+        .then_with(|| left.pair.address.cmp(&right.pair.address))
+}
+
+#[cfg(test)]
 fn select_best_pair(pairs: Vec<SelectablePair>) -> Option<SelectablePair> {
-    pairs.into_iter().min_by(|left, right| {
-        left.fee_rate
-            .cmp(&right.fee_rate)
-            .then_with(|| right.swap_count_1m.cmp(&left.swap_count_1m))
-            .then_with(|| left.pair.address.cmp(&right.pair.address))
-    })
+    pairs.into_iter().min_by(compare_pairs)
 }
 
 fn support_addresses(pair: &MeteoraPairSnapshot, policy: CoveragePolicy) -> Vec<Address> {

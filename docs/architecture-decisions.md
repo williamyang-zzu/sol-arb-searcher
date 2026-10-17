@@ -1958,6 +1958,60 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   builds pass. No private runtime configuration/wallet or mainnet service was
   used. Real-run shutdown observation remains a separately authorized gate.
 
+## ADR-076: Event-scoped directional output-presence preflight
+
+- Status: accepted (2026-10-17); off-chain structural admission only.
+- Problem: non-zero vaults and initialized BinArray bitmap bits do not establish
+  that the pinned Program's bounded current-active window contains exchangeable
+  output assets. A supplied array may contain assets outside that window.
+- Decision: for a pending Material activation, read the preferred Pair together
+  with its bounded full BinArray/bitmap accounts in one small ordinary RPC batch.
+  Interpret the pinned Bin layout in the protocol adapter, including directional
+  MM output and function/reward-gated, side-correct limit orders. Empty bins count
+  toward the pinned visit budget. Never substitute a total-vault balance or a
+  full-array sum for this directional window.
+- Reject a pool only when both windows are definitely empty. Pump-anchored work
+  tries the next eligible Meteora Pair in existing deterministic order; an exact
+  Meteora-triggered scope cannot silently switch its triggering Pair. If no
+  eligible pool remains, discard only the requesting event. Missing accounts,
+  truncated layouts, relationship changes and unknown function modes are account
+  preparation failures, not evidence of empty liquidity. Positive output assets
+  are conservative presence evidence, not proof of complete fill, executable
+  capacity after rounding, or profitability.
+- Bind successful admission to the concrete Trigger identity. Cached execution
+  state or a background revision cannot authorize a new unchecked activation.
+  A late failed check cannot discard a newer queued event. Event dedup remains;
+  no mint cooldown/blacklist, waiting-for-liquidity state or event deadline reset
+  is introduced. Existing activated context leases, background prefix-only
+  revisions and Executor Burst scheduling/failure feedback remain unchanged.
+  A background revision refreshes the concrete admitted Pair, rather than
+  reintroducing an excluded cheap pool by rerunning activation pool selection;
+  an independent new event may select a different Pair after a fresh preflight.
+- Monitor uses existing `account-readiness-failed` with normalized reason
+  `empty-reachable-bin-window`, not an invented route-rejection enum or a
+  misleading age-expiry label. Success logs count excluded quote-window pools;
+  pipeline diagnostics count discarded events. No Monitor wire change.
+- Full payloads are transient and restricted to on-demand admission/fallback;
+  compact directory discovery, Yellowstone slicing and stored route headers do
+  not expand. No off-chain quote engine, policy threshold, transaction/Feed
+  schema, dependency, Program/IDL/pin or operator configuration change.
+- Verification: directional boundary/negative-index/bitmap-extension/limit-order
+  decoder fixtures; actual materializer against a loopback RPC with non-zero
+  vaults but empty local bins, a viable alternate pool, single-sided output,
+  malformed data, same-batch active drift, independent later requests and
+  unchanged background preparation; event-identity publication/dedup tests.
+- Acceptance (2026-10-17): 341 normal workspace tests pass, including five new
+  protocol-window fixtures, five new loopback materializer tests, an additional
+  event-identity/dedup case, unchanged Monitor pressure and real-process Replay
+  acceptance. Existing lease tests additionally check that rejecting a new
+  activation cannot remove or extend an activated lease. Strict all-target
+  Clippy, formatting and fresh workspace binary builds pass. Three explicitly
+  gated Surfpool scenarios remain unrun; no Program/instruction/account-order
+  change was made. No runtime credentials/wallet were inspected and no mainnet
+  process, simulation or transaction was started. Historical transactions lack
+  saved full Bin bodies, so these are deterministic behavioral regressions,
+  not a claim of exact historical account-state replay or fewer live failures.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

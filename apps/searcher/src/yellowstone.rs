@@ -1269,7 +1269,8 @@ fn protocol_decode_detail(error: &anyhow::Error) -> &'static str {
                 meteora::MeteoraDecodeError::ZeroEventOutput => "meteora_event_zero_output",
                 meteora::MeteoraDecodeError::InvalidOwner
                 | meteora::MeteoraDecodeError::InvalidDiscriminator
-                | meteora::MeteoraDecodeError::ArithmeticOverflow => "meteora_decode_other",
+                | meteora::MeteoraDecodeError::ArithmeticOverflow
+                | meteora::MeteoraDecodeError::InvalidLiquidityState => "meteora_decode_other",
             };
         }
         if cause.downcast_ref::<base64::DecodeError>().is_some() {
