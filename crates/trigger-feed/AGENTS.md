@@ -12,6 +12,10 @@ feed: distinct material events must not be silently coalesced by the transport.
 - Keep the stream bounded, non-durable and fail closed on lag or disconnect.
 - Never replay an expired trigger after reconnect.
 - Require matching schema and execution-profile versions.
+- Trigger schema v3 carries executed/predicted evidence and exact-target failure
+  notifications over the existing v2 service path. Upgrade both peers together;
+  never interpret absent/unknown origin as successful execution. A revocation is
+  not a new activation and must not blacklist a mint or undo submitted work.
 - Do not add signing, RPC, persistence, strategy thresholds or secrets.
 - Bind with the existing loopback-only control plane by default.
 

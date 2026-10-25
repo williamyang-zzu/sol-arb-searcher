@@ -59,6 +59,10 @@ impl TriggerIntake {
             {
                 continue;
             }
+            if envelope.target_failed {
+                queue.revoke(envelope.trigger.trigger_id).await;
+                continue;
+            }
             if queue.push(envelope.trigger).await {
                 tracing::info!("oldest pending trigger evicted to preserve event freshness");
             }

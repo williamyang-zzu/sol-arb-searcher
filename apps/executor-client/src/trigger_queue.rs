@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
-use arb_contracts::ExecutionTrigger;
+use arb_contracts::{ExecutionTrigger, TriggerId};
 use tokio::sync::{Mutex, Notify};
 
 #[derive(Clone)]
@@ -13,6 +13,7 @@ pub struct TriggerQueue {
 struct Inner {
     capacity: usize,
     values: Mutex<VecDeque<ExecutionTrigger>>,
+    revoked: Mutex<VecDeque<TriggerId>>,
     notify: Notify,
 }
 
@@ -30,6 +31,7 @@ impl TriggerQueue {
             inner: Arc::new(Inner {
                 capacity,
                 values: Mutex::new(VecDeque::with_capacity(capacity)),
+                revoked: Mutex::new(VecDeque::new()),
                 notify: Notify::new(),
             }),
         }
@@ -37,6 +39,9 @@ impl TriggerQueue {
 
     /// Inserts the newest event and returns whether the oldest event was evicted.
     pub async fn push(&self, trigger: ExecutionTrigger) -> bool {
+        if self.is_revoked(trigger.trigger_id).await {
+            return false;
+        }
         let mut values = self.inner.values.lock().await;
         let evicted = if values.len() >= self.inner.capacity {
             values.pop_front();
@@ -67,6 +72,31 @@ impl TriggerQueue {
         removed
     }
 
+    /// Revocation concerns only this predicted target, never a token blacklist.
+    pub async fn revoke(&self, id: TriggerId) {
+        let mut revoked = self.inner.revoked.lock().await;
+        if !revoked.contains(&id) {
+            revoked.push_back(id);
+        }
+        while revoked.len() > 1024 {
+            revoked.pop_front();
+        }
+        self.inner
+            .values
+            .lock()
+            .await
+            .retain(|t| t.trigger_id != id);
+        self.inner.notify.notify_one();
+    }
+
+    pub async fn is_revoked(&self, id: TriggerId) -> bool {
+        self.inner.revoked.lock().await.contains(&id)
+    }
+
+    pub async fn revocations(&self) -> Vec<TriggerId> {
+        self.inner.revoked.lock().await.iter().copied().collect()
+    }
+
     #[cfg(test)]
     async fn len(&self) -> usize {
         self.inner.values.lock().await.len()
@@ -89,6 +119,7 @@ mod tests {
             meteora_pool: Address::new([3; 32]),
         };
         ExecutionTrigger {
+            evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([byte; 32]),
             execution_profile_id: ExecutionProfileId(1),
             trigger_venue: TriggerVenue::Pump,
@@ -137,6 +168,22 @@ mod tests {
         assert!(queue.push(trigger(3)).await);
         assert_eq!(queue.len().await, 2);
         assert_eq!(queue.pop().await.trigger_id, TriggerId([2; 32]));
+        assert_eq!(queue.pop().await.trigger_id, TriggerId([3; 32]));
+    }
+
+    #[tokio::test]
+    async fn target_revocation_survives_preparation_and_does_not_blacklist_mint() {
+        let queue = TriggerQueue::new(2);
+        queue.push(trigger(1)).await;
+        queue.push(trigger(2)).await;
+        queue.revoke(TriggerId([1; 32])).await;
+        assert!(queue.is_revoked(TriggerId([1; 32])).await);
+        queue.push(trigger(1)).await;
+        assert_eq!(queue.len().await, 1);
+        assert_eq!(queue.pop().await.trigger_id, TriggerId([2; 32]));
+        let mut next = trigger(1);
+        next.trigger_id = TriggerId([3; 32]);
+        queue.push(next).await;
         assert_eq!(queue.pop().await.trigger_id, TriggerId([3; 32]));
     }
 

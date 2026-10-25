@@ -1,0 +1,196 @@
+# Optional Entry-derived signals
+
+Status: local implementation/acceptance complete; real provider gates OPEN.
+See `work-status.md` for the exact checkpoint and remaining gates.
+
+## Decision and boundaries
+
+Yellowstone remains the account, recovery and executed-observation authority.
+An independently selected Entry signal adapter may estimate one supported Swap
+against an immutable known account snapshot. Predicted evidence never becomes an
+executed `SwapObservation`, never mutates authoritative balances and never
+determines cross-market profit, direction or the trader's input amount.
+
+The on-chain Program and all its deployment/IDL pins stay unchanged. Execution
+still uses the current state, supplied-account coverage and final profit checks.
+Entry readiness does not authorize account readiness, a Replay cursor or trading.
+
+## Wire pin
+
+LocalShred Lite proxy: `dedicatednodes/shredstream-proxy` commit
+`40a789cc0dbcf27a22b29f8cb5fcf873a0e29c9b`.
+RPC: `/shredstream.ShredstreamProxy/SubscribeEntries`; empty request; response
+`uint64 slot = 1`, `bytes entries = 2`. Only this service subset is vendored.
+
+The proxy uses Agave `solana-entry = 4.3.0` and wincode BlockComponent decoding.
+Its nonempty EntryBatch is wire-compatible with the legacy fixed-width-u64 entry
+count followed by Entry records; each has num_hashes, 32-byte hash and transaction
+vector. This project deliberately decodes supported legacy/v0 transactions with
+the pinned SDK, bounded entry/transaction counts and total message bytes. Future
+transaction versions and marker/unknown encodings fail closed, never guessed.
+Do not import the proxy's ledger/RocksDB/UDP/FEC implementation into Searcher.
+
+## Signal modes
+
+- `yellowstone`: compatibility/default, no Entry connection.
+- `shred-shadow`: receive/estimate/compare; only executed observations activate.
+- `shred-early`: eligible complete predictions may activate without waiting for
+  the corresponding executed transaction; unsupported cases retain the normal
+  executed path. Modes do not change Executor send authorization.
+
+## State and latency
+
+Use only complete, versioned known state, bounded in memory and by age. A target
+already included in a state must not be applied twice. A same-slot account write
+does not prove invocation ordering. Unknown state attribution skips prediction.
+Do not create an unbounded historical state store or cumulative speculative bank.
+
+Readiness still requires synchronized live authoritative accounts. Only the
+prediction-specific target-slot fence is relaxed; real state slot/version are
+reported without relabelling them as execution results. Audit request min-slot,
+cache reuse and publication, not just the final comparison.
+
+Pool/mint validation, token compatibility, finite coverage, on-demand empty-window
+preflight, expired activation and blockhash protection remain. Missing state is
+not zero liquidity. Target impact simulation has a separate finite bin budget;
+the trader's transaction retains its independent four-array strategy budget.
+
+## Compatibility and reconciliation
+
+Each supported invocation has stable source-independent identity. Entry duplicate
+delivery and later executed evidence cannot start or extend a second Burst for
+the same invocation. Unknown/unsupported invocation attribution is not guessed.
+Predicted and executed quantities and timings stay distinguishable in Monitor.
+Actual target failure is evidence for stopping only its associated unsent work;
+absence of a result is unknown. Already broadcast transactions are never undone.
+
+## Acceptance
+
+Local: pinned serialized Entry fixtures through loopback gRPC; ALT and malformed
+input; Pump/Meteora arithmetic/fee/rounding/coverage fixtures; state-version races;
+dual-source dedup; shadow non-activation; early publication from prior known state;
+existing executor envelope/signing/Sender regression; fmt, strict Clippy, workspace
+tests; controlled protocol acceptance where the local harness is available.
+
+Remote (open): real wire compatibility, unsupported-call coverage, prediction vs
+actual quantity/movement, disconnect/gap behavior, cache/RPC hit rates, queue age,
+CPU/RAM and same-host Entry-to-first-send timing. No minimum lead time or profit
+claim follows from synthetic fixtures. First real observation is send-disabled
+shadow; subsequent simulation and real smoke require separate authorization.
+
+## Configuration and operation
+
+All new variables are documented beside their defaults in `.env.example`.
+No operator `.env` is needed for the offline commands below.
+
+| Variable | Meaning / usage |
+| --- | --- |
+| `SEARCHER_SIGNAL_MODE` | One of `yellowstone`, `shred-shadow`, `shred-early`. Default remains `yellowstone`. Restart Searcher to switch. Requires `material-event` for shred modes. |
+| `SEARCHER_SHRED_ENTRY_URL` | Existing private proxy Entry gRPC, e.g. `http://127.0.0.1:9999`; **9999 is an example**, use the proxy's configured service port. No API key/query/userinfo here. HTTP for trusted loopback/private networking, HTTPS uses native certificate roots. |
+| `SEARCHER_SHRED_MAX_EVENT_AGE_MS` | Default 1000ms; prediction must reach publication before this age, including Entry queue, ALT/RPC preparation. Does not extend normal activation age or a Burst. |
+| `SEARCHER_SHRED_STATE_MAX_AGE_MS` | Default 2000ms from coherent RPC fetch; baseline must also be strictly before target slot and within shared `SOURCE_FRESHNESS_MAX_LAG_SLOTS`. This is not last-swap age. |
+| `SEARCHER_SHRED_QUEUE_CAPACITY` | Default 32 per bounded lane; not Top-10/Warm Set. Entry size caps at 2 MiB, so raw-lane worst-case buffers scale with this value. Drops do not block Yellowstone. |
+| `SEARCHER_SHRED_ACCOUNT_CACHE_CAPACITY` | Default 512 account-version slots, not 512 tokens. Two cohorts per hot pool; LRU eviction, idle expiry. Individual full accounts cap at 16 KiB. |
+| `SEARCHER_SHRED_MAX_VISITED_BINS` | Default 256 target-swap visits including empty bins. Not the trader's four-array budget. Full target fill must be estimable using its declared arrays; otherwise executed fallback. |
+
+`SEARCHER_RPC_URL` resolves ALTs and bounded full account cohorts, never the
+snapshot-directory URL and never Sender. V0 ALT cache is bounded to 128 tables
+with a short TTL; missing/newly extended/unactivated/deactivated tables do not
+authorize guessing. Non-target transactions are filtered before lookup RPCs.
+`SEARCHER_GRPC_URL` / its existing secret handling remain necessary in every mode.
+
+The shadow/early worker does **not** expand the global sliced Yellowstone wire
+account subscription into full accounts. It obtains coherent small RPC cohorts,
+marks hot snapshots dirty on executed swaps or tracked protocol-account changes,
+then refreshes one hot cohort per background tick. Initial cold reads are also
+bounded and age checked. This is a deliberate V1 tradeoff: no unbounded bank,
+no mixed sliced/full account state, but additional ordinary RPC load and some
+cold predictions may be missed. A cold/post-target/same-slot cohort warms later
+events; it is not retroactive early evidence for the old target.
+
+Supported early intent subset: one direct Pump `buy`, `buy_exact_quote_in` or
+`sell`; one direct Meteora `swap` / `swap2` exact-in with empty remaining-hook
+descriptor. No aggregator CPI or multi-swap approximation. Legacy tokens and
+the explicitly whitelisted metadata-only Token-2022 mint/immutable-account
+extensions are interpreted; transfer fees/hooks and unknown extensions fallback.
+Meteora V1 requires a canonical user input ATA to establish swap direction from
+the instruction's mints/programs without hydrating each trader's account. Other
+input accounts/delegated non-ATA flows fallback rather than guessing. Pool
+pricing cohorts therefore remain reusable across different traders.
+Target-swap arithmetic uses pinned layouts and integer rounding. No user-wallet
+SOL deltas or averages of opposite fee-bearing trades enter material movement.
+Pump uses estimated pre/post reserve price; Meteora uses full-fill estimated
+start/end bin range with per-bin fees and directional/limit-order semantics.
+Timestamp-dependent fees use synchronized local event time; server NTP and
+real-protocol estimate-vs-execution parity are remote acceptance requirements.
+
+Predicted evidence identifies a baseline, not proof that the entire target
+transaction can or will succeed. State can change between prediction and send.
+Coverage is still finite; a large target movement can exceed the arbitrage
+account superset even when prediction succeeded. No claim of guaranteed
+backrun adjacency, landing, fill or profitability is made.
+
+## Local commands and remote handoff
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo test -p arb-protocol-adapters impact --offline
+cargo test -p sol-arb-searcher --test shred_entry --offline
+cargo test --workspace --offline
+```
+
+These use generated data/loopback servers, not operator endpoints. The existing
+explicitly ignored Surfpool cases are NOT automatically run by `cargo test`.
+No actual LocalShred recording or provider is required for these checks.
+
+Remote session instructions: read root `AGENTS.md`, `work-status.md`, this file,
+then `development-testing-handoff.md` and the deployment handoff. Verify the exact
+transferred Git commit and test status; rebuild all three binaries together.
+Do not read secret configuration to inspect it. Ask the operator to confirm
+Executor real sending AND ATA creation are disabled, then use the ordinary
+Monitor -> Searcher -> Executor startup order with `shred-shadow` selected.
+Do not start a trade as part of shadow acceptance.
+
+Monitor v5 stores `shred-predicted`, `shred-confirmed`, `shred-target-failed` and
+periodic `shred-status`; SQLite adds `trigger_evidence` JSON, `shred_lead_ms`, and
+`shred_counters` JSON columns idempotently. Existing summary and material-events
+queries include the new meaningful events. `shred_lead_ms` measures local Entry
+receipt to receipt of the corresponding executed Swap in the same process
+(positive means Entry earlier, negative means executed ingestion earlier),
+not target block time and not a guaranteed trading lead. Absent matches remain
+unknown. `executed_price_move_bps` preserves the executed counterpart separately
+from the predicted movement. Counters distinguish decoded intents, missing state, unsupported impact,
+non-material estimates and predicted signals. All are advisory, no wallet data.
+The V1 `queue_dropped` counter covers decoded intent/signal delivery. Raw Entry
+queue overflow, idle timeout and reconnect stages are sanitized Searcher logs;
+retain those logs during remote acceptance. A zero counter alone is not proof
+that no upstream/raw Entry message was lost.
+
+Remote acceptance must check: wire version/size failures; state/ALT hit rates;
+observed success/failure correlation and prediction-vs-event values; queue age
+and drops; duplicate sources/reconnect/Replay isolation; resource and RPC load;
+receipt -> estimate -> materialization -> Trigger -> Executor readiness timing.
+Only after this should the operator separately authorize simulate-only and,
+later, a bounded real-send test. A mode switch is not itself that authorization.
+
+The mirrored pure arithmetic/layout primitives originate from the executor's
+2026-10-25 source (production portions only), with no runtime sibling dependency:
+`quote/math.rs` SHA-256 `910b756fe4e10fff0f8a7f21f7b847ed068cceceef9f708729f100b54d1bd16f`;
+`quote/accounts.rs` SHA-256 `309ad572ae5961f64ce770b638b15343bd225cd6bf188a39c18c1553eb691e98`.
+The direct exact-base Pump buy uses the SDK's ceiling inverse; parity changes
+must update deterministic vectors, not silently copy unrelated Program search
+policy caps into target simulation.
+
+## Security
+
+An existing proxy Entry endpoint is sufficient. If deployed locally, pin its
+binary and keep its service private; the upstream implementation binds the Entry
+server on all interfaces. Proxy API keys belong in operator-managed secret
+configuration, never command-line examples, this repository, reports or Codex
+context. No automatic provider/network fallback or public endpoint exposure.
+
+## References
+
+- https://github.com/dedicatednodes/shredstream-proxy/tree/40a789cc0dbcf27a22b29f8cb5fcf873a0e29c9b
+- https://github.com/anza-xyz/agave/blob/v4.3.0/entry/src/block_component.rs

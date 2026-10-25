@@ -16,6 +16,7 @@ message TriggerEnvelope {
   uint64 stream_epoch = 2;
   uint64 sequence = 3;
   ExecutionTrigger trigger = 4;
+  bool target_failed = 5;
 }
 
 message ExecutionTrigger {
@@ -34,6 +35,10 @@ message ExecutionTrigger {
   uint32 meteora_fee_bps = 13;
   uint32 required_gap_bps = 14;
   bool has_observed_route_telemetry = 15;
+  uint32 evidence_kind = 16;
+  uint64 impact_state_slot = 17;
+  uint64 impact_state_version = 18;
+  uint32 instruction_index = 19;
 }
 
 message CandidateUpdate {

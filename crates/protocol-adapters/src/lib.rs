@@ -1,5 +1,8 @@
 //! Version-pinned public protocol decoding boundary.
 
+pub mod impact;
+pub mod impact_layout;
+pub mod impact_math;
 pub mod meteora;
 pub mod pump;
 pub mod token;

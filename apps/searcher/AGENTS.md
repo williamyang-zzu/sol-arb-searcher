@@ -30,11 +30,21 @@ does not construct, sign, or broadcast Solana transactions.
   are skipped, not clamped. Mixed-layout subscription changes must retain all
   required prefixes, field offsets and bounded support-account payloads.
 
-## Deferred choices
+## Optional Entry signals
 
-The concrete subscription provider, inter-process/network transport, storage
-engine, and ranking policy are intentionally not selected by this skeleton.
-Introduce them behind local interfaces only after review.
+The accepted runtime is no longer an unselected skeleton: Yellowstone/RPC,
+typed gRPC feeds, Material Event scheduling and the independent Monitor journal
+are implemented. Optional Entry integration is described in ADR-077,
+`docs/shred-integration.md` and `docs/work-status.md`; read the narrower
+`src/shred/AGENTS.md` before changing it.
+
+- `SEARCHER_SIGNAL_MODE` selects exactly one signal policy. Yellowstone remains
+  authoritative for account state/recovery in all modes.
+- Predictions are NOT successful Swap observations or proof of profitability.
+  Shadow cannot activate a predicted trigger. Unknown calls/state fallback.
+- Preserve actual baseline slots/versions and current connection epoch checks;
+  relax target-slot preparation only for explicitly predicted evidence.
+- Local generated/loopback tests are not real provider or server acceptance.
 
 ## Verification
 

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+thiserror.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 arb-contracts = { path = "../../crates/contracts" }
@@ -18,11 +19,17 @@ bincode.workspace = true
 bs58.workspace = true
 dotenvy.workspace = true
 futures-util.workspace = true
+prost.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 solana-pubkey.workspace = true
+solana-hash.workspace = true
+solana-message.workspace = true
+solana-signature.workspace = true
+solana-transaction.workspace = true
+solana-address-lookup-table-interface.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tonic.workspace = true
@@ -31,6 +38,14 @@ tracing-subscriber.workspace = true
 yellowstone-grpc-client.workspace = true
 yellowstone-grpc-proto.workspace = true
 zstd.workspace = true
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-build = "0.12"
+
+[dev-dependencies]
+solana-instruction.workspace = true
+tokio-stream.workspace = true
 
 [lints]
 workspace = true

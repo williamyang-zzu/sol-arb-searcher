@@ -14,6 +14,7 @@ pub enum BurstEndReason {
     Preempted,
     ContextExpired,
     ExecutionContextFailure,
+    TargetFailed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +83,18 @@ pub struct BurstController {
 }
 
 impl BurstController {
+    pub fn revoke(&mut self, id: TriggerId) {
+        if self.pending.as_ref().is_some_and(|p| p.trigger_id == id) {
+            self.pending = None;
+        }
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|a| a.trigger.trigger_id == id && a.trigger.evidence.is_predicted())
+        {
+            active.forced_end = Some(BurstEndReason::TargetFailed);
+        }
+    }
     /// Stop queued activations on lost live evidence; preserve the active deadline.
     pub fn discard_pending(&mut self) {
         self.pending = None;
@@ -147,16 +160,21 @@ impl BurstController {
             return BurstAction::None;
         };
 
-        let reason = (now >= active.deadline)
-            .then_some(BurstEndReason::Timeout)
+        let reason = active
+            .forced_end
+            .filter(|r| *r == BurstEndReason::TargetFailed)
             .or_else(|| {
-                (active.submitted_count >= self.policy.max_transactions)
-                    .then_some(BurstEndReason::MaxTransactions)
-            })
-            .or_else(|| {
-                active
-                    .context_failure_terminal
-                    .then_some(BurstEndReason::ExecutionContextFailure)
+                (now >= active.deadline)
+                    .then_some(BurstEndReason::Timeout)
+                    .or_else(|| {
+                        (active.submitted_count >= self.policy.max_transactions)
+                            .then_some(BurstEndReason::MaxTransactions)
+                    })
+                    .or_else(|| {
+                        active
+                            .context_failure_terminal
+                            .then_some(BurstEndReason::ExecutionContextFailure)
+                    })
             });
         if let Some(reason) = reason {
             let Some(previous) = self.active.take() else {
@@ -446,6 +464,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn known_target_failure_stops_only_its_predicted_burst_without_undoing_submitted_work() {
+        let mut controller = BurstController::new(policy(), Duration::from_millis(200));
+        let now = Instant::now();
+        let mut first = trigger(1, 1, 800, 50, 1000);
+        first.evidence = arb_contracts::TriggerEvidence::Predicted {
+            state_slot: 99,
+            state_version: 1,
+            instruction_index: 0,
+        };
+        assert_eq!(
+            controller.offer_ready(first, now, 1000, 100),
+            OfferOutcome::Started
+        );
+        assert!(matches!(
+            controller.poll(now, 1000, 100),
+            BurstAction::Send { .. }
+        ));
+        controller.mark_submitted(TriggerId([1; 32]));
+        controller.revoke(TriggerId([7; 32]));
+        assert_eq!(controller.active_id(), Some(TriggerId([1; 32])));
+        controller.revoke(TriggerId([1; 32]));
+        assert!(matches!(
+            controller.poll(now, 1000, 100),
+            BurstAction::Ended {
+                reason: BurstEndReason::TargetFailed,
+                ..
+            }
+        ));
+        assert!(matches!(controller.poll(now, 1000, 100), BurstAction::None));
+        // A later distinct event on the same token remains eligible; no token cooldown.
+        assert_eq!(
+            controller.offer_ready(trigger(2, 1, 900, 50, 1000), now, 1000, 100),
+            OfferOutcome::Started
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn freshness_pause_drops_pending_without_restarting_active_lifetime() {
         let mut controller = BurstController::new(policy(), Duration::from_millis(200));
         let start = Instant::now();
@@ -633,6 +688,7 @@ mod tests {
             meteora_pool: Address::new([mint.saturating_add(2); 32]),
         };
         ExecutionTrigger {
+            evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([id; 32]),
             execution_profile_id: ExecutionProfileId(1),
             trigger_venue: TriggerVenue::Pump,

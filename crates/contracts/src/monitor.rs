@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::{Address, AttemptId, CandidateId, TriggerId, TriggerVenue};
 
 pub const MIN_SUPPORTED_MONITOR_SCHEMA_VERSION: u16 = 1;
-pub const CURRENT_MONITOR_SCHEMA_VERSION: u16 = 4;
+pub const CURRENT_MONITOR_SCHEMA_VERSION: u16 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -36,6 +36,10 @@ pub enum MonitorProducer {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MonitorStage {
+    ShredStatus,
+    ShredPredicted,
+    ShredConfirmed,
+    ShredTargetFailed,
     MaterialEventDetected,
     CrossVenueRouteRejected,
     CrossVenueRouteSelected,
@@ -66,6 +70,10 @@ impl MonitorStage {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ShredStatus => "shred-status",
+            Self::ShredPredicted => "shred-predicted",
+            Self::ShredConfirmed => "shred-confirmed",
+            Self::ShredTargetFailed => "shred-target-failed",
             Self::MaterialEventDetected => "material-event-detected",
             Self::CrossVenueRouteRejected => "cross-venue-route-rejected",
             Self::CrossVenueRouteSelected => "cross-venue-route-selected",
@@ -110,7 +118,11 @@ impl MonitorStage {
     pub const fn is_pre_execution_telemetry(self) -> bool {
         matches!(
             self,
-            Self::MaterialEventDetected
+            Self::ShredStatus
+                | Self::ShredPredicted
+                | Self::ShredConfirmed
+                | Self::ShredTargetFailed
+                | Self::MaterialEventDetected
                 | Self::CrossVenueRouteRejected
                 | Self::CrossVenueRouteSelected
                 | Self::TriggerPublished
@@ -129,7 +141,10 @@ impl MonitorStage {
     pub const fn requires_material_event_identity(self) -> bool {
         matches!(
             self,
-            Self::MaterialEventDetected
+            Self::ShredPredicted
+                | Self::ShredConfirmed
+                | Self::ShredTargetFailed
+                | Self::MaterialEventDetected
                 | Self::CrossVenueRouteRejected
                 | Self::CrossVenueRouteSelected
         )
@@ -152,6 +167,7 @@ impl MonitorStage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MonitorBurstEndReason {
+    TargetFailed,
     Timeout,
     MaxTransactions,
     Preempted,
@@ -170,6 +186,7 @@ impl MonitorBurstEndReason {
             Self::ContextExpired => "context-expired",
             Self::ExecutionContextFailure => "execution-context-failure",
             Self::Shutdown => "shutdown",
+            Self::TargetFailed => "target-failed",
         }
     }
 }
@@ -257,8 +274,29 @@ impl MonitorErrorClass {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShredCounters {
+    pub entry_batches: u64,
+    pub decode_rejected: u64,
+    pub transactions: u64,
+    pub intents: u64,
+    pub unknown_state: u64,
+    pub unknown_impact: u64,
+    pub non_material: u64,
+    pub predicted_material: u64,
+    pub queue_dropped: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MonitorEventPayload {
+    #[serde(default)]
+    pub shred_counters: Option<ShredCounters>,
+    #[serde(default)]
+    pub trigger_evidence: Option<crate::TriggerEvidence>,
+    #[serde(default)]
+    pub shred_lead_ms: Option<i64>,
+    #[serde(default)]
+    pub executed_price_move_bps: Option<u32>,
     pub stage: MonitorStage,
     #[serde(default)]
     pub trigger_venue: Option<TriggerVenue>,
@@ -322,6 +360,10 @@ impl MonitorEventPayload {
     pub const fn new(stage: MonitorStage) -> Self {
         Self {
             stage,
+            shred_counters: None,
+            trigger_evidence: None,
+            shred_lead_ms: None,
+            executed_price_move_bps: None,
             trigger_venue: None,
             trigger_pool: None,
             trigger_slot: None,
@@ -378,6 +420,7 @@ impl MonitorEvent {
     ///
     /// Returns a typed error for unsupported schemas, zero identities, invalid
     /// terminal metrics, or malformed public signatures.
+    #[allow(clippy::too_many_lines)] // Version gates and identity invariants are one auditable contract.
     pub fn validate(&self) -> Result<(), MonitorContractError> {
         if !(MIN_SUPPORTED_MONITOR_SCHEMA_VERSION..=CURRENT_MONITOR_SCHEMA_VERSION)
             .contains(&self.schema_version)
@@ -406,6 +449,21 @@ impl MonitorEvent {
         }
         if self.boot_id == [0; 16] || self.sequence == 0 || self.observed_at_unix_ms == 0 {
             return Err(MonitorContractError::ZeroEnvelopeIdentity);
+        }
+        if self.schema_version < 5
+            && (self.payload.trigger_evidence.is_some()
+                || self.payload.shred_lead_ms.is_some()
+                || self.payload.executed_price_move_bps.is_some()
+                || self.payload.shred_counters.is_some()
+                || matches!(
+                    self.payload.stage,
+                    MonitorStage::ShredPredicted
+                        | MonitorStage::ShredConfirmed
+                        | MonitorStage::ShredTargetFailed
+                        | MonitorStage::ShredStatus
+                ))
+        {
+            return Err(MonitorContractError::EvidenceRequiresSchemaVersionFive);
         }
         if self.payload.signature.as_deref() == Some("") {
             return Err(MonitorContractError::EmptySignature);
@@ -472,6 +530,8 @@ impl MonitorEvent {
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum MonitorContractError {
+    #[error("prediction evidence requires Monitor schema version five")]
+    EvidenceRequiresSchemaVersionFive,
     #[error("Sender monitor telemetry requires schema version 4")]
     SenderRequiresSchemaVersionFour,
     #[error("unsupported monitor schema version {0}")]

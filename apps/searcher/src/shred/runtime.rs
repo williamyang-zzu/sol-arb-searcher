@@ -1,0 +1,590 @@
+//! Independent bounded parsing/state workers; never block Yellowstone consumption.
+use super::{
+    config::ShredConfig,
+    transaction,
+    transport::{self, EntryBatch},
+    wire,
+};
+use crate::{
+    material_event::{
+        meteora_bin_movement_bps, pump_reserve_movement_bps, MaterialEventPolicy, MaterialSignal,
+        MaterialTradeSide,
+    },
+    rpc::RpcReconciler,
+};
+use arb_contracts::{Address, TriggerEvidence, TriggerId};
+use arb_protocol_adapters::{
+    impact::{ImpactMovement, SwapIntent},
+    AccountSnapshot,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
+
+#[derive(Clone, Debug)]
+pub struct IntentEvent {
+    pub source_epoch: u64,
+    pub slot: u64,
+    pub signature: String,
+    pub instruction_index: u32,
+    pub received_at: Instant,
+    pub received_at_unix_ms: u64,
+    pub intent: SwapIntent,
+}
+pub enum StateCommand {
+    Predict(IntentEvent),
+    Invalidate(Address),
+    Reset,
+}
+
+/// Owned complete RPC cohort; updates are never spliced across account versions.
+#[derive(Clone, Debug)]
+pub struct StateVersion {
+    pub slot: u64,
+    pub version: u64,
+    pub fetched_at: Instant,
+    pub accounts: Vec<AccountSnapshot>,
+}
+impl StateVersion {
+    #[must_use]
+    pub fn usable(&self, event: &IntentEvent, max_age: Duration) -> bool {
+        self.slot > 0
+            && self.slot < event.slot
+            && self.version > 0
+            && self.fetched_at.elapsed() <= max_age
+    }
+}
+
+struct CachedPool {
+    dependencies: Vec<Address>,
+    versions: VecDeque<StateVersion>,
+    touched: Instant,
+    dirty: bool,
+}
+
+pub struct ShredHandle {
+    pub tracked: watch::Receiver<BTreeSet<Address>>,
+    pub invalidate_all: Arc<AtomicBool>,
+    pub stats: Arc<ShredStats>,
+    pub intents: mpsc::Receiver<IntentEvent>,
+    pub commands: mpsc::Sender<StateCommand>,
+    pub signals: mpsc::Receiver<(u64, MaterialSignal)>,
+}
+
+impl ShredHandle {
+    /// No awaited delivery on the account lane. Lost invalidation discards the
+    /// prediction cache rather than silently retaining known outdated state.
+    pub fn invalidate_if_tracked(&self, address: Address) {
+        if self.tracked.borrow().contains(&address)
+            && self
+                .commands
+                .try_send(StateCommand::Invalidate(address))
+                .is_err()
+        {
+            self.invalidate_all.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ShredStats {
+    entry_batches: AtomicU64,
+    decode_rejected: AtomicU64,
+    transactions: AtomicU64,
+    intents: AtomicU64,
+    unknown_state: AtomicU64,
+    unknown_impact: AtomicU64,
+    non_material: AtomicU64,
+    predicted_material: AtomicU64,
+    queue_dropped: AtomicU64,
+}
+impl ShredStats {
+    #[must_use]
+    pub fn snapshot(&self) -> arb_contracts::monitor::ShredCounters {
+        arb_contracts::monitor::ShredCounters {
+            entry_batches: self.entry_batches.load(Ordering::Relaxed),
+            decode_rejected: self.decode_rejected.load(Ordering::Relaxed),
+            transactions: self.transactions.load(Ordering::Relaxed),
+            intents: self.intents.load(Ordering::Relaxed),
+            unknown_state: self.unknown_state.load(Ordering::Relaxed),
+            unknown_impact: self.unknown_impact.load(Ordering::Relaxed),
+            non_material: self.non_material.load(Ordering::Relaxed),
+            predicted_material: self.predicted_material.load(Ordering::Relaxed),
+            queue_dropped: self.queue_dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[must_use]
+pub fn spawn(config: ShredConfig, rpc: RpcReconciler, policy: MaterialEventPolicy) -> ShredHandle {
+    let (entry_sender, entry_receiver) = mpsc::channel(config.queue_capacity);
+    let (intent_sender, intents) = mpsc::channel(config.queue_capacity);
+    let (commands, command_receiver) = mpsc::channel(config.queue_capacity);
+    let (signal_sender, signals) = mpsc::channel(config.queue_capacity);
+    let stats = Arc::new(ShredStats::default());
+    let (tracked_sender, tracked) = watch::channel(BTreeSet::new());
+    let invalidate_all = Arc::new(AtomicBool::new(false));
+    if let Some(url) = config
+        .entry_url
+        .clone()
+        .filter(|_| config.mode != super::config::SignalMode::Yellowstone)
+    {
+        tokio::spawn(transport::run(url, entry_sender));
+        tokio::spawn(parse_loop(
+            entry_receiver,
+            intent_sender,
+            rpc.clone(),
+            config.max_age,
+            Arc::clone(&stats),
+        ));
+        tokio::spawn(state_loop(
+            command_receiver,
+            signal_sender,
+            rpc,
+            config,
+            policy,
+            StateControls {
+                stats: Arc::clone(&stats),
+                tracked: tracked_sender,
+                invalidate_all: Arc::clone(&invalidate_all),
+            },
+        ));
+    }
+    ShredHandle {
+        tracked,
+        invalidate_all,
+        stats,
+        intents,
+        commands,
+        signals,
+    }
+}
+
+async fn parse_loop(
+    mut entries: mpsc::Receiver<EntryBatch>,
+    sender: mpsc::Sender<IntentEvent>,
+    rpc: RpcReconciler,
+    max_age: Duration,
+    stats: Arc<ShredStats>,
+) {
+    let mut seen = std::collections::HashSet::new();
+    let mut order = VecDeque::new();
+    let mut lookup_cache = transaction::LookupCache::default();
+    while let Some(batch) = entries.recv().await {
+        stats.entry_batches.fetch_add(1, Ordering::Relaxed);
+        if batch.received_at.elapsed() > max_age {
+            continue;
+        }
+        let transactions = match wire::decode_entries(&batch.bytes) {
+            Ok(v) => v,
+            Err(reason) => {
+                stats.decode_rejected.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(?reason, "shred batch rejected");
+                continue;
+            }
+        };
+        for tx in transactions {
+            stats.transactions.fetch_add(1, Ordering::Relaxed);
+            if !transaction::is_direct_target(&tx) {
+                continue;
+            }
+            if batch.received_at.elapsed() > max_age {
+                break;
+            }
+            let Some(signature) = tx.signatures.first().map(ToString::to_string) else {
+                continue;
+            };
+            if seen.contains(&signature) {
+                continue;
+            }
+            // Bound lookup latency. A slow lookup cannot strand the Entry lane.
+            let Ok(Ok(keys)) = tokio::time::timeout(
+                max_age.saturating_sub(batch.received_at.elapsed()),
+                lookup_cache.resolve(&tx, batch.slot, &rpc),
+            )
+            .await
+            else {
+                continue;
+            };
+            let Ok((instruction_index, intent)) = transaction::extract(&tx, &keys) else {
+                continue;
+            };
+            stats.intents.fetch_add(1, Ordering::Relaxed);
+            if !seen.insert(signature.clone()) {
+                continue;
+            }
+            order.push_back(signature.clone());
+            while order.len() > 8192 {
+                if let Some(old) = order.pop_front() {
+                    seen.remove(&old);
+                }
+            }
+            let event = IntentEvent {
+                source_epoch: 0,
+                slot: batch.slot,
+                signature,
+                instruction_index,
+                received_at: batch.received_at,
+                received_at_unix_ms: batch.received_at_unix_ms,
+                intent,
+            };
+            if sender.try_send(event).is_err() {
+                stats.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!("shred parsed intent queue full/closed");
+            }
+        }
+    }
+}
+
+struct StateControls {
+    stats: Arc<ShredStats>,
+    tracked: watch::Sender<BTreeSet<Address>>,
+    invalidate_all: Arc<AtomicBool>,
+}
+
+struct StateWorker {
+    cache: BTreeMap<Address, CachedPool>,
+    version: u64,
+    rpc: RpcReconciler,
+    config: ShredConfig,
+    policy: MaterialEventPolicy,
+    output: mpsc::Sender<(u64, MaterialSignal)>,
+    controls: StateControls,
+}
+
+impl StateWorker {
+    fn publish_tracked(&self) {
+        self.controls.tracked.send_replace(
+            self.cache
+                .values()
+                .flat_map(|c| c.dependencies.iter().copied())
+                .collect(),
+        );
+    }
+
+    fn reset(&mut self) {
+        self.cache.clear();
+        self.publish_tracked();
+    }
+
+    fn invalidate(&mut self, address: Address) {
+        for (pool, cached) in &mut self.cache {
+            if *pool == address || cached.dependencies.contains(&address) {
+                cached.dirty = true;
+            }
+        }
+    }
+
+    fn admit_pool(&mut self, event: &IntentEvent) -> bool {
+        let pool = event.intent.pool();
+        let dependencies = event.intent.dependencies();
+        if dependencies.len() * 2 > self.config.cache_capacity {
+            return false;
+        }
+        if self
+            .cache
+            .get(&pool)
+            .is_some_and(|c| c.dependencies != dependencies)
+        {
+            self.cache.remove(&pool);
+        }
+        if self.cache.contains_key(&pool) {
+            return true;
+        }
+        while self
+            .cache
+            .values()
+            .map(|v| v.dependencies.len() * 2)
+            .sum::<usize>()
+            + dependencies.len() * 2
+            > self.config.cache_capacity
+        {
+            let Some(old) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, c)| c.touched)
+                .map(|(key, _)| *key)
+            else {
+                return false;
+            };
+            self.cache.remove(&old);
+        }
+        self.cache.insert(
+            pool,
+            CachedPool {
+                dependencies,
+                versions: VecDeque::new(),
+                touched: Instant::now(),
+                dirty: true,
+            },
+        );
+        // Publish dependencies before the first async fetch, not at a later tick.
+        self.publish_tracked();
+        true
+    }
+
+    async fn predict(&mut self, event: IntentEvent) {
+        if event.received_at.elapsed() > self.config.max_age {
+            return;
+        }
+        if event
+            .intent
+            .quote_budget_below(self.policy.minimum_quote_lamports)
+        {
+            self.controls
+                .stats
+                .non_material
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if !self.admit_pool(&event) {
+            return;
+        }
+        let Some(cached) = self.cache.get_mut(&event.intent.pool()) else {
+            return;
+        };
+        cached.touched = Instant::now();
+        if cached.dirty || cached.versions.is_empty() {
+            refresh(cached, &self.rpc, &mut self.version, self.config.max_age).await;
+        }
+        if cached.dirty {
+            self.controls
+                .stats
+                .unknown_state
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if event.received_at.elapsed() > self.config.max_age {
+            return;
+        }
+        let Some(baseline) = cached.versions.iter().rev().find(|cohort| {
+            cohort.usable(&event, self.config.state_max_age)
+                && event.slot.saturating_sub(cohort.slot) <= self.config.state_max_lag_slots
+        }) else {
+            self.controls
+                .stats
+                .unknown_state
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        match predict_signal(&event, baseline, self.policy, self.config.max_visited_bins) {
+            Ok(Some(signal)) => {
+                self.controls
+                    .stats
+                    .predicted_material
+                    .fetch_add(1, Ordering::Relaxed);
+                if self.output.try_send((event.source_epoch, signal)).is_err() {
+                    self.controls
+                        .stats
+                        .queue_dropped
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(None) => {
+                self.controls
+                    .stats
+                    .non_material
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.controls
+                    .stats
+                    .unknown_impact
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    async fn refresh_one(&mut self) {
+        self.cache
+            .retain(|_, c| c.touched.elapsed() < Duration::from_secs(30));
+        self.publish_tracked();
+        let pool = self
+            .cache
+            .iter()
+            .filter(|(_, c)| {
+                c.dirty
+                    || c.versions
+                        .back()
+                        .is_none_or(|v| v.fetched_at.elapsed() > self.config.state_max_age / 2)
+            })
+            .min_by_key(|(_, c)| c.versions.back().map(|v| v.fetched_at))
+            .map(|(key, _)| *key);
+        // Only one refresh per tick. Missed ticks do not cause catch-up RPC bursts.
+        if let Some(cached) = pool.and_then(|key| self.cache.get_mut(&key)) {
+            refresh(cached, &self.rpc, &mut self.version, self.config.max_age).await;
+        }
+    }
+}
+
+async fn state_loop(
+    mut commands: mpsc::Receiver<StateCommand>,
+    output: mpsc::Sender<(u64, MaterialSignal)>,
+    rpc: RpcReconciler,
+    config: ShredConfig,
+    policy: MaterialEventPolicy,
+    controls: StateControls,
+) {
+    let mut worker = StateWorker {
+        cache: BTreeMap::new(),
+        version: 0,
+        rpc,
+        config,
+        policy,
+        output,
+        controls,
+    };
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if worker.controls.invalidate_all.swap(false, Ordering::AcqRel) {
+            worker.reset();
+        }
+        tokio::select! {
+            command = commands.recv() => match command {
+                None => break,
+                Some(StateCommand::Reset) => worker.reset(),
+                Some(StateCommand::Invalidate(address)) => worker.invalidate(address),
+                Some(StateCommand::Predict(event)) => worker.predict(event).await,
+            },
+            _ = tick.tick() => worker.refresh_one().await,
+        }
+    }
+}
+
+async fn refresh(c: &mut CachedPool, rpc: &RpcReconciler, version: &mut u64, timeout: Duration) {
+    let Ok(Ok((slot, accounts))) =
+        tokio::time::timeout(timeout, rpc.accounts(c.dependencies.clone(), None, None)).await
+    else {
+        return;
+    };
+    if accounts.len() != c.dependencies.len()
+        || accounts
+            .iter()
+            .any(|a| a.slot != slot || a.data.len() > 16_384)
+    {
+        return;
+    }
+    *version = version.saturating_add(1);
+    c.versions.push_back(StateVersion {
+        slot,
+        version: *version,
+        fetched_at: Instant::now(),
+        accounts,
+    });
+    while c.versions.len() > 2 {
+        c.versions.pop_front();
+    }
+    c.dirty = false;
+}
+
+/// Converts prediction evidence, never a fabricated executed `SwapObservation`.
+/// # Errors
+/// An incomplete/unsupported target remains Unknown and does not trigger.
+pub fn predict_signal(
+    event: &IntentEvent,
+    state: &StateVersion,
+    policy: MaterialEventPolicy,
+    max_bins: usize,
+) -> Result<Option<MaterialSignal>, arb_protocol_adapters::impact::ImpactError> {
+    if state.slot == 0 || state.slot >= event.slot || state.version == 0 {
+        return Err(arb_protocol_adapters::impact::ImpactError::State);
+    }
+    if state.accounts.iter().any(|a| a.slot != state.slot) {
+        return Err(arb_protocol_adapters::impact::ImpactError::State);
+    }
+    let timestamp = i64::try_from(event.received_at_unix_ms / 1000)
+        .map_err(|_| arb_protocol_adapters::impact::ImpactError::State)?;
+    let impact = event.intent.predict(&state.accounts, timestamp, max_bins)?;
+    let movement = match impact.movement {
+        ImpactMovement::Pump {
+            kind,
+            base_amount,
+            quote_vault_delta,
+            pre_base,
+            pre_quote,
+            virtual_quote,
+        } => pump_reserve_movement_bps(
+            kind,
+            base_amount,
+            quote_vault_delta,
+            pre_base,
+            pre_quote,
+            Some(i128::from(virtual_quote)),
+        ),
+        ImpactMovement::Meteora {
+            start_bin,
+            end_bin,
+            bin_step,
+        } => Some(meteora_bin_movement_bps(start_bin, end_bin, bin_step)),
+    };
+    let Some(price_move_bps) = movement.filter(|v| *v >= policy.minimum_price_move_bps) else {
+        return Ok(None);
+    };
+    if impact.quote_lamports < policy.minimum_quote_lamports {
+        return Ok(None);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"shred-single-swap-v1");
+    hash.update(event.signature.as_bytes());
+    hash.update(event.instruction_index.to_le_bytes());
+    hash.update(impact.pool.to_bytes());
+    Ok(Some(MaterialSignal {
+        evidence: TriggerEvidence::Predicted {
+            state_slot: state.slot,
+            state_version: state.version,
+            instruction_index: event.instruction_index,
+        },
+        trigger_id: TriggerId(hash.finalize().into()),
+        trigger_venue: impact.venue,
+        target_mint: impact.target_mint,
+        trigger_pool: impact.pool,
+        trigger_slot: event.slot,
+        observed_at: event.received_at,
+        observed_at_unix_ms: event.received_at_unix_ms,
+        trigger_signature: event.signature.clone(),
+        trigger_trade_quote_lamports: impact.quote_lamports,
+        trigger_trade_side: if impact.is_buy {
+            MaterialTradeSide::Buy
+        } else {
+            MaterialTradeSide::Sell
+        },
+        price_move_bps,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_invalidation_lane_discards_cache_without_blocking_authoritative_events() {
+        let pool = Address::new([1; 32]);
+        let (tracked_sender, tracked) = watch::channel(BTreeSet::from([pool]));
+        let (commands, _receiver) = mpsc::channel(1);
+        commands.try_send(StateCommand::Reset).unwrap();
+        let (_, intents) = mpsc::channel(1);
+        let (_, signals) = mpsc::channel(1);
+        let invalidate_all = Arc::new(AtomicBool::new(false));
+        let handle = ShredHandle {
+            tracked,
+            invalidate_all: Arc::clone(&invalidate_all),
+            stats: Arc::new(ShredStats::default()),
+            intents,
+            commands,
+            signals,
+        };
+        handle.invalidate_if_tracked(Address::new([2; 32]));
+        assert!(!invalidate_all.load(Ordering::Acquire));
+        handle.invalidate_if_tracked(pool);
+        assert!(invalidate_all.load(Ordering::Acquire));
+        drop(tracked_sender);
+    }
+}

@@ -65,6 +65,7 @@ impl fmt::Debug for SecretString {
 
 #[derive(Clone)]
 pub struct SearcherConfig {
+    pub shred: crate::shred::config::ShredConfig,
     pub source_freshness: arb_contracts::SourceFreshnessPolicy,
     pub rpc_url: String,
     pub snapshot_rpc_url: String,
@@ -169,6 +170,24 @@ impl SearcherConfig {
         let selection_mode = SelectionMode::from_str(
             &env::var("SEARCHER_SELECTION_MODE").unwrap_or_else(|_| "material-event".to_owned()),
         )?;
+        let shred = crate::shred::config::ShredConfig {
+            mode: env::var("SEARCHER_SIGNAL_MODE")
+                .unwrap_or_else(|_| "yellowstone".to_owned())
+                .parse()?,
+            entry_url: optional("SEARCHER_SHRED_ENTRY_URL"),
+            max_age: Duration::from_millis(parse("SEARCHER_SHRED_MAX_EVENT_AGE_MS", "1000")?),
+            state_max_age: Duration::from_millis(parse("SEARCHER_SHRED_STATE_MAX_AGE_MS", "2000")?),
+            state_max_lag_slots: source_freshness.max_lag_slots,
+            queue_capacity: parse("SEARCHER_SHRED_QUEUE_CAPACITY", "32")?,
+            cache_capacity: parse("SEARCHER_SHRED_ACCOUNT_CACHE_CAPACITY", "512")?,
+            max_visited_bins: parse("SEARCHER_SHRED_MAX_VISITED_BINS", "256")?,
+        };
+        shred.validate()?;
+        if shred.mode != crate::shred::config::SignalMode::Yellowstone
+            && selection_mode != SelectionMode::MaterialEvent
+        {
+            bail!("shred signal modes require material-event selection");
+        }
         let material_reference_arb_lamports: u64 =
             parse("SEARCHER_MATERIAL_REFERENCE_ARB_LAMPORTS", "5000000")?;
         let material_amount_multiplier: u64 = parse("SEARCHER_MATERIAL_AMOUNT_MULTIPLIER", "10")?;
@@ -321,6 +340,7 @@ impl SearcherConfig {
             SelectionMode::HistoricalSpam => parse("SEARCHER_MIN_PUMP_SWAP_QUOTE_LAMPORTS", "0")?,
         };
         Ok(Self {
+            shred,
             source_freshness,
             rpc_url,
             snapshot_rpc_url,

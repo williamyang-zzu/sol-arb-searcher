@@ -47,7 +47,7 @@ pub fn summary(path: &Path, since_ms: u64) -> Result<()> {
 pub fn material_events(path: &Path, since_ms: u64, limit: usize) -> Result<()> {
     let connection = Connection::open(path).context("failed to open Monitor database")?;
     let mut events = connection.prepare(
-        "SELECT observed_at_ms, trigger_id, target_mint, trigger_venue, trigger_pool, trigger_slot, trigger_trade_side, trigger_trade_quote_lamports, trigger_price_move_bps FROM events WHERE observed_at_ms >= ?1 AND stage = 'material-event-detected' ORDER BY observed_at_ms DESC, id DESC LIMIT ?2",
+        "SELECT observed_at_ms, trigger_id, target_mint, trigger_venue, trigger_pool, trigger_slot, trigger_trade_side, trigger_trade_quote_lamports, trigger_price_move_bps, stage, trigger_evidence, shred_lead_ms, executed_price_move_bps FROM events WHERE observed_at_ms >= ?1 AND stage IN ('material-event-detected','shred-predicted','shred-confirmed','shred-target-failed') ORDER BY observed_at_ms DESC, id DESC LIMIT ?2",
     )?;
     let mut routes = connection.prepare(
         "SELECT stage, COALESCE(pump_pool,''), COALESCE(meteora_pool,''), COALESCE(route_rejection_reason,'') FROM events WHERE trigger_id = ?1 AND stage IN ('cross-venue-route-rejected','cross-venue-route-selected') ORDER BY observed_at_ms, id",
@@ -63,13 +63,30 @@ pub fn material_events(path: &Path, since_ms: u64, limit: usize) -> Result<()> {
             row.get::<_, String>(6)?,
             row.get::<_, u64>(7)?,
             row.get::<_, u32>(8)?,
+            row.get::<_, String>(9)?,
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, Option<i64>>(11)?,
+            row.get::<_, Option<u32>>(12)?,
         ))
     })?;
     for row in rows {
-        let (observed, trigger_id, target, venue, trigger_pool, slot, side, quote, price_move) =
-            row?;
+        let (
+            observed,
+            trigger_id,
+            target,
+            venue,
+            trigger_pool,
+            slot,
+            side,
+            quote,
+            price_move,
+            stage,
+            evidence,
+            lead,
+            executed_movement,
+        ) = row?;
         println!(
-            "material_event observed_at_ms={observed} trigger_id={trigger_id} target_mint={target} trigger_venue={venue} trigger_pool={trigger_pool} trigger_slot={slot} side={side} quote_lamports={quote} price_move_bps={price_move}"
+            "material_event observed_at_ms={observed} trigger_id={trigger_id} target_mint={target} trigger_venue={venue} trigger_pool={trigger_pool} trigger_slot={slot} side={side} quote_lamports={quote} price_move_bps={price_move} stage={stage} evidence={evidence:?} shred_lead_ms={lead:?} executed_price_move_bps={executed_movement:?}"
         );
         let route_rows = routes.query_map(params![&trigger_id], |row| {
             Ok((

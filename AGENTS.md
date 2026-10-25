@@ -26,6 +26,8 @@ to unrelated concerns:
   `docs/architecture-decisions.md`.
 - Current development modes, module ownership, change-impact rules, and test
   ladder: `docs/development-testing-handoff.md`.
+- Active work, exact verification status and next steps: `docs/work-status.md`.
+- Optional Entry signal design and remote gates: `docs/shred-integration.md`.
 - First physical-server deployment acceptance:
   `docs/remote-deployment-handoff.md` together with `ops/AGENTS.md`.
 
@@ -147,6 +149,8 @@ creating it.
 
 - A new development or test session must read
   `docs/development-testing-handoff.md` before proposing structural work.
+- Also read `docs/work-status.md`; do not infer completion of active work from
+  older test counts or conversation history. Update it at meaningful checkpoints.
 - `material-event` is the accepted default path. `historical-spam` is explicit
   compatibility behavior and must not silently shape new default semantics.
 - Later ADRs may supersede the default role of earlier accepted mechanisms while

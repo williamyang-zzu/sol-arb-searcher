@@ -19,6 +19,14 @@ targets, sign transactions, or broadcast.
   candidate policy into snapshots.
 - TypeScript may verify official-SDK parity but must not become the production
   decoder or quote source of truth.
+- Optional `impact` adapters estimate one supported direct target Swap from an
+  immutable complete cohort. They do not prove whole-transaction success, search
+  cross-pool profit, choose the trader's amount, or mutate authoritative state.
+  Keep supported Token extensions/input-account subsets explicit. Unknown state,
+  insufficient target coverage and excessive traversal must not fabricate impact.
+- Mirrored pure integer/layout primitives have recorded source hashes in
+  `docs/shred-integration.md`. Keep their rounding vectors and IDL checks; do not
+  reintroduce the Program's smaller search-policy caps into target prediction.
 
 ## Verification
 

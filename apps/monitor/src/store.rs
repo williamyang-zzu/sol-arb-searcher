@@ -465,8 +465,12 @@ fn ensure_columns(connection: &Connection, table: &str, definitions: &[&str]) ->
     Ok(())
 }
 
-fn event_column_definitions() -> [&'static str; 18] {
+fn event_column_definitions() -> [&'static str; 22] {
     [
+        "trigger_evidence TEXT",
+        "shred_lead_ms INTEGER",
+        "shred_counters TEXT",
+        "executed_price_move_bps INTEGER",
         "trigger_venue TEXT",
         "trigger_pool TEXT",
         "trigger_slot INTEGER",
@@ -581,6 +585,7 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
     if inserted == 0 {
         return Ok(());
     }
+    transaction.execute("UPDATE events SET trigger_evidence=?1,shred_lead_ms=?2,shred_counters=?3,executed_price_move_bps=?4 WHERE producer=?5 AND boot_id=?6 AND sequence=?7",params![payload.trigger_evidence.map(|e|serde_json::to_string(&e)).transpose()?,payload.shred_lead_ms,payload.shred_counters.as_ref().map(serde_json::to_string).transpose()?,payload.executed_price_move_bps,producer,event.boot_id.as_slice(),to_i64(event.sequence)?])?;
     transaction.execute(
         "UPDATE events SET broadcast_mode=?1,configured_tip_lamports=?2,paid_tip_lamports=?3,broadcast_ack_latency_ms=?4,net_wsol_delta_after_all_fees_lamports=?5 WHERE producer=?6 AND boot_id=?7 AND sequence=?8",
         params![payload.broadcast_mode.map(arb_contracts::monitor::MonitorBroadcastMode::as_str),
@@ -941,7 +946,61 @@ mod tests {
         assert!(columns.contains("burst_send_index"));
         assert!(columns.contains("paid_tip_lamports"));
         assert!(columns.contains("broadcast_ack_latency_ms"));
+        assert!(columns.contains("trigger_evidence"));
+        assert!(columns.contains("shred_counters"));
+        assert!(columns.contains("executed_price_move_bps"));
         drop(statement);
+        drop(connection);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn prediction_evidence_and_correlation_are_durable_without_an_execution_attempt() {
+        let path = std::env::temp_dir().join(format!(
+            "sol-arb-shred-journal-{}-{}.sqlite3",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        initialize(&path, 14).unwrap();
+        let mut connection = open(&path).unwrap();
+        let mut item = material_event(1, MonitorStage::ShredConfirmed);
+        item.payload.trigger_evidence = Some(arb_contracts::TriggerEvidence::Predicted {
+            state_slot: 98,
+            state_version: 7,
+            instruction_index: 2,
+        });
+        item.payload.shred_lead_ms = Some(-20);
+        item.payload.executed_price_move_bps = Some(800);
+        assert!(item.validate().is_ok());
+        write_batch(
+            &mut connection,
+            &[WriteRequest {
+                event: item,
+                acknowledgement: oneshot::channel().0,
+            }],
+        )
+        .unwrap();
+        let (evidence, lead, movement): (String, i64, u32) = connection
+            .query_row(
+                "SELECT trigger_evidence,shred_lead_ms,executed_price_move_bps FROM events",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<arb_contracts::TriggerEvidence>(&evidence).unwrap(),
+            arb_contracts::TriggerEvidence::Predicted {
+                state_slot: 98,
+                state_version: 7,
+                instruction_index: 2
+            }
+        );
+        assert_eq!(lead, -20);
+        assert_eq!(movement, 800);
+        let attempts: u64 = connection
+            .query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(attempts, 0);
         drop(connection);
         let _ = fs::remove_file(path);
     }

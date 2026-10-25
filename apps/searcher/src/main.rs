@@ -134,6 +134,12 @@ struct MaterialContextLease {
     latest_event_observed_at_unix_ms: u64,
 }
 
+struct ExecutedEvidence {
+    received_at: Instant,
+    movement: Option<u32>,
+    confirmed: bool,
+}
+
 struct MaterialRuntime {
     detector: MaterialEventDetector,
     pending: VecDeque<PendingMaterialEvent>,
@@ -147,6 +153,12 @@ struct MaterialRuntime {
     capacity: usize,
     diagnostics: MaterialDiagnostics,
     monitor: MonitorClient,
+    executed_targets: HashSet<(String, Address)>,
+    executed_evidence: BTreeMap<(String, Address), ExecutedEvidence>,
+    executed_order: VecDeque<(String, Address)>,
+    predicted_published: VecDeque<TriggerEnvelope>,
+    predicted_observed: VecDeque<MaterialSignal>,
+    failed_targets: VecDeque<String>,
 }
 
 impl MaterialRuntime {
@@ -178,6 +190,12 @@ impl MaterialRuntime {
             capacity,
             diagnostics: MaterialDiagnostics::default(),
             monitor: MonitorClient::disabled(),
+            executed_targets: HashSet::new(),
+            executed_evidence: BTreeMap::new(),
+            executed_order: VecDeque::new(),
+            predicted_published: VecDeque::new(),
+            predicted_observed: VecDeque::new(),
+            failed_targets: VecDeque::new(),
         }
     }
 
@@ -187,6 +205,17 @@ impl MaterialRuntime {
     }
 
     fn enqueue(&mut self, selection: MaterialRouteSelection, signal: MaterialSignal) {
+        if signal.evidence.is_predicted() && self.failed_targets.contains(&signal.trigger_signature)
+        {
+            return;
+        }
+        if signal.evidence.is_predicted()
+            && self
+                .executed_targets
+                .contains(&(signal.trigger_signature.clone(), signal.trigger_pool))
+        {
+            return;
+        }
         if !self.seen.insert(signal.trigger_id) {
             return;
         }
@@ -272,8 +301,10 @@ impl MaterialRuntime {
         for item in &self.pending {
             minimums
                 .entry(item.selection.scope)
-                .and_modify(|slot: &mut u64| *slot = (*slot).max(item.signal.trigger_slot))
-                .or_insert(item.signal.trigger_slot);
+                .and_modify(|slot: &mut u64| {
+                    *slot = (*slot).max(signal_context_floor(&item.signal));
+                })
+                .or_insert(signal_context_floor(&item.signal));
         }
         minimums
     }
@@ -348,6 +379,133 @@ impl MaterialRuntime {
         self.context_leases.clear();
         self.seen.clear();
         self.seen_order.clear();
+        self.executed_targets.clear();
+        self.executed_evidence.clear();
+        self.executed_order.clear();
+        self.predicted_published.clear();
+        self.predicted_observed.clear();
+        self.failed_targets.clear();
+    }
+
+    fn record_executed(&mut self, signature: &str, pool: Address, received_at: Instant) -> bool {
+        let key = (signature.to_owned(), pool);
+        self.executed_evidence
+            .entry(key.clone())
+            .or_insert(ExecutedEvidence {
+                received_at,
+                movement: None,
+                confirmed: false,
+            });
+        self.pending.retain(|p| {
+            !(p.signal.evidence.is_predicted()
+                && p.signal.trigger_signature == signature
+                && p.signal.trigger_pool == pool)
+        });
+        if self.executed_targets.insert(key.clone()) {
+            self.executed_order.push_back(key);
+        }
+        while self.executed_order.len() > 8192 {
+            if let Some(key) = self.executed_order.pop_front() {
+                self.executed_targets.remove(&key);
+                self.executed_evidence.remove(&key);
+            }
+        }
+        self.predicted_published.iter().any(|e| {
+            e.trigger.trigger_signature == signature
+                && (e.trigger.candidate.key.pump_pool == pool
+                    || e.trigger.candidate.key.meteora_pool == pool)
+        })
+    }
+
+    fn compare_executed(&mut self, signature: &str, pool: Address, movement: Option<u32>) {
+        let key = (signature.to_owned(), pool);
+        if let Some(evidence) = self.executed_evidence.get_mut(&key) {
+            evidence.movement = movement;
+        }
+        self.emit_confirmation(&key);
+    }
+
+    fn record_prediction(&mut self, signal: MaterialSignal) {
+        let key = (signal.trigger_signature.clone(), signal.trigger_pool);
+        if self.failed_targets.contains(&signal.trigger_signature) {
+            let _ = self.monitor.try_emit(material_event_monitor_payload(
+                &signal,
+                MonitorStage::ShredTargetFailed,
+            ));
+        }
+        self.predicted_observed.push_back(signal);
+        while self.predicted_observed.len() > 8192 {
+            self.predicted_observed.pop_front();
+        }
+        self.emit_confirmation(&key);
+    }
+
+    fn emit_confirmation(&mut self, key: &(String, Address)) {
+        let Some(signal) = self
+            .predicted_observed
+            .iter()
+            .find(|s| s.trigger_signature == key.0 && s.trigger_pool == key.1)
+        else {
+            return;
+        };
+        let Some(evidence) = self.executed_evidence.get_mut(key).filter(|e| !e.confirmed) else {
+            return;
+        };
+        evidence.confirmed = true;
+        let mut payload = material_event_monitor_payload(signal, MonitorStage::ShredConfirmed);
+        payload.executed_price_move_bps = evidence.movement;
+        payload.shred_lead_ms = Some(signed_lead_ms(evidence.received_at, signal.observed_at));
+        let _ = self.monitor.try_emit(payload);
+    }
+
+    fn target_failed(&mut self, signature: &str) {
+        if self.failed_targets.iter().any(|s| s == signature) {
+            return;
+        }
+        self.failed_targets.push_back(signature.to_owned());
+        while self.failed_targets.len() > 8192 {
+            self.failed_targets.pop_front();
+        }
+        if let Some(signal) = self
+            .predicted_observed
+            .iter()
+            .find(|s| s.trigger_signature == signature)
+        {
+            let _ = self.monitor.try_emit(material_event_monitor_payload(
+                signal,
+                MonitorStage::ShredTargetFailed,
+            ));
+        }
+        self.pending.retain(|p| {
+            !(p.signal.evidence.is_predicted() && p.signal.trigger_signature == signature)
+        });
+        for envelope in &mut self.predicted_published {
+            if envelope.trigger.trigger_signature == signature && !envelope.target_failed {
+                self.sequence = self.sequence.saturating_add(1);
+                envelope.sequence = self.sequence;
+                envelope.target_failed = true;
+                let _ = self.sender.send(envelope.clone());
+            }
+        }
+    }
+}
+
+fn signal_context_floor(signal: &MaterialSignal) -> u64 {
+    match signal.evidence {
+        arb_contracts::TriggerEvidence::Executed => signal.trigger_slot,
+        arb_contracts::TriggerEvidence::Predicted { state_slot, .. } => state_slot,
+    }
+}
+
+fn signed_lead_ms(executed: Instant, entry: Instant) -> i64 {
+    let (duration, positive) = executed
+        .checked_duration_since(entry)
+        .map_or_else(|| (entry.duration_since(executed), false), |v| (v, true));
+    let ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+    if positive {
+        ms
+    } else {
+        -ms
     }
 }
 
@@ -356,6 +514,7 @@ fn material_event_monitor_payload(
     stage: MonitorStage,
 ) -> MonitorEventPayload {
     let mut payload = MonitorEventPayload::new(stage);
+    payload.trigger_evidence = Some(signal.evidence);
     payload.trigger_id = Some(signal.trigger_id);
     payload.target_mint = Some(signal.target_mint);
     payload.trigger_venue = Some(signal.trigger_venue);
@@ -678,6 +837,15 @@ async fn main() -> Result<()> {
         config.snapshot_page_size,
     )?;
     let mut head_receiver = spawn_head_probe(reconciler.clone(), config.source_freshness.max_age);
+    let shred_enabled =
+        config.shred.mode != sol_arb_searcher::shred::config::SignalMode::Yellowstone;
+    let mut shred = sol_arb_searcher::shred::runtime::spawn(
+        config.shred.clone(),
+        reconciler.clone(),
+        config.material_event,
+    );
+    let (target_outcome_sender, mut target_outcome_receiver) = mpsc::channel(1024);
+    tracing::info!(signal_mode=?config.shred.mode,"signal source selected; Yellowstone remains authoritative");
     let mut stream_freshness = StreamFreshness::default();
     let mut last_health_publish = None::<Instant>;
     let mut last_health_ready = false;
@@ -700,6 +868,7 @@ async fn main() -> Result<()> {
                     .map(|token| token.expose().to_owned()),
                 config.grpc_connect_timeout,
             )?
+            .with_target_outcomes(shred_enabled.then_some(target_outcome_sender))
             .with_runtime_replay(
                 runtime_cursor_receiver,
                 connection_epoch_sender,
@@ -821,6 +990,35 @@ async fn main() -> Result<()> {
         let mut emit_diagnostics = false;
         let mut evaluation_due = false;
         tokio::select! {
+            Some(mut intent) = shred.intents.recv(), if shred_enabled => {
+                if registry.health() == RegistryHealth::Synced
+                    && *source_ready_receiver.borrow()
+                    && *connection_epoch_receiver.borrow() == source_connection_id
+                    && stream_freshness.evaluate(config.source_freshness, true, *head_receiver.borrow(), Instant::now()).0.ready
+                    && registry.universe().target_for_pool(intent.intent.pool()).is_some_and(|mint| registry.universe().entry(mint).is_some_and(|e| !e.meteora_pairs.is_empty()))
+                {
+                    intent.source_epoch = source_connection_id;
+                    let _ = shred.commands.try_send(sol_arb_searcher::shred::runtime::StateCommand::Predict(intent));
+                }
+            }
+            Some((signal_epoch, signal)) = shred.signals.recv(), if shred_enabled => {
+                let healthy = registry.health() == RegistryHealth::Synced && *source_ready_receiver.borrow()
+                    && *connection_epoch_receiver.borrow() == source_connection_id
+                    && stream_freshness.evaluate(config.source_freshness, true, *head_receiver.borrow(), Instant::now()).0.ready;
+                if healthy && signal_epoch == source_connection_id && signal.observed_at.elapsed() <= config.shred.max_age {
+                    material_runtime.record_prediction(signal.clone());
+                    let _ = material_runtime.monitor.try_emit(material_event_monitor_payload(&signal, MonitorStage::ShredPredicted));
+                    if config.shred.mode.publishes_predictions() {
+                        let evaluation = registry.evaluate_material_route_for_event(signal.target_mint,signal.trigger_venue,signal.trigger_pool);
+                        if let Some(selection) = evaluation.selection { material_runtime.enqueue(selection, signal); }
+                    }
+                }
+            }
+            Some(outcome) = target_outcome_receiver.recv(), if shred_enabled => {
+                if outcome.connection_id == source_connection_id && outcome.failed {
+                    material_runtime.target_failed(&outcome.signature);
+                }
+            }
             swap = swap_receiver.recv() => {
                 let Some(swap) = swap else {
                     break;
@@ -870,6 +1068,9 @@ async fn main() -> Result<()> {
                     registry.observe_slot(live_head_slot);
                     registry.observe_slot(swap.slot());
                     let material_observation = swap.clone();
+                    let executed_signature = match &swap { SwapObservation::Pump { id, .. } | SwapObservation::Meteora { id, .. } => &id.signature };
+                    let predicted_already_published = shred_enabled && material_runtime.record_executed(executed_signature, swap.pool(), swap.ingress_observed_at());
+                    if shred_enabled { shred.invalidate_if_tracked(swap.pool()); }
                     let meteora_target_is_x = registry.meteora_target_is_x(swap.pool());
                     let meteora_material_context = meteora_target_is_x
                         .zip(registry.meteora_bin_step(swap.pool()))
@@ -903,6 +1104,8 @@ async fn main() -> Result<()> {
                                     unix_ms()?,
                                     config.material_event,
                                 );
+                                let signature = match &material_observation { SwapObservation::Pump {id,..}|SwapObservation::Meteora{id,..}=>&id.signature };
+                                if shred_enabled { material_runtime.compare_executed(signature,material_observation.pool(),evaluation.price_move_bps); }
                                 if is_pump {
                                     if let Some(movement_bps) = evaluation.price_move_bps {
                                         material_runtime.diagnostics.pump_movement_computed =
@@ -935,7 +1138,7 @@ async fn main() -> Result<()> {
                                         .price_move_pass
                                         .saturating_add(1);
                                 }
-                                if let Some(signal) = evaluation.signal {
+                                if let Some(signal) = evaluation.signal.filter(|_|!predicted_already_published) {
                                     material_runtime.diagnostics.detected = material_runtime
                                         .diagnostics
                                         .detected
@@ -1377,6 +1580,7 @@ async fn main() -> Result<()> {
                 // readiness or the live slot clock must never overtake them.
                 match event {
                     ChainEvent::ConnectionStarted { connection_id, mode } => {
+                        if shred_enabled { shred.invalidate_all.store(true,std::sync::atomic::Ordering::Release); }
                         let is_initial = source_connection_id == 0;
                         source_connection_id = connection_id;
                         consumer_progress.begin_connection(connection_id);
@@ -1530,6 +1734,7 @@ async fn main() -> Result<()> {
                 }
                 match event {
                     ChainEvent::Account(account) => {
+                        if shred_enabled { shred.invalidate_if_tracked(account.address); }
                         let impact = apply_account_update(
                             &account,
                             event_time,
@@ -1751,6 +1956,13 @@ async fn main() -> Result<()> {
         }
         last_health_ready = source_health.ready;
         if emit_diagnostics {
+            if shred_enabled {
+                let counters = shred.stats.snapshot();
+                tracing::info!(?counters, "shred signal lane diagnostics");
+                let mut payload = MonitorEventPayload::new(MonitorStage::ShredStatus);
+                payload.shred_counters = Some(counters);
+                let _ = material_runtime.monitor.try_emit(payload);
+            }
             tracing::info!(
                 connection_id = source_connection_id,
                 consumer_completed_slot = consumer_progress.completed_slot,
@@ -1784,6 +1996,12 @@ async fn main() -> Result<()> {
         {
             let pinned_scopes = material_runtime.pinned_scopes();
             let minimum_context_slots = material_runtime.minimum_context_slots();
+            let predicted_scopes = material_runtime
+                .pending
+                .iter()
+                .filter(|p| p.signal.evidence.is_predicted())
+                .map(|p| p.selection.scope)
+                .collect::<BTreeSet<_>>();
             let pending_triggers = material_runtime
                 .pending
                 .iter()
@@ -1804,6 +2022,7 @@ async fn main() -> Result<()> {
                     semaphore: &materialization_semaphore,
                     pinned_scopes: &pinned_scopes,
                     minimum_context_slots: &minimum_context_slots,
+                    predicted_scopes: &predicted_scopes,
                     pending_triggers: &pending_triggers,
                     context_routes: &context_routes,
                 },
@@ -2054,6 +2273,7 @@ struct MaterializationReconcileContext<'a> {
     semaphore: &'a Arc<Semaphore>,
     pinned_scopes: &'a BTreeSet<MaterializationScope>,
     minimum_context_slots: &'a BTreeMap<MaterializationScope, u64>,
+    predicted_scopes: &'a BTreeSet<MaterializationScope>,
     pending_triggers: &'a BTreeMap<MaterializationScope, TriggerId>,
     context_routes: &'a BTreeMap<MaterializationScope, CandidateKey>,
 }
@@ -2186,6 +2406,15 @@ fn reconcile_materialization_scope(
             .insert(scope, now + Duration::from_secs(1));
         return;
     };
+    // The predicted lane may prepare from its real pre-target baseline. Never
+    // relabel that cohort as target-slot state; real events retain their fence.
+    if let Some(minimum) = context
+        .minimum_context_slots
+        .get(&scope)
+        .filter(|_| context.predicted_scopes.contains(&scope))
+    {
+        request.min_context_slot = *minimum;
+    }
     if !admission_due && context.config.selection_mode == SelectionMode::MaterialEvent {
         if let Some(key) = context.context_routes.get(&scope).copied().or_else(|| {
             registry
@@ -2237,6 +2466,15 @@ fn publish_ready_material_triggers(
     let current_slot = registry.latest_slot();
     let mut retained = VecDeque::with_capacity(runtime.pending.len());
     while let Some(mut pending) = runtime.pending.pop_front() {
+        if pending.signal.evidence.is_predicted()
+            && pending.signal.observed_at.elapsed() > config.shred.max_age
+        {
+            let mut payload =
+                material_event_monitor_payload(&pending.signal, MonitorStage::TriggerExpired);
+            payload.normalized_error = Some("shred-pending-age-expired".to_owned());
+            let _ = runtime.monitor.try_emit(payload);
+            continue;
+        }
         if !event_window_checked(checked_triggers, &pending) {
             retained.push_back(pending);
             continue;
@@ -2267,7 +2505,7 @@ fn publish_ready_material_triggers(
         // A Material Event may arrive while the same route is already warm.
         // Never publish that event with the older cached coverage: retain it
         // until the forced materialization is fenced at or after the event.
-        if context.source_slot < pending.signal.trigger_slot {
+        if context.source_slot < signal_context_floor(&pending.signal) {
             retained.push_back(pending);
             continue;
         }
@@ -2304,10 +2542,12 @@ fn publish_ready_material_triggers(
         runtime.sequence = runtime.sequence.saturating_add(1);
         let signal = pending.signal.clone();
         let envelope = TriggerEnvelope {
+            target_failed: false,
             schema_version: CURRENT_TRIGGER_SCHEMA_VERSION,
             stream_epoch: runtime.epoch,
             sequence: runtime.sequence,
             trigger: ExecutionTrigger {
+                evidence: signal.evidence,
                 trigger_id: signal.trigger_id,
                 execution_profile_id: config.profile_id,
                 trigger_venue: signal.trigger_venue,
@@ -2322,6 +2562,7 @@ fn publish_ready_material_triggers(
             },
         };
         let mut monitor_payload = MonitorEventPayload::new(MonitorStage::TriggerPublished);
+        monitor_payload.trigger_evidence = Some(envelope.trigger.evidence);
         monitor_payload.trigger_id = Some(envelope.trigger.trigger_id);
         monitor_payload.candidate_id = Some(envelope.trigger.candidate.candidate_id);
         monitor_payload.target_mint = Some(envelope.trigger.candidate.key.target_mint);
@@ -2330,7 +2571,18 @@ fn publish_ready_material_triggers(
         monitor_payload.source_slot = Some(envelope.trigger.candidate.snapshot.source_slot);
         monitor_payload.valid_until_slot = Some(envelope.trigger.valid_until_slot);
         let lease_candidate = envelope.trigger.candidate.clone();
+        let predicted_envelope = envelope
+            .trigger
+            .evidence
+            .is_predicted()
+            .then(|| envelope.clone());
         if runtime.sender.send(envelope).is_ok() {
+            if let Some(envelope) = predicted_envelope {
+                runtime.predicted_published.push_back(envelope);
+                while runtime.predicted_published.len() > 128 {
+                    runtime.predicted_published.pop_front();
+                }
+            }
             runtime.diagnostics.published = runtime.diagnostics.published.saturating_add(1);
             let _ = runtime.monitor.try_emit(monitor_payload);
             runtime.retain_context_lease(
@@ -2694,6 +2946,7 @@ mod tests {
             scope: MaterializationScope::Exact(key),
         };
         let signal = MaterialSignal {
+            evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([4; 32]),
             trigger_venue: TriggerVenue::Pump,
             target_mint: key.target_mint,
@@ -2877,6 +3130,7 @@ mod tests {
             }
         };
         let signal = |byte, key: CandidateKey| MaterialSignal {
+            evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([byte; 32]),
             trigger_venue: TriggerVenue::Pump,
             target_mint: key.target_mint,
@@ -2917,6 +3171,94 @@ mod tests {
         assert_eq!(runtime.pending[1].selection, second_route);
     }
 
+    fn predicted_fixture() -> (MaterialSignal, MaterialRouteSelection) {
+        let key = CandidateKey {
+            target_mint: Address::new([1; 32]),
+            pump_pool: Address::new([2; 32]),
+            meteora_pool: Address::new([3; 32]),
+        };
+        (
+            MaterialSignal {
+                evidence: arb_contracts::TriggerEvidence::Predicted {
+                    state_slot: 98,
+                    state_version: 1,
+                    instruction_index: 0,
+                },
+                trigger_id: TriggerId([7; 32]),
+                trigger_venue: TriggerVenue::Pump,
+                target_mint: key.target_mint,
+                trigger_pool: key.pump_pool,
+                trigger_slot: 100,
+                observed_at: Instant::now(),
+                observed_at_unix_ms: 1000,
+                trigger_signature: "same-target-invocation".to_owned(),
+                trigger_trade_quote_lamports: 1000,
+                trigger_trade_side: MaterialTradeSide::Buy,
+                price_move_bps: 1000,
+            },
+            MaterialRouteSelection {
+                key,
+                scope: MaterializationScope::Exact(key),
+            },
+        )
+    }
+
+    #[test]
+    fn executed_confirmation_replaces_unpublished_prediction_without_double_activation() {
+        let (sender, _) = broadcast::channel(4);
+        let mut runtime = MaterialRuntime::new(sender, 1, 4);
+        let (mut signal, selection) = predicted_fixture();
+        runtime.enqueue(selection, signal.clone());
+        assert_eq!(runtime.minimum_context_slots()[&selection.scope], 98);
+        assert!(!runtime.record_executed(
+            &signal.trigger_signature,
+            signal.trigger_pool,
+            Instant::now()
+        ));
+        assert!(runtime.pending.is_empty());
+        runtime.enqueue(selection, signal.clone());
+        assert!(runtime.pending.is_empty());
+        signal.trigger_id = TriggerId([8; 32]);
+        signal.evidence = arb_contracts::TriggerEvidence::Executed;
+        runtime.enqueue(selection, signal);
+        assert_eq!(runtime.pending.len(), 1);
+        assert_eq!(runtime.minimum_context_slots()[&selection.scope], 100);
+    }
+
+    #[test]
+    fn known_failed_target_cannot_publish_a_prediction_that_finishes_later() {
+        let (sender, _) = broadcast::channel(4);
+        let mut runtime = MaterialRuntime::new(sender, 1, 4);
+        let (signal, selection) = predicted_fixture();
+        runtime.target_failed(&signal.trigger_signature);
+        runtime.enqueue(selection, signal.clone());
+        assert!(runtime.pending.is_empty());
+        let mut next = signal;
+        next.trigger_id = TriggerId([9; 32]);
+        next.trigger_signature = "new-event-same-token".to_owned();
+        runtime.enqueue(selection, next);
+        assert_eq!(runtime.pending.len(), 1);
+    }
+
+    #[test]
+    fn source_lead_uses_ingress_instants_not_queue_processing_time() {
+        let entry = Instant::now();
+        let executed = entry + Duration::from_millis(125);
+        assert_eq!(signed_lead_ms(executed, entry), 125);
+        assert_eq!(signed_lead_ms(entry, executed), -125);
+        assert_eq!(signed_lead_ms(entry, entry), 0);
+        let (sender, _) = broadcast::channel(4);
+        let mut runtime = MaterialRuntime::new(sender, 1, 4);
+        let (signal, _) = predicted_fixture();
+        let key = (signal.trigger_signature.clone(), signal.trigger_pool);
+        // Executed evidence may be processed before a slow prediction finishes.
+        runtime.record_executed(&key.0, key.1, executed);
+        runtime.compare_executed(&key.0, key.1, Some(1234));
+        runtime.record_prediction(signal);
+        assert!(runtime.executed_evidence[&key].confirmed);
+        assert_eq!(runtime.executed_evidence[&key].movement, Some(1234));
+    }
+
     #[test]
     fn material_context_lease_pins_then_expires_a_triggered_route() {
         let (sender, _) = broadcast::channel(4);
@@ -2931,6 +3273,7 @@ mod tests {
             scope: MaterializationScope::Exact(key),
         };
         let signal = MaterialSignal {
+            evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([4; 32]),
             trigger_venue: TriggerVenue::Pump,
             target_mint: key.target_mint,
@@ -3002,6 +3345,7 @@ mod tests {
             scope: MaterializationScope::Exact(key),
         };
         let mut signal = MaterialSignal {
+            evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([1; 32]),
             trigger_venue: TriggerVenue::Pump,
             target_mint: key.target_mint,

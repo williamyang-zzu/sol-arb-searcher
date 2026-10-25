@@ -1,0 +1,12 @@
+// Apache-2.0 service subset, dedicatednodes/shredstream-proxy
+// 40a789cc0dbcf27a22b29f8cb5fcf873a0e29c9b, jito_protos/protos/shredstream.proto.
+syntax = "proto3";
+package shredstream;
+service ShredstreamProxy {
+  rpc SubscribeEntries(SubscribeEntriesRequest) returns (stream Entry);
+}
+message SubscribeEntriesRequest {}
+message Entry {
+  uint64 slot = 1;
+  bytes entries = 2;
+}

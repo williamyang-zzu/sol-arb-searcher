@@ -1,7 +1,7 @@
 use arb_contracts::{
     Address, CandidateId, CandidateKey, CandidateUpdate, ExecutionProfileId, ExecutionTrigger,
-    MarketExecutionContext, ObservedRouteTelemetry, SnapshotRef, TriggerEnvelope, TriggerId,
-    TriggerVenue,
+    MarketExecutionContext, ObservedRouteTelemetry, SnapshotRef, TriggerEnvelope, TriggerEvidence,
+    TriggerId, TriggerVenue,
 };
 use thiserror::Error;
 
@@ -21,6 +21,7 @@ fn address(value: &[u8]) -> Result<Address, TriggerConversionError> {
 impl From<TriggerEnvelope> for pb::TriggerEnvelope {
     fn from(value: TriggerEnvelope) -> Self {
         Self {
+            target_failed: value.target_failed,
             schema_version: u32::from(value.schema_version),
             stream_epoch: value.stream_epoch,
             sequence: value.sequence,
@@ -38,6 +39,21 @@ impl From<ExecutionTrigger> for pb::ExecutionTrigger {
             required_gap_bps: 0,
         });
         Self {
+            evidence_kind: if value.evidence.is_predicted() { 2 } else { 1 },
+            impact_state_slot: match value.evidence {
+                TriggerEvidence::Predicted { state_slot, .. } => state_slot,
+                TriggerEvidence::Executed => 0,
+            },
+            impact_state_version: match value.evidence {
+                TriggerEvidence::Predicted { state_version, .. } => state_version,
+                TriggerEvidence::Executed => 0,
+            },
+            instruction_index: match value.evidence {
+                TriggerEvidence::Predicted {
+                    instruction_index, ..
+                } => instruction_index,
+                TriggerEvidence::Executed => 0,
+            },
             trigger_id: value.trigger_id.0.to_vec(),
             execution_profile_id: value.execution_profile_id.0,
             trigger_venue: match value.trigger_venue {
@@ -103,6 +119,7 @@ impl TryFrom<pb::TriggerEnvelope> for TriggerEnvelope {
 
     fn try_from(value: pb::TriggerEnvelope) -> Result<Self, Self::Error> {
         Ok(Self {
+            target_failed: value.target_failed,
             schema_version: value
                 .schema_version
                 .try_into()
@@ -144,6 +161,20 @@ impl TryFrom<pb::ExecutionTrigger> for ExecutionTrigger {
                 required_gap_bps: value.required_gap_bps,
             });
         Ok(Self {
+            evidence: match value.evidence_kind {
+                1 if value.impact_state_slot == 0
+                    && value.impact_state_version == 0
+                    && value.instruction_index == 0 =>
+                {
+                    TriggerEvidence::Executed
+                }
+                2 => TriggerEvidence::Predicted {
+                    state_slot: value.impact_state_slot,
+                    state_version: value.impact_state_version,
+                    instruction_index: value.instruction_index,
+                },
+                _ => return Err(TriggerConversionError::InvalidEvidence),
+            },
             trigger_id,
             execution_profile_id: ExecutionProfileId(value.execution_profile_id),
             trigger_venue,
@@ -235,6 +266,8 @@ pub enum TriggerConversionError {
     InvalidTriggerIdLength,
     #[error("trigger venue is invalid")]
     InvalidTriggerVenue,
+    #[error("trigger evidence origin is invalid or inconsistent")]
+    InvalidEvidence,
     #[error("schema version cannot be represented")]
     InvalidSchemaVersion,
     #[error("trigger envelope is missing a trigger")]
@@ -258,6 +291,7 @@ mod tests {
             meteora_pool: Address::new([3; 32]),
         };
         ExecutionTrigger {
+            evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([4; 32]),
             execution_profile_id: ExecutionProfileId(5),
             trigger_venue: TriggerVenue::Meteora,
@@ -301,6 +335,7 @@ mod tests {
     #[test]
     fn trigger_envelope_round_trips() {
         let input = TriggerEnvelope {
+            target_failed: false,
             schema_version: CURRENT_TRIGGER_SCHEMA_VERSION,
             stream_epoch: 7,
             sequence: 8,
@@ -308,6 +343,31 @@ mod tests {
         };
         let decoded = TriggerEnvelope::try_from(pb::TriggerEnvelope::from(input.clone()));
         assert_eq!(decoded, Ok(input));
+    }
+
+    #[test]
+    fn predicted_evidence_and_target_failure_round_trip_without_becoming_executed() {
+        let mut trigger = trigger();
+        trigger.evidence = TriggerEvidence::Predicted {
+            state_slot: 9,
+            state_version: 4,
+            instruction_index: 2,
+        };
+        let envelope = TriggerEnvelope {
+            target_failed: true,
+            schema_version: CURRENT_TRIGGER_SCHEMA_VERSION,
+            stream_epoch: 1,
+            sequence: 2,
+            trigger,
+        };
+        assert!(envelope.validate(10).is_ok());
+        assert_eq!(
+            TriggerEnvelope::try_from(pb::TriggerEnvelope::from(envelope.clone())).unwrap(),
+            envelope
+        );
+        let mut unknown = pb::TriggerEnvelope::from(envelope);
+        unknown.trigger.as_mut().unwrap().evidence_kind = 99;
+        assert!(TriggerEnvelope::try_from(unknown).is_err());
     }
 
     #[test]
@@ -347,6 +407,7 @@ mod tests {
     #[test]
     fn malformed_trigger_is_rejected_after_round_trip() {
         let mut value = pb::TriggerEnvelope::from(TriggerEnvelope {
+            target_failed: false,
             schema_version: CURRENT_TRIGGER_SCHEMA_VERSION,
             stream_epoch: 7,
             sequence: 8,

@@ -76,6 +76,7 @@ impl RationalPrice {
 
 #[derive(Clone, Debug)]
 pub struct MaterialSignal {
+    pub evidence: arb_contracts::TriggerEvidence,
     pub trigger_id: TriggerId,
     pub trigger_venue: TriggerVenue,
     pub target_mint: Address,
@@ -168,6 +169,7 @@ impl MaterialEventDetector {
             price_move_bps.is_some_and(|movement| movement >= policy.minimum_price_move_bps);
         let signal = if amount_pass && price_move_pass {
             price_move_bps.map(|movement| MaterialSignal {
+                evidence: arb_contracts::TriggerEvidence::Executed,
                 trigger_id: trigger_id(target_mint, observation.pool(), event.id),
                 trigger_venue: event.venue,
                 target_mint,
@@ -283,7 +285,7 @@ fn normalized_event(
     }
 }
 
-fn meteora_bin_movement_bps(start_bin_id: i32, end_bin_id: i32, bin_step: u16) -> u32 {
+pub(crate) fn meteora_bin_movement_bps(start_bin_id: i32, end_bin_id: i32, bin_step: u16) -> u32 {
     if bin_step == 0 || start_bin_id == end_bin_id {
         return 0;
     }
@@ -318,7 +320,7 @@ fn trigger_id(target: Address, pool: Address, id: &SwapEventId) -> TriggerId {
     TriggerId(hasher.finalize().into())
 }
 
-fn pump_reserve_movement_bps(
+pub(crate) fn pump_reserve_movement_bps(
     kind: PumpSwapKind,
     base_amount: u64,
     pool_quote_reserve_delta: u64,

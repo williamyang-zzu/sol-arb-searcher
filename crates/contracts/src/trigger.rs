@@ -7,7 +7,27 @@ use thiserror::Error;
 
 use crate::{CandidateUpdate, ContractError, ExecutionProfileId};
 
-pub const CURRENT_TRIGGER_SCHEMA_VERSION: u16 = 2;
+pub const CURRENT_TRIGGER_SCHEMA_VERSION: u16 = 3;
+
+/// Evidence origin, independent of the eventual on-chain transaction envelope.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TriggerEvidence {
+    #[default]
+    Executed,
+    Predicted {
+        state_slot: u64,
+        state_version: u64,
+        instruction_index: u32,
+    },
+}
+
+impl TriggerEvidence {
+    #[must_use]
+    pub const fn is_predicted(self) -> bool {
+        matches!(self, Self::Predicted { .. })
+    }
+}
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct TriggerId(pub [u8; 32]);
@@ -51,6 +71,7 @@ pub struct ObservedRouteTelemetry {
 /// attempt identity, submission nonce, message, and signature.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionTrigger {
+    pub evidence: TriggerEvidence,
     pub trigger_id: TriggerId,
     pub execution_profile_id: ExecutionProfileId,
     pub trigger_venue: TriggerVenue,
@@ -72,6 +93,21 @@ impl ExecutionTrigger {
     /// Returns a typed contract error when identity, telemetry, profile,
     /// validity or nested candidate invariants do not hold.
     pub fn validate(&self, observed_slot: u64) -> Result<(), TriggerContractError> {
+        if let TriggerEvidence::Predicted {
+            state_slot,
+            state_version,
+            ..
+        } = self.evidence
+        {
+            // V1 uses a strictly earlier, known baseline, not ambiguous same-slot writes.
+            if state_slot == 0
+                || state_slot >= self.trigger_slot
+                || state_version == 0
+                || self.candidate.snapshot.source_slot < state_slot
+            {
+                return Err(TriggerContractError::InvalidTelemetry);
+            }
+        }
         if self.trigger_id.is_default() {
             return Err(TriggerContractError::DefaultTriggerId);
         }
@@ -98,6 +134,8 @@ impl ExecutionTrigger {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TriggerEnvelope {
+    /// Cancels only unsent work associated with this exact predicted target.
+    pub target_failed: bool,
     pub schema_version: u16,
     pub stream_epoch: u64,
     pub sequence: u64,
@@ -119,6 +157,9 @@ impl TriggerEnvelope {
         }
         if self.stream_epoch == 0 || self.sequence == 0 {
             return Err(TriggerContractError::ZeroVersion);
+        }
+        if self.target_failed && !self.trigger.evidence.is_predicted() {
+            return Err(TriggerContractError::InvalidTelemetry);
         }
         self.trigger.validate(observed_slot)
     }
@@ -155,6 +196,7 @@ mod tests {
             meteora_pool: Address::new([3; 32]),
         };
         ExecutionTrigger {
+            evidence: TriggerEvidence::Executed,
             trigger_id: TriggerId([9; 32]),
             execution_profile_id: ExecutionProfileId(7),
             trigger_venue: TriggerVenue::Pump,
@@ -202,6 +244,38 @@ mod tests {
             trigger().validate(106),
             Err(TriggerContractError::ExpiredTrigger)
         );
+    }
+
+    #[test]
+    fn predicted_baseline_must_be_strictly_pre_target_and_versioned() {
+        let mut value = trigger();
+        for (slot, version) in [(100, 1), (101, 1), (99, 0), (0, 1)] {
+            value.evidence = TriggerEvidence::Predicted {
+                state_slot: slot,
+                state_version: version,
+                instruction_index: 0,
+            };
+            assert!(value.validate(100).is_err());
+        }
+        value.evidence = TriggerEvidence::Predicted {
+            state_slot: 99,
+            state_version: 1,
+            instruction_index: 0,
+        };
+        assert!(value.validate(100).is_ok());
+        value.candidate.snapshot.source_slot = 98;
+        assert!(value.validate(100).is_err());
+        value.candidate.snapshot.source_slot = 100;
+        value.evidence = TriggerEvidence::Executed;
+        assert!(TriggerEnvelope {
+            target_failed: true,
+            schema_version: CURRENT_TRIGGER_SCHEMA_VERSION,
+            stream_epoch: 1,
+            sequence: 1,
+            trigger: value
+        }
+        .validate(100)
+        .is_err());
     }
 
     #[test]

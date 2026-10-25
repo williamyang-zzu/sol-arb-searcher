@@ -2012,6 +2012,44 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   saved full Bin bodies, so these are deterministic behavioral regressions,
   not a claim of exact historical account-state replay or fewer live failures.
 
+## ADR-077: Optional Entry intent signals with authoritative executed fallback
+
+- Status: accepted for local implementation (2026-10-25); live provider and
+  server acceptance OPEN. See `shred-integration.md` and `work-status.md`.
+- Keep Yellowstone as the account/recovery/executed plane. Consume an existing
+  private LocalShred Lite Entry gRPC, not UDP/FEC. Pin the protobuf and upstream
+  EntryBatch layout; use existing legacy/v0 SDK types rather than importing a
+  validator/ledger dependency tree with a different Rust/SDK requirement.
+- Mutually exclusive signal modes preserve default executed behavior, offer a
+  comparison-only shadow lane, and explicitly opt into predicted early signals.
+  Transport selection never grants permission to send or create accounts.
+- V1 predicts one supported direct Swap against a complete immutable coherent
+  RPC cohort, strictly prior to the target slot, bounded by fetch age and slot
+  lag. Two versions/hot-account budgets are finite. Executed events and tracked
+  account changes invalidate relevant state for bounded full-cohort refresh;
+  sliced account fields are never stitched into fake complete state. No
+  cumulative speculative bank or unbounded historical store is introduced.
+- Protocol adapters own instruction/amount/fee/reserve/bin interpretation.
+  Unsupported CPI, multi-swap, extensions, absent state, excessive work and
+  incomplete target fill are Unknown and retain normal executed fallback.
+  Predicting an instruction is not proving the entire transaction succeeds.
+- Normalize at MaterialSignal, NOT successful SwapObservation. Reuse universe,
+  common gates, event-anchored scope, bounded on-demand materialization, actual
+  account-slot evidence and existing Burst/Sender/Program semantics. Relax only
+  prediction-specific target-slot preparation fences; keep general readiness,
+  empty-window, coverage, blockhash and final on-chain profit boundaries.
+- Same supported invocation is deduplicated across sources. A successful result
+  can replace an unpublished prediction or confirm a published one. Known failed
+  targets revoke only their pending/future scheduling; already submitted work is
+  not undone. No token blacklist/cooldown or Top-N ranking is added.
+- Trigger schema v3 explicitly carries origin/baseline/instruction evidence and
+  target-failure notifications over the existing v2 service path (strict schema
+  negotiation rejects mixed binaries). Monitor v5 persists additive evidence,
+  local lead times and lane counters. No Program/IDL/request instruction change.
+- Acceptance distinguishes local generated-wire/loopback regressions from
+  actual proxy compatibility, full-protocol replay, real lead time, coverage and
+  resource profiling on the server. No local fixture establishes those claims.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

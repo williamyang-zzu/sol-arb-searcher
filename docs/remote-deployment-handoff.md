@@ -12,6 +12,15 @@ private target-selection configuration.
 
 ## Current acceptance status
 
+For optional LocalShred integration, FIRST read `work-status.md` and
+`shred-integration.md` (ADR-077). Their local/remote gates supersede any broad
+historical readiness statement below for this new signal path. The Mac task has
+no live Entry endpoint/recording. Begin remote acceptance with explicitly
+send-disabled `shred-shadow`; mode selection alone is not a no-send safeguard.
+Upgrade Searcher, Executor Client and Monitor together for Trigger v3 / Monitor
+v5; do not change the on-chain Program for this integration. Actual provider
+wire, prediction parity, lead time and resources are NOT established by mocks.
+
 The application code, deterministic tests, controlled Surfpool paths, read-only
 Yellowstone observations, Monitor implementation, release builds, and
 mainnet-capable fail-closed boundaries have already been developed locally.

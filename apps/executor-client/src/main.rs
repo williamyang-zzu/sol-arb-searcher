@@ -383,6 +383,7 @@ enum MaterialAccountReadiness {
 
 #[derive(Clone)]
 struct MonitorAttemptContext {
+    evidence: Option<arb_contracts::TriggerEvidence>,
     trigger_id: TriggerId,
     attempt_id: Option<AttemptId>,
     candidate_id: arb_contracts::CandidateId,
@@ -404,6 +405,7 @@ impl MonitorAttemptContext {
         elapsed_ms: u64,
     ) -> Self {
         let context = Self {
+            evidence: Some(trigger.evidence),
             trigger_id: trigger.trigger_id,
             attempt_id: Some(attempt_id),
             candidate_id: trigger.candidate.candidate_id,
@@ -422,6 +424,7 @@ impl MonitorAttemptContext {
 
     fn payload(&self, stage: MonitorStage) -> MonitorEventPayload {
         let mut payload = MonitorEventPayload::new(stage);
+        payload.trigger_evidence = self.evidence;
         payload.trigger_id = Some(self.trigger_id);
         payload.attempt_id = self.attempt_id;
         payload.candidate_id = Some(self.candidate_id);
@@ -465,6 +468,7 @@ impl MonitorAttemptContext {
 
 fn trigger_monitor_payload(trigger: &ExecutionTrigger, stage: MonitorStage) -> MonitorEventPayload {
     let mut payload = MonitorEventPayload::new(stage);
+    payload.trigger_evidence = Some(trigger.evidence);
     payload.trigger_id = Some(trigger.trigger_id);
     payload.candidate_id = Some(trigger.candidate.candidate_id);
     payload.target_mint = Some(trigger.candidate.key.target_mint);
@@ -491,6 +495,7 @@ fn monitor_burst_end_reason(reason: BurstEndReason) -> MonitorBurstEndReason {
         BurstEndReason::Preempted => MonitorBurstEndReason::Preempted,
         BurstEndReason::ContextExpired => MonitorBurstEndReason::ContextExpired,
         BurstEndReason::ExecutionContextFailure => MonitorBurstEndReason::ExecutionContextFailure,
+        BurstEndReason::TargetFailed => MonitorBurstEndReason::TargetFailed,
     }
 }
 
@@ -692,6 +697,7 @@ fn spawn_material_readiness_worker(
                 MonitorStage::TriggerReceived,
             ));
             let context = MonitorAttemptContext {
+                evidence: Some(trigger.evidence),
                 trigger_id: trigger.trigger_id,
                 attempt_id: None,
                 candidate_id: trigger.candidate.candidate_id,
@@ -1017,6 +1023,11 @@ async fn run_material_burst_loop(
             }
         }
         let wake_at = controller
+            .active_trigger()
+            .map(|t|t.trigger_id);
+        if let Some(id)=wake_at { if trigger_queue.is_revoked(id).await { controller.revoke(id); } }
+        for id in trigger_queue.revocations().await { controller.revoke(id); }
+        let wake_at = controller
             .next_wake_at()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(3_600));
         tokio::select! {
@@ -1025,6 +1036,7 @@ async fn run_material_burst_loop(
                 let Some(trigger) = trigger? else {
                     break;
                 };
+                if trigger_queue.is_revoked(trigger.trigger_id).await { continue; }
                 let offered_trigger = trigger.clone();
                 let blockhash = blockhash_receiver.borrow().clone();
                 if !source_is_fresh(&health_receiver, config.source_freshness, &blockhash, config.blockhash_max_age) {
@@ -2533,6 +2545,7 @@ mod tests {
             meteora_pool: Address::new([3; 32]),
         };
         ExecutionTrigger {
+            evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([4; 32]),
             execution_profile_id: ExecutionProfileId(1),
             trigger_venue: TriggerVenue::Pump,

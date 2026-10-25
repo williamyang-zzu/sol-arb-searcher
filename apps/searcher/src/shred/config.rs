@@ -1,0 +1,101 @@
+//! Public mode/budget configuration; error messages never echo endpoints.
+use std::{str::FromStr, time::Duration};
+
+use anyhow::{bail, Result};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SignalMode {
+    #[default]
+    Yellowstone,
+    Shadow,
+    Early,
+}
+
+impl FromStr for SignalMode {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "yellowstone" => Ok(Self::Yellowstone),
+            "shred-shadow" => Ok(Self::Shadow),
+            "shred-early" => Ok(Self::Early),
+            _ => bail!("SEARCHER_SIGNAL_MODE must be yellowstone, shred-shadow or shred-early"),
+        }
+    }
+}
+
+impl SignalMode {
+    #[must_use]
+    pub const fn publishes_predictions(self) -> bool {
+        matches!(self, Self::Early)
+    }
+}
+
+#[derive(Clone)]
+pub struct ShredConfig {
+    pub mode: SignalMode,
+    pub entry_url: Option<String>,
+    pub max_age: Duration,
+    pub state_max_age: Duration,
+    pub state_max_lag_slots: u64,
+    pub queue_capacity: usize,
+    pub cache_capacity: usize,
+    pub max_visited_bins: usize,
+}
+
+impl ShredConfig {
+    /// # Errors
+    /// Rejects missing endpoints, embedded credentials and unbounded budgets.
+    pub fn validate(&self) -> Result<()> {
+        if self.mode != SignalMode::Yellowstone {
+            let Some(url) = self.entry_url.as_ref() else {
+                bail!("SEARCHER_SHRED_ENTRY_URL is required in shred modes");
+            };
+            let url = reqwest::Url::parse(url)
+                .map_err(|_| anyhow::anyhow!("invalid Entry endpoint [redacted]"))?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                bail!("Entry endpoint must use HTTP(S), without embedded credentials or query");
+            }
+        }
+        if self.max_age.is_zero()
+            || self.max_age > Duration::from_secs(10)
+            || self.state_max_age.is_zero()
+            || self.state_max_age > Duration::from_secs(10)
+            || !(1..=1024).contains(&self.queue_capacity)
+            || !(16..=4096).contains(&self.cache_capacity)
+            || !(1..=1024).contains(&self.max_visited_bins)
+        {
+            bail!("invalid bounded Entry age, cache, queue or bin budget");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn modes_are_exclusive_and_unknown_values_fail() {
+        assert_eq!(
+            "yellowstone".parse::<SignalMode>().unwrap(),
+            SignalMode::Yellowstone
+        );
+        assert_eq!(
+            "shred-shadow".parse::<SignalMode>().unwrap(),
+            SignalMode::Shadow
+        );
+        assert_eq!(
+            "shred-early".parse::<SignalMode>().unwrap(),
+            SignalMode::Early
+        );
+        assert!("yellowstone,shred-early".parse::<SignalMode>().is_err());
+        assert!("".parse::<SignalMode>().is_err());
+        assert!(!SignalMode::Yellowstone.publishes_predictions());
+        assert!(!SignalMode::Shadow.publishes_predictions());
+        assert!(SignalMode::Early.publishes_predictions());
+    }
+}

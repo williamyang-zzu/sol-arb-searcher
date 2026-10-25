@@ -291,7 +291,16 @@ impl LocalFilterDiagnostics {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TargetOutcome {
+    pub connection_id: u64,
+    pub signature: String,
+    pub slot: u64,
+    pub failed: bool,
+}
+
 pub struct YellowstoneSource {
+    target_outcomes: Option<mpsc::Sender<TargetOutcome>>,
     endpoint: String,
     x_token: Option<String>,
     connect_timeout: Duration,
@@ -311,6 +320,7 @@ impl YellowstoneSource {
     /// scheme.
     pub fn new(endpoint: &str, x_token: Option<String>, connect_timeout: Duration) -> Result<Self> {
         Ok(Self {
+            target_outcomes: None,
             endpoint: normalize_endpoint(endpoint)?,
             x_token,
             connect_timeout,
@@ -320,6 +330,23 @@ impl YellowstoneSource {
             max_replay_slots: 4096,
             replay_timeout: Duration::from_secs(30),
         })
+    }
+
+    /// Enables consumer-fenced runtime replay without changing the wire schema.
+    #[must_use]
+    pub fn with_target_outcomes(mut self, outcomes: Option<mpsc::Sender<TargetOutcome>>) -> Self {
+        self.target_outcomes = outcomes;
+        self
+    }
+
+    fn subscription(&self, from_slot: Option<u64>) -> SubscribeRequest {
+        let mut request = subscription_request(from_slot);
+        if self.target_outcomes.is_some() {
+            for filter in request.transactions.values_mut() {
+                filter.failed = None;
+            }
+        }
+        request
     }
 
     /// Enables consumer-fenced runtime replay without changing the wire schema.
@@ -404,7 +431,7 @@ impl YellowstoneSource {
             ReplayDecision::Replay { from_slot, .. } => Some(from_slot),
         };
         let subscription = client
-            .subscribe_with_request(Some(subscription_request(requested_from_slot)))
+            .subscribe_with_request(Some(self.subscription(requested_from_slot)))
             .await;
         let (mut request_sink, mut stream) = match subscription {
             Ok(subscription) => subscription,
@@ -420,7 +447,7 @@ impl YellowstoneSource {
                     .await
                     .map_err(|error| staged(FailureStage::Connect, error))?;
                 fallback_client
-                    .subscribe_with_request(Some(subscription_request(None)))
+                    .subscribe_with_request(Some(self.subscription(None)))
                     .await
                     .map_err(|error| staged(FailureStage::Subscribe, error))?
             }
@@ -524,6 +551,18 @@ impl YellowstoneSource {
                             }
                         }
                         Some(UpdateOneof::Transaction(transaction)) => {
+                            if replay_allows_swap(replay_target, replay_live_floor, transaction.slot) {
+                                if let Some(sender) = &self.target_outcomes {
+                                    if let Some(info) = transaction.transaction.as_ref() {
+                                        if let Some(meta) = info.meta.as_ref() {
+                                            // Never forward raw error bytes, endpoint or provider status text.
+                                            let outcome = TargetOutcome { connection_id, signature: bs58::encode(&info.signature).into_string(), slot: transaction.slot, failed: meta.err.is_some() };
+                                            // Losing a known failure must fail closed, not leave a predicted burst running.
+                                            sender.try_send(outcome).map_err(|_| staged(FailureStage::EventQueue, LocalFailure::EventQueueOverflow))?;
+                                        }
+                                    }
+                                }
+                            }
                             let ingress_observed_at = Instant::now();
                             let normalized = normalize_transaction(&transaction, ingress_observed_at)
                                 .map_err(|error| staged(FailureStage::TransactionDecode, error))?;
