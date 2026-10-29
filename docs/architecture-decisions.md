@@ -1765,7 +1765,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 ## ADR-071: Explicit larger client submission-count bounds
 
 - Date: 2026-10-15
-- Status: accepted.
+- Status: accepted; the Smoke total ceiling is superseded by ADR-078. Other
+  decisions below remain unchanged.
 - Scope: configuration validation only; no Program, amount-search, wire-format,
   selection, scheduling or fee-policy change.
 - Decision: permit explicitly configured per-Burst counts up to 3,000 and Smoke
@@ -2049,6 +2050,24 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 - Acceptance distinguishes local generated-wire/loopback regressions from
   actual proxy compatibility, full-protocol replay, real lead time, coverage and
   resource profiling on the server. No local fixture establishes those claims.
+
+## ADR-078: Explicit extended Smoke submission-count ceiling
+
+- Date: 2026-10-27
+- Status: accepted.
+- Scope: client Smoke configuration validation only. Supersedes the 15,000
+  Smoke ceiling in ADR-071 with 30,000; per-Burst ceiling remains 3,000.
+- Rationale: an explicitly authorized longer-duration acceptance must not end
+  early merely because its total count ceiling still reflects a shorter run.
+  Operators must set the runtime count explicitly; the existing example/default
+  of 60 is unchanged. Duration and count remain independent stop conditions.
+- Preserve real-send acknowledgements, amount and fee configuration, cadence,
+  in-flight limits, source freshness, activation/coverage guards, ATA limits and
+  finalization. No Program, account, instruction, Feed or Monitor schema change;
+  no new dependency or automatic increase in runtime send frequency.
+- Verification: boundary acceptance at 30,000 and rejection at 30,001; existing
+  15,000 configuration still accepted; independent duration and ATA guards tested
+  at the enlarged ceiling. Mainnet sending remains a separate operator action.
 
 ## Decision update rule
 

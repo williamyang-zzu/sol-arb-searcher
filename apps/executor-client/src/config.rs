@@ -362,8 +362,8 @@ fn validate_smoke_limits(
     if !(1..=3_600).contains(&duration_secs) {
         bail!("SMOKE_RUN_DURATION_SECS must be between 1 and 3600");
     }
-    if !(1..=15_000).contains(&max_broadcasts) {
-        bail!("SMOKE_MAX_BROADCASTS must be between 1 and 15000");
+    if !(1..=30_000).contains(&max_broadcasts) {
+        bail!("SMOKE_MAX_BROADCASTS must be between 1 and 30000");
     }
     if max_new_target_atas > 50 {
         bail!("SMOKE_MAX_NEW_TARGET_ATAS must not exceed 50");
@@ -528,9 +528,20 @@ mod tests {
         assert_eq!(smoke.max_broadcasts, 15_000);
         assert_eq!(smoke.duration, Duration::from_secs(300));
         assert_eq!(smoke.max_new_target_atas, 10);
-        assert!(validate_smoke_limits(300, 15_001, 10, path()).is_err());
         assert!(validate_smoke_limits(300, 15_000, 51, path()).is_err());
         assert!(validate_smoke_limits(3_601, 15_000, 10, path()).is_err());
+    }
+
+    #[test]
+    fn ten_minute_smoke_accepts_thirty_thousand_with_independent_guards() {
+        let path = || PathBuf::from("target/smoke.json");
+        let smoke = validate_smoke_limits(600, 30_000, 10, path()).unwrap();
+        assert_eq!(smoke.duration, Duration::from_secs(600));
+        assert_eq!(smoke.max_broadcasts, 30_000);
+        assert_eq!(smoke.max_new_target_atas, 10);
+        assert!(validate_smoke_limits(600, 30_001, 10, path()).is_err());
+        assert!(validate_smoke_limits(600, 30_000, 51, path()).is_err());
+        assert!(validate_smoke_limits(3_601, 30_000, 10, path()).is_err());
     }
 
     #[test]

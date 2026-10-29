@@ -1,5 +1,31 @@
 # Current work status
 
+## Current count-bound task — 2026-10-27
+
+The operator paused preparation of a separately authorized Yellowstone Smoke
+run and requested a 30,000 total submission ceiling. The client validator and
+boundary tests, `.env.example`, development handoff and ADR-078 are updated.
+Verification passed: 95 Executor tests (82 library, 13 binary), strict all-target
+Executor Clippy, workspace formatting, Smoke wrapper offline regression and
+diff checks. All three latest local binaries were rebuilt. The default remains
+unchanged, with no Program, cadence, amount, fee, ATA or schema change. The
+run-specific temporary launcher explicitly selects the enlarged count before
+read-only preparation resumes; actual sending remains operator-initiated.
+
+Operator-initiated Yellowstone-only acceptance subsequently completed: ten-minute
+time boundary, 1,084 submitted/acknowledged/landed signatures, all no-profitable-
+direction rollbacks, zero incomplete-quote outcomes, zero expired/unresolved,
+and complete transaction/financial/index coverage. Seven Trigger IDs reached the
+client and four Bursts ran across three mints. No prediction-origin evidence or
+wire mismatch was observed. Source freshness and Sender-capacity skips materially
+limited actual throughput; this is not sustained-rate or 30,000-record load
+acceptance, not profitable-mainnet-path evidence and not LocalShred acceptance.
+Runtime artifacts remain local, not committed fixtures. All run processes stopped.
+
+The earlier optional Entry implementation record below remains historical;
+real LocalShred server acceptance is still open. Do not infer live Entry
+acceptance from a Yellowstone-only Smoke run.
+
 ## Active task — 2026-10-25
 
 Implement the approved optional LocalShred Lite Entry signal path while retaining

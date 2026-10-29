@@ -183,8 +183,10 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
 - A deployment, read-only observation, or simulation request never authorizes
   smoke mode.
 - Client count validation accepts explicitly configured Burst counts up to
-  3,000 and Smoke totals up to 15,000; defaults and the independent duration,
-  in-flight and ATA guards remain unchanged. See ADR-071.
+  3,000 and Smoke totals up to 30,000; defaults and the independent duration,
+  in-flight and ATA guards remain unchanged. ADR-078 supersedes only the Smoke
+  count ceiling in ADR-071; these are accepted maxima, not automatic runtime
+  settings or guaranteed transaction throughput.
 - ADR-075: deadline/readiness-close races end normally; an early scheduling
   failure still exports the submitted-signature manifest and sending report,
   labels `execution-error`, and returns non-zero. ACK workers receive a bounded
