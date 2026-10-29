@@ -1,5 +1,114 @@
 # Current work status
 
+## Remote ten-minute Yellowstone Smoke result — 2026-10-29
+
+Operator manually ran the prepared Executor from 13:59:36 to 14:09:36 UTC
+(600 seconds). It exited normally at `duration-limit`. Executor, tee, Monitor
+export and report-completeness checks all returned zero. Exact manifest contains
+1,026 unique broadcasts, all acknowledged and landed/reverted; no ACK error,
+unknown ACK, success, expiry or unresolved signature. Final error distribution:
+885 `instruction-2-no-profitable-direction`, 141
+`instruction-2-best-direction-quote-incomplete`. The exact signature set matches
+Monitor records, with complete terminal, details, financial and block-index
+coverage and no missing Monitor attempt. This closes this run's outcome
+collection gate, not the earlier run's missing signatures or the general
+producer shutdown reliability issue.
+
+Chain-paid arbitrage transaction fees total 5,237,730 lamports; paid tip and
+gross WSOL delta are zero; net after these fees/tips is -5,237,730 lamports.
+ATA rent/control costs were not independently collected and are not included.
+CU range 53,670–204,411, mean approximately 71,081. Full-window observed
+broadcast rate is 1.71/s, not sustained 50 TPS.
+
+Persisted trading-window lifecycle records: 107 detected Material Events,
+8 published/received Triggers, 5 Burst starts across 4 participating tokens.
+Skipped ticks: 6,358 waiting for execution-context refresh (matching Executor
+log count), 1,130 source-not-fresh; no sender-capacity skip recorded. These
+observed counters do not establish universal telemetry delivery guarantees.
+Monitor encountered RPC rate limits but completed the exact-manifest report
+within its existing five-minute collection bound. All original protection,
+fee, sizing and submission settings were retained; no runtime retuning or
+Program/business-source change was made.
+
+Evidence remains in
+`/root/mev/arb-runtime/runs/ys-10m-20261029T135334Z-382884`:
+three logs, SQLite, exact manifest, submission and final Monitor reports,
+statistics-only `run-analysis.json`, progress samples and an empty
+`missing-monitor-attempts.json`. Run-local Bash launcher preserved live terminal
+output and separate exit codes; its offline fake-process checks passed before
+the run. Searcher then Monitor were stopped after collection; Executor had
+already exited. All three run processes are stopped and files retained.
+No commit/push performed. Real LocalShred acceptance remains open; any next
+live run still requires its own operator authorization.
+
+Post-run first-attempt latency analysis: all five first broadcasts are also the
+earliest chain positions within their respective Bursts (slot plus transaction
+index). Detection-to-first-broadcast intervals, in activation order, are
+2,263 / 3,230 / 8,611 / 2,115 / 7,267 ms (mean 4,697.2 ms, median 3,230 ms).
+Trigger-to-first-landed slot deltas are 11 / 16 / 42 / 9 / 35. The two longest
+local intervals contain 8,610 and 6,436 ms before Searcher Trigger publication;
+activation-to-first-broadcast is 0–1 ms at recorded timestamp precision. Local
+origin is Material Event detection, not raw Yellowstone receipt or target
+execution. Confirmation receipt is not execution time; no precise chain
+execution milliseconds can be inferred from the retained data. No RPC, wallet,
+service startup or transaction was involved. Detailed public identities,
+timestamps and stage differences are in run-local
+`burst-first-transaction-latency.json` and `.csv`. Follow-up diagnosis should
+separate Searcher pre-publication waiting/materialization from client readiness;
+this analysis does not attribute the pre-publication total solely to RPC work.
+
+Deeper publication-delay inspection: accepted materialization tasks had a
+cumulative maximum of 292 ms in diagnostic samples covering both slow Bursts;
+that timer starts after the global permit and excludes discarded generations.
+Failures were dominated by `RpcMinContextSlot` (110 cumulative by 14:01:36 UTC,
+205 by 14:07:36 UTC). Ordinary per-scope failures impose a one-second retry
+delay; rebuilt executed requests use the registry's current latest slot as
+their RPC minimum, which can repeatedly move ahead of the selected RPC node.
+This is the leading retry/wait hypothesis, not a measured per-Trigger retry
+count. No source-health degradation was logged inside either slow interval.
+A nearby empty-window rejection belongs to another token, not Burst 5.
+Serial account-fetch dependencies and same-scope in-flight exclusion are
+confirmed in code; new admission bypasses the periodic refresh due-time check
+once in-flight/backoff guards clear. Exact permit, retry and per-RPC timing is
+not logged. Run-local `burst-publication-delay-diagnosis.json` records these
+facts and limitations. No runtime or business-source change was made.
+
+## Remote ten-minute Yellowstone Smoke preparation — 2026-10-29
+
+Operator explicitly requested a new run with only three run-limit changes from
+the preceding five-minute configuration: 600 seconds, 30,000 broadcasts and
+20 new target ATAs. The per-Burst duration/count, direction/amount envelope,
+Sender, fee, concurrency and protection settings are retained. Real Executor
+startup remains operator-manual; Codex has not started it.
+
+Checkout `647f7130e87aa8d00f35e2db5fe647b483829988` was clean at entry and
+differs from the preceding run's checkout only in this status document. Actual
+repository Rust/Cargo 1.88.0 verified; all three Release binaries rebuilt using
+`--locked --jobs 1`. No old application/service/port conflict found; only `.env`
+presence checked. Persistent ATA cache's public trader matches the previously
+operator-confirmed signer; shared cache/checkpoint are retained. Secrets and
+wallet contents were not inspected. No dependency or protocol pin changed.
+
+Run directory:
+`/root/mev/arb-runtime/runs/ys-10m-20261029T135334Z-382884`.
+Monitor then Searcher started as root without systemd. Yellowstone selected;
+cold-start snapshot 429 retries progressed to synchronization. At 13:58:46 UTC
+the run-local observer confirmed Synced plus 60 seconds of continuous freshness
+ready. Cold start is outside the future 600-second trading window.
+
+The manual Bash launcher follows the repository launcher's foreground execution
+and post-exit export flow, with Linux/Release paths and this run's settings.
+`tee` displays and saves Executor output; separate Executor, tee, export and
+report-completeness exit statuses are retained. Only explicit confirmed run
+limits and per-run paths differ from the previous run settings. Syntax and
+three offline fake-process cases passed (Executor failure, incomplete report,
+complete report); no real Executor was invoked by those checks. Exact-manifest
+Release Monitor export retains the previous five-minute collection deadline.
+Earlier missing-tail telemetry and RPC rate-limit issues remain unresolved and
+may recur; no producer reliability or RPC-concurrency change is bundled here.
+Next: operator manually launches `run-executor.sh`, then collect actual outcomes,
+report completeness and stop only this run's processes after bounded collection.
+
 ## Remote Yellowstone Smoke result — 2026-10-29
 
 The operator manually started the prepared Executor at 13:18:19 UTC; it stopped
