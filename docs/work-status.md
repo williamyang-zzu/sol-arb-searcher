@@ -1,5 +1,77 @@
 # Current work status
 
+## Remote Yellowstone Smoke result — 2026-10-29
+
+The operator manually started the prepared Executor at 13:18:19 UTC; it stopped
+at 13:23:19 UTC with exit 0 and `duration-limit`. Exact manifest: 1,395 broadcasts,
+all acknowledged, no ACK errors/unknowns; full-window observed rate 4.65/s, not
+50 TPS. After the five-minute Monitor export deadline, the report remains
+incomplete: 1,317 known landed/reverted attempts, all normalized
+`instruction-2-no-profitable-direction`; no QuoteIncomplete in the known set.
+Manifest sequences 1,318–1,395 (78 signatures) have no Monitor attempt record.
+Their terminal states, costs and profits remain unknown. No records were
+invented/imported and no transaction was resent. Export exit 0 does not imply
+report completeness: `complete=false`, terminal/financial completeness false,
+and full financial totals null. All 1,317 existing rows have complete details,
+financial fields and indexes. Known fees total 6,723,285 lamports, known paid tips
+and gross WSOL delta are zero, known net is -6,723,285 lamports. Known CU range
+64,132–69,519, average 68,240. ATA rent was not independently collected and is
+not included in these arbitrage fee subtotals.
+
+Persisted trading-window lifecycle evidence: 27 detected Material Events,
+6 published / 5 received Triggers, 2 Burst starts across 2 tokens. Persisted
+skip records: 677 source-not-fresh, 1 sender-capacity and 1,418 context-wait
+records; Executor logs contain 2,411 context-wait messages. These lifecycle/skip
+counts are observed records, not a completeness claim. Monitor queries encountered
+rate limits. Code inspection found detached Monitor producer delivery without an
+Executor exit drain; loss of queued tail events is a plausible cause, not a
+proven attribution. Keep this as a follow-up reliability issue; no business
+source, runtime threshold, query concurrency or provider was changed.
+
+Evidence is retained in the run directory named below: `smoke-report.json`
+(submission only), `smoke-report.broadcasts.json`, `smoke-report.monitor.json`,
+`run-analysis.json`, `missing-monitor-attempts.json`, three process logs and the
+SQLite journal. Searcher then Monitor were stopped after report export; Executor
+had already exited. All run processes are stopped, files preserved. No commit or
+push performed. Read-only re-export cannot recover the missing 78 records by
+itself: it only reads SQLite. Next smallest step is separately scoped reconciliation
+of those exact manifest signatures against the already selected RPC and a tested
+producer shutdown/drain fix; do not rerun live Smoke automatically. This run is
+not a complete mainnet outcome acceptance or LocalShred acceptance.
+
+## Remote Yellowstone Smoke preparation — 2026-10-29
+
+Operator authorized preparation of a five-minute mainnet Yellowstone-only
+Smoke; real Executor startup remains operator-manual. Checkout
+`6a12787d1386f7db1ce4a987c98e446f366d932c` was clean at entry. Actual repository
+Rust/Cargo 1.88.0 verified; all three Release binaries rebuilt with `--locked`
+and `--jobs 1`. No dependency/protocol lock changed. No previous application
+process, loaded production service or Feed-port conflict was found. Only `.env`
+presence was checked; its contents and the wallet were not inspected. Operator
+confirmed the remote wallet path and supplied public signer/fee metadata.
+
+One run directory was created:
+`/root/mev/arb-runtime/runs/ys-5m-20261029T130751Z-2edfa3`.
+Shared checkpoint/ATA state uses `/root/mev/arb-runtime/state`; the specified
+ATA cache did not exist at preflight. Monitor and Searcher run manually as root,
+with per-run logs/database/socket and loopback Feed port 50171. An initial
+preparation restart enabled info-level readiness evidence, preserving logs.
+Cold-start snapshot requests encountered HTTP 429 retries, but progressed to
+consumer-fenced synchronization. At 13:16:29 UTC, the observer recorded Synced
+and 60 consecutive seconds of source freshness ready. Cold start is excluded
+from the trading window. No Executor or transaction was started by Codex.
+
+Run-local `run-executor.sh` is operator-only, single-use and checks current
+readiness plus binary hashes. It retains the explicitly authorized runtime/count
+and target-ATA limits, live-send/ATA acknowledgements, and original protection
+mechanisms. `finish-report.sh` uses the Release Monitor, this run's database and
+exact broadcast manifest with a five-minute export deadline; both process and
+export exit codes are retained. These scripts were syntax checked, not executed
+for sending. No systemd/deploy script, Program or business-source change occurred.
+Next: operator manually starts the prepared Executor, then report actual chain
+outcomes/completeness and stop only this run's processes after bounded collection.
+Real LocalShred acceptance remains open.
+
 ## Linux native build acceptance — 2026-10-29
 
 Validated checkout `6c0f820e239d3bcf5617cd4b8afeb70b660fbc9a` on Ubuntu
