@@ -52,6 +52,8 @@ worktree.
 
 - Global security and mainnet rules: `AGENTS.md`.
 - Operations-specific rules: `ops/AGENTS.md`.
+- Build versions and prerequisites: `rust-toolchain.toml` and
+  `docs/build-environment.md`.
 - Exact deployment commands: `docs/server-operations.md`.
 - System architecture and current implementation: `docs/context-handoff.md`.
 - Current development modes and test ladder:
@@ -71,6 +73,7 @@ Run only public, non-secret checks first:
 ```bash
 git status --short
 git rev-parse --short HEAD
+rustup show active-toolchain
 rustc --version
 cargo --version
 bash --version
@@ -80,9 +83,13 @@ systemctl --version
 Expected repository requirements:
 
 - Git worktree is clean before deployment testing.
-- Rust must satisfy the workspace minimum `rust-version = 1.85`.
-- The last local validation used Rust/Cargo 1.88; a different compatible
-  version is not automatically a failure but must be recorded.
+- Use native Rust/Cargo 1.88.0 selected by the checked-in `rust-toolchain.toml`,
+  with rustfmt and Clippy. See `docs/build-environment.md`; install missing
+  tooling only after authorization.
+- `rust-version = 1.85` remains the manifest's minimum declaration, not the
+  selected toolchain or proof that every locked dependency was tested on 1.85.
+- If actual versions differ, resolve rustup/PATH overrides or explicitly review
+  the alternative toolchain before treating that build as the pinned baseline.
 - The server uses systemd and provides `timeout`, `install`, `sudo`, `useradd`,
   and `getent`.
 

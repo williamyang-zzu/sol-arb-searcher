@@ -21,7 +21,8 @@ They do not weaken the Executor's existing fail-closed live-send checks.
 
 - A systemd-based Linux server.
 - The repository cloned on the server.
-- Rust/Cargo compatible with the checked-in lockfile.
+- Native Rust/Cargo 1.88.0 selected by `rust-toolchain.toml`, using the checked-in
+  lockfile. Build/test dependencies are listed in [Build environment](build-environment.md).
 - GNU `timeout`, `install`, `sudo`, `useradd`, and `getent`.
 - A production `runtime.env` stored outside Git.
 - A wallet file readable by the `solarb` service account, if signing is enabled.

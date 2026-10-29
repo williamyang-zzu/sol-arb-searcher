@@ -2069,6 +2069,26 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   15,000 configuration still accepted; independent duration and ATA guards tested
   at the enlarged ceiling. Mainnet sending remains a separate operator action.
 
+## ADR-079: Pin the native build baseline separately from protocol tooling
+
+- Date: 2026-10-29
+- Status: accepted.
+- Decision: select native Rust/Cargo 1.88.0, rustfmt and Clippy through a root
+  `rust-toolchain.toml`, matching the already validated Mac baseline. Centralize
+  native, optional TS/Surfpool and system prerequisites in `build-environment.md`
+  and link it from developer and deployment entry points.
+- Preserve the manifest's existing minimum Rust declaration, Cargo/npm lockfiles,
+  dependency versions, runtime configuration, Program/IDL pins and wire formats.
+  Node/npm keep their existing major-version ranges; no new exact patch is
+  implied. The separately built LocalShred proxy and Program SBF compiler retain
+  their own toolchains. No global rustup default is changed by this task.
+- Rationale: a fresh server must not confuse a minimum Rust declaration, protocol
+  SDK version or SBF compiler with the intended native build compiler. Linux and
+  real-provider acceptance remain separate from local compiler selection.
+- Verification: check actual toolchain resolution and run the applicable local
+  formatting, locked tests, strict Clippy and binary-build gates. Record actual
+  results in `work-status.md`, not assumed server compatibility.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

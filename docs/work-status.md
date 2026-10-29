@@ -1,5 +1,21 @@
 # Current work status
 
+## Native build baseline task — 2026-10-29
+
+Add `rust-toolchain.toml` selecting the already installed/validated native
+Rust/Cargo 1.88.0 with rustfmt and Clippy, plus `docs/build-environment.md` and
+developer/deployment discovery links (ADR-079). Existing minimum Rust, dependency
+locks, Node/npm ranges, protocol pins, Program and runtime settings are unchanged.
+Verification completed on Mac x86_64: rustup reports the repository file selecting
+1.88.0, and actual rustc/Cargo both report 1.88.0. Workspace formatting and strict
+all-target Clippy passed; `cargo test --locked --offline --workspace --jobs 4`
+passed 371 tests with 3 explicitly ignored external Surfpool scenarios unrun.
+The locked/offline native Debug build of all three production binaries passed;
+diff/unchanged-lockfile checks passed. No Linux or Release acceptance is claimed.
+No server installation, live provider, wallet access, production runtime startup,
+mainnet action, commit or push was performed. Remote hosts must still build and
+verify the pinned revision and separately accept systemd/LocalShred.
+
 ## Current count-bound task — 2026-10-27
 
 The operator paused preparation of a separately authorized Yellowstone Smoke

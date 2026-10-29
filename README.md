@@ -207,6 +207,8 @@ read-only acceptance test rather than being replaced by a local mock.
 
 ## Documentation
 
+- [Build environment](docs/build-environment.md): pinned native Rust toolchain,
+  optional test tools, host prerequisites and safe build-only commands.
 - [Context handoff](docs/context-handoff.md): stable system context and staged
   implementation scope.
 - [Development and testing handoff](docs/development-testing-handoff.md):

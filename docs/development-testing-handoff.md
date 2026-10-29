@@ -12,6 +12,10 @@ an app, crate, test, or operations directory before changing that subtree.
 Durable rationale remains in `architecture-decisions.md`; this document does
 not replace the ADR history.
 
+For native compiler versions, optional test tools and target-host prerequisites,
+read `build-environment.md` and `rust-toolchain.toml`. The selected Rust/Cargo
+baseline is 1.88.0; the manifest minimum 1.85 is not a toolchain selection.
+
 ## Current production-oriented path
 
 Optional Entry work (2026-10-25) is tracked in `work-status.md` and

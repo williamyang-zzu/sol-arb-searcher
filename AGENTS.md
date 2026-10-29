@@ -17,6 +17,8 @@ Use the authority for the domain being changed; do not apply one global order
 to unrelated concerns:
 
 - Searcher implementation behavior: this repository's code and tests.
+- Native build toolchain: `rust-toolchain.toml` and `docs/build-environment.md`.
+  The manifest's minimum Rust version is not the selected build baseline.
 - Executor ABI: `executor-version.lock` together with the hash-matched
   `idl/sol_arb_executor.json`. Searcher code cannot override this ABI.
 - PumpSwap and Meteora account/instruction schemas: `protocol-versions.lock`
