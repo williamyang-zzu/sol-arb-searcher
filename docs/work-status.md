@@ -1,5 +1,35 @@
 # Current work status
 
+## Linux native build acceptance — 2026-10-29
+
+Validated checkout `6c0f820e239d3bcf5617cd4b8afeb70b660fbc9a` on Ubuntu
+24.04.5 LTS x86_64 (2 vCPU, approximately 7.3 GiB RAM). With explicit operator
+authorization, installed missing `build-essential`, `pkg-config`, rustup and
+the pinned 1.88.0 minimal toolchain with rustfmt/Clippy. Rustup initially selected
+the first installed toolchain as its default; this was immediately unset.
+No global default remains; the repository toolchain file selects 1.88.0.
+Shell startup files were not modified.
+
+Actual versions: rustc 1.88.0 (`6b00bc388`), Cargo 1.88.0 (`873a06493`),
+rustfmt 1.8.0-stable, Clippy 0.1.88, GCC 13.3.0, GNU ld 2.42, GNU Make 4.3,
+and pkg-config 1.8.1. Workspace formatting and strict locked all-target Clippy
+passed. `cargo test --locked --workspace --jobs 1` passed **371 tests**, with
+**3 explicitly ignored external Surfpool scenarios unrun**, including passing
+Entry loopback, runtime recovery and Monitor pressure regressions. The three
+production binaries built together with `cargo build --release --locked
+--jobs 1 -p sol-arb-monitor -p sol-arb-searcher -p sol-arb-executor-client`.
+Dependency locks and executor/protocol pins were unchanged.
+
+Local build evidence: `/tmp/sol-arb-linux-clippy.log`,
+`/tmp/sol-arb-linux-tests.log`, `/tmp/sol-arb-linux-release.log`; these are
+host-local artifacts, not committed fixtures. Release artifacts are under
+`target/release/`. This is Linux native build/regression acceptance only.
+No deploy script, production service, live provider, wallet, simulation,
+transaction or Program change was involved. Real LocalShred compatibility,
+prediction parity/lead time/resource acceptance and physical systemd deployment
+remain open; next external gate requires separately authorized Monitor/Searcher
+shadow observation and confirmation of the private Entry endpoint/proxy pin.
+
 ## Native build baseline task — 2026-10-29
 
 Add `rust-toolchain.toml` selecting the already installed/validated native
