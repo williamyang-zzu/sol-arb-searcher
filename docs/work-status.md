@@ -1,5 +1,117 @@
 # Current work status
 
+## Remote thirty-minute Yellowstone Smoke result — 2026-10-29
+
+Operator manually started the prepared Executor. Actual run was
+15:26:53–15:56:53 UTC (1,800 seconds), ending normally at `duration-limit`.
+Executor, tee, Release Monitor export and completeness checks all returned zero.
+Exact manifest has 3,213 unique broadcasts, all acknowledged, with no ACK error
+or unknown ACK. Final Monitor result: 3,146 reverted, 67 expired, zero success
+or unresolved signature. All exact-manifest records, landed details, financial
+metrics and block indexes are present; missing Monitor records/details/indexes
+are zero. Final report completed within the existing five-minute collection
+bound. This run does not resolve the earlier five-minute run's missing records
+or establish general producer-shutdown delivery guarantees.
+
+Revert distribution: 3,120 `instruction-2-no-profitable-direction`, 22
+`instruction-2-best-direction-quote-incomplete`, four
+`instruction-2-programfailedtocomplete`. All four latter transactions consumed
+350,000 CU, suggesting budget exhaustion; full program logs were not separately
+collected, so exact cause remains unverified. Expired signatures belong to the
+first Burst; their cause was not established. No parameter or RPC-logic change
+was made in response.
+
+Chain-paid arbitrage transaction fees total 16,060,330 lamports; actual paid
+tip and gross WSOL delta are zero; net after these fees/tips is -16,060,330
+lamports. ATA creation count and rent/control costs were not independently
+collected and are excluded from these transaction financials. New target ATA
+creation cap was 50. Landed CU range 60,284–350,000, mean approximately 65,538.
+Whole-window actual broadcast rate was 1.785/s, not sustained 50 TPS.
+
+Persisted trading-window lifecycle: 511 detected Material Events, 10 published
+and received Triggers, seven Burst starts across six participating tokens.
+Burst broadcast counts in activation order: 813 / 317 / 443 / 476 / 22 / 538 /
+604. Exact-manifest joins have complete send-event/elapsed evidence; each count
+is at most 1,000 and each recorded send elapsed is below 20,000 ms. All seven
+end reasons are timeout; available sending time can be shorter than 20 seconds
+after activation. Skips: 1,198 source-not-fresh and 702 waiting for refreshed
+execution context (matching Executor log count); no sender-capacity skip
+recorded. These are observed counters, not universal telemetry completeness
+proof. Original Sender, fees, amount envelope, protections and Program retained.
+
+Evidence remains in
+`/root/mev/arb-runtime/runs/ys-30m-20261029T151812Z-16e197`:
+three logs, SQLite, exact `smoke-report.broadcasts.json`, submission report,
+final `smoke-report.monitor.json`, `run-analysis.json`, `burst-analysis.json`,
+`exception-review.json`, empty `missing-monitor-attempts.json` and
+`stop-status.json`. Searcher then Monitor were stopped after collection at
+15:58:43 UTC; Executor had already exited. All three processes are stopped,
+Monitor socket removed, files and persistent caches retained. No commit/push.
+Run-local `recheck-report.sh` can export a new timestamped SQLite-only report
+with the Release binary; it does not send transactions or query RPC.
+
+Next work is optional read-only diagnosis of expired transactions and the four
+execution errors. Real LocalShred acceptance remains unverified. No additional
+live run, account operation or strategy/Program change is authorized by this
+completed run.
+
+Post-run first-transaction latency analysis covers all seven activated Bursts
+and the exact 3,213-signature manifest. Material Event detection to first
+broadcast intervals, in activation order, are 2,541 / 8,282 / 3,016 / 169 /
+5,493 / 8,524 / 3,074 ms (mean 4,442.7 ms, median 3,074 ms). Detection to
+publication contributes 1,185 / 7,464 / 2,204 / 167 / 5,460 / 7,435 / 2,225 ms;
+publication to first broadcast contributes 1,356 / 818 / 812 / 2 / 33 / 1,089 /
+849 ms. Activation to first broadcast is 0–1 ms; first ACK latency is 7–11 ms.
+This locates the largest local delays before publication but does not establish
+their per-Trigger RPC/retry cause.
+
+Unlike the ten-minute run, first broadcasts are not always earliest on chain.
+First-broadcast landed-slot deltas from triggering transactions are
+19 / 41 / 15 / 2 / 27 / 42 / 17; earliest chain-position deltas are
+15 / 41 / 15 / 2 / 27 / 42 / 17. Earliest executed transactions have send
+indices 9 / 1 / 2 / 6 / 1 / 1 / 2, respectively, verified using complete landed
+slot and transaction-index evidence. Exact chain execution milliseconds remain
+unknown; local origin is Material Event detection, not raw Yellowstone receipt
+or target execution, and confirmation observation is not execution time.
+Run-local `burst-first-transaction-latency.json` and `.csv` retain public
+identities, timestamps, both ordering interpretations and stage differences;
+the analysis script uses only read-only SQLite and the exact manifest. No RPC,
+wallet access, process startup, sending or business-source change was involved.
+
+## Remote thirty-minute Yellowstone Smoke preparation — 2026-10-29
+
+Operator requested 1,800 seconds, 20-second Bursts capped at 1,000 attempts and
+at most 50 new target ATAs. Other settings retain the ten-minute run envelope;
+the total broadcast cap remains 30,000, so duration or count ends the run,
+whichever comes first. Real Executor startup remains operator-manual.
+RPC query ordering/counts, min-slot/retry behavior, strategy, fees, concurrency
+and Program are unchanged.
+
+Checkout `0a4ec038eeb3fefe4facc7c80a2e2eaaf782f221` was clean at entry and
+contains only status-document changes since the ten-minute run. Actual
+Rust/Cargo 1.88.0 verified and all three Release binaries rebuilt with
+`--locked --jobs 1`; dependency and protocol pins unchanged. No old application,
+production service or Feed-port conflict found. `.env` presence only was checked;
+no secrets/wallet inspected. Persistent ATA cache's public trader matches the
+operator-confirmed signer; shared checkpoint/cache retained.
+
+Run directory:
+`/root/mev/arb-runtime/runs/ys-30m-20261029T151812Z-16e197`.
+Explicitly allowlisted public overrides were generated without copying private
+configuration. Run-local launcher retains live tee output, independent exit
+codes, current-readiness/binary-hash checks and exact-manifest Release Monitor
+export with the existing five-minute collection bound. Shell syntax checks
+passed; real Executor has not been started by Codex.
+
+Monitor then Searcher started manually as root, without systemd/deploy scripts.
+Cold-start HTTP 429 caused two full reconciliation retries before progress to
+consumer-fenced synchronization. At 15:25:09 UTC, Synced and 60 consecutive
+seconds of freshness ready were confirmed. Cold start is outside the future
+trading window. Next: operator manually launches this run's `run-executor.sh`;
+collect actual outcomes/completeness, then stop only this run's processes.
+Prior telemetry-drain and RPC retry diagnosis remains open; no fixes or new
+live tests are bundled or automatically started.
+
 ## Remote ten-minute Yellowstone Smoke result — 2026-10-29
 
 Operator manually ran the prepared Executor from 13:59:36 to 14:09:36 UTC
