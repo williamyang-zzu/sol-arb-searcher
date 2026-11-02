@@ -107,6 +107,7 @@ struct MaterialDiagnostics {
     no_subscriber: u64,
     expired_pending: u64,
     empty_window_events_rejected: u64,
+    local_events_skipped: u64,
 }
 
 struct PendingMaterialEvent {
@@ -125,6 +126,14 @@ fn empty_window_rejection_payload(signal: &MaterialSignal) -> MonitorEventPayloa
     let mut payload = material_event_monitor_payload(signal, MonitorStage::AccountReadinessFailed);
     payload.normalized_error = Some("empty-reachable-bin-window".to_owned());
     payload
+}
+
+fn local_event_rejection_reason(class: MaterializationFailureClass) -> String {
+    if class == MaterializationFailureClass::LocalStateUnavailable {
+        "prewarm-current-event-skipped".to_owned()
+    } else {
+        format!("prewarm-local-rejected-{class:?}").to_ascii_lowercase()
+    }
 }
 
 struct MaterialContextLease {
@@ -164,6 +173,22 @@ struct MaterialRuntime {
 }
 
 impl MaterialRuntime {
+    fn reject_local_event(&mut self, trigger_id: TriggerId, reason: &str) {
+        self.pending.retain(|pending| {
+            if pending.signal.trigger_id != trigger_id {
+                return true;
+            }
+            let mut payload = material_event_monitor_payload(
+                &pending.signal,
+                MonitorStage::AccountReadinessFailed,
+            );
+            payload.normalized_error = Some(reason.to_owned());
+            let _ = self.monitor.try_emit(payload);
+            self.diagnostics.local_events_skipped =
+                self.diagnostics.local_events_skipped.saturating_add(1);
+            false
+        });
+    }
     fn reject_empty_window_event(&mut self, trigger_id: TriggerId) {
         self.pending.retain(|pending| {
             if pending.signal.trigger_id != trigger_id {
@@ -683,11 +708,17 @@ impl DirtyCandidates {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PreparationOrigin {
+    Rpc,
+    Prewarm(Option<sol_arb_searcher::prewarm::event::LocalProof>),
+}
 type MaterializationMessage = (
     MaterializationScope,
     u64,
     u64,
     Option<TriggerId>,
+    PreparationOrigin,
     Result<MaterializationOutcome, MaterializationFailureClass>,
 );
 
@@ -1301,7 +1332,7 @@ async fn main() -> Result<()> {
                 }
             }
             materialization = materialization_receiver.recv() => {
-                let Some((scope, generation, latency_ms, checked_trigger, result)) = materialization else {
+                let Some((scope, generation, latency_ms, checked_trigger, origin, result)) = materialization else {
                     break;
                 };
                 materialization_state.in_flight.remove(&scope);
@@ -1309,6 +1340,17 @@ async fn main() -> Result<()> {
                     || materialization_state.generations.get(&scope).copied() != Some(generation)
                 {
                     continue;
+                }
+                if let PreparationOrigin::Prewarm(Some(proof)) = origin {
+                    if prewarm.as_ref().is_none_or(|warm|!warm.accepts_local_proof(proof)) {
+                        if let Some(id)=checked_trigger {
+                            material_runtime.reject_local_event(id,"prewarm-proof-invalidated");
+                            if materialization_state.checked_triggers.get(&scope)==Some(&id) {
+                                materialization_state.checked_triggers.remove(&scope);
+                            }
+                        }
+                        continue;
+                    }
                 }
                 materialization_diagnostics.observe_latency(latency_ms);
                 match result {
@@ -1370,7 +1412,18 @@ async fn main() -> Result<()> {
                             .entry(class)
                             .or_default();
                         *class_count = class_count.saturating_add(1);
-                        if let Some(trigger_id) = checked_trigger.filter(|_| class == MaterializationFailureClass::AllMeteoraPoolsHaveEmptyQuoteWindow) {
+                        if let Some(trigger_id) = checked_trigger.filter(|_| matches!(origin, PreparationOrigin::Prewarm(_))) {
+                            let reason = local_event_rejection_reason(class);
+                            material_runtime.reject_local_event(trigger_id,&reason);
+                            if materialization_state.checked_triggers.get(&scope)==Some(&trigger_id) {
+                                materialization_state.checked_triggers.remove(&scope);
+                            }
+                            materialization_state.cache.remove(&scope);
+                            materialization_state.retry_after.remove(&scope);
+                            if !material_runtime.context_leases.values().any(|lease|lease.scope==scope) {
+                                registry.evict_materialized_target(scope.target_mint());
+                            }
+                        } else if let Some(trigger_id) = checked_trigger.filter(|_| class == MaterializationFailureClass::AllMeteoraPoolsHaveEmptyQuoteWindow) {
                             // Reject only the event that requested this check. A
                             // newer event queued while RPC was in flight survives.
                             material_runtime.reject_empty_window_event(trigger_id);
@@ -2063,6 +2116,11 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|pending| (pending.selection.scope, pending.signal.trigger_id))
                 .collect();
+            let pending_received = material_runtime
+                .pending
+                .iter()
+                .map(|pending| (pending.selection.scope, pending.signal.observed_at))
+                .collect();
             let context_routes = material_runtime
                 .context_leases
                 .values()
@@ -2081,6 +2139,7 @@ async fn main() -> Result<()> {
                     minimum_context_slots: &minimum_context_slots,
                     predicted_scopes: &predicted_scopes,
                     pending_triggers: &pending_triggers,
+                    pending_received: &pending_received,
                     context_routes: &context_routes,
                 },
             );
@@ -2129,6 +2188,7 @@ async fn main() -> Result<()> {
                     cross_venue_rejected = material_runtime.diagnostics.cross_venue_rejected,
                     triggers_published = material_runtime.diagnostics.published,
                     empty_window_events_rejected = material_runtime.diagnostics.empty_window_events_rejected,
+                    local_events_skipped = material_runtime.diagnostics.local_events_skipped,
                     trigger_no_subscriber = material_runtime.diagnostics.no_subscriber,
                     materialization_attempts = materialization_diagnostics.attempts,
                     materialization_successes = materialization_diagnostics.successes,
@@ -2333,6 +2393,7 @@ struct MaterializationReconcileContext<'a> {
     minimum_context_slots: &'a BTreeMap<MaterializationScope, u64>,
     predicted_scopes: &'a BTreeSet<MaterializationScope>,
     pending_triggers: &'a BTreeMap<MaterializationScope, TriggerId>,
+    pending_received: &'a BTreeMap<MaterializationScope, Instant>,
     context_routes: &'a BTreeMap<MaterializationScope, CandidateKey>,
 }
 
@@ -2413,6 +2474,7 @@ fn reconcile_materialization_scope(
     let checked_trigger = context.pending_triggers.get(&scope).copied();
     let admission_due =
         checked_trigger.is_some_and(|id| state.checked_triggers.get(&scope) != Some(&id));
+    let local_only = context.prewarm.is_some() && !context.predicted_scopes.contains(&scope);
     if state.in_flight.contains(&scope)
         || state
             .retry_after
@@ -2442,7 +2504,7 @@ fn reconcile_materialization_scope(
     if !refresh_due {
         return;
     }
-    if !admission_due && !registry.is_materialized_scope(scope) {
+    if !local_only && !admission_due && !registry.is_materialized_scope(scope) {
         if let Some(cached) = state.cache.get(&scope) {
             let slot_is_fresh = cached
                 .route
@@ -2460,6 +2522,36 @@ fn reconcile_materialization_scope(
         }
     }
     let Some(mut request) = registry.materialization_request(scope) else {
+        if local_only && admission_due {
+            let generation = state.next_generation(scope);
+            state.in_flight.insert(scope);
+            let sender = context.sender.clone();
+            tokio::spawn(async move {
+                tracing::info!(
+                    read_origin = "prewarm",
+                    preparation_policy = "prewarm-local-only",
+                    local_check_performed = false,
+                    prewarm_miss = "directory-request-unavailable",
+                    checked_trigger = ?checked_trigger.map(|id|bs58::encode(id.0).into_string()),
+                    checked_trigger_present = true,
+                    latency_ms = 0,
+                    success = false,
+                    failure_class = ?MaterializationFailureClass::LocalStateUnavailable,
+                    "route preparation attempt completed"
+                );
+                let _ = sender
+                    .send((
+                        scope,
+                        generation,
+                        0,
+                        checked_trigger,
+                        PreparationOrigin::Prewarm(None),
+                        Err(MaterializationFailureClass::LocalStateUnavailable),
+                    ))
+                    .await;
+            });
+            return;
+        }
         state
             .retry_after
             .insert(scope, now + Duration::from_secs(1));
@@ -2496,6 +2588,7 @@ fn reconcile_materialization_scope(
         Some(local_request)
     };
     let local_head = registry.latest_slot();
+    let received = context.pending_received.get(&scope).copied().unwrap_or(now);
     let catchup_budget = context
         .config
         .material_activation_max_age
@@ -2509,46 +2602,53 @@ fn reconcile_materialization_scope(
     let prewarm_handle = context.prewarm.cloned();
     tokio::spawn(async move {
         let started = Instant::now();
-        let local = if let (Some(warm), Some(local_request)) = (&prewarm_handle, local_request) {
-            let selected = warm
-                .view_after_catchup(&local_request, local_head, catchup_budget)
+        let prewarm_scope = prewarm_handle
+            .as_ref()
+            .map(|warm| warm.scope_snapshot(scope));
+        let (origin, prewarm_miss, result) = if let (Some(warm), Some(local_request)) =
+            (&prewarm_handle, local_request)
+        {
+            let local = warm
+                .prepare_event(
+                    &local_request,
+                    received,
+                    local_head,
+                    policy,
+                    admission_due,
+                    catchup_budget,
+                )
                 .await;
-            if selected.is_none() {
-                warm.rpc_fallback();
-            }
-            selected.map(|(epoch, view)| (epoch, view, local_request))
-        } else {
-            None
-        };
-        let read_origin = if local.is_some() { "prewarm" } else { "rpc" };
-        let result = if let Some((epoch, view, local_request)) = local {
-            let result = materializer::materialize_from(
-                materializer::AccountReader::Local(&view),
-                &local_request,
-                policy,
-                admission_due,
+            (
+                PreparationOrigin::Prewarm(local.proof),
+                local.miss.map(sol_arb_searcher::prewarm::ViewMiss::as_str),
+                local.result,
             )
-            .await
-            .map(|mut outcome| {
-                outcome.local_epoch = Some(epoch);
-                outcome
-            });
-            if let Some(warm) = prewarm_handle {
-                match &result {
-                    Ok(_) => warm.local_result(true),
-                    Err(error) => warm.local_rejection(scope, error),
-                }
-            }
-            result
         } else {
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return;
             };
-            materializer::materialize(&reconciler, &request, policy, admission_due).await
-        }
-        .map_err(|error| materializer::classify_failure(&error));
+            let result = materializer::materialize(&reconciler, &request, policy, admission_due)
+                .await
+                .map_err(|error| materializer::classify_failure(&error));
+            (PreparationOrigin::Rpc, None, result)
+        };
+        let (read_origin, local_check_performed, local_context_slot) = match origin {
+            PreparationOrigin::Prewarm(proof) => {
+                ("prewarm", proof.is_some(), proof.map(|p| p.context_slot))
+            }
+            PreparationOrigin::Rpc => ("rpc", false, None),
+        };
+        let preparation_policy = if local_only {
+            "prewarm-local-only"
+        } else if prewarm_handle.is_some() {
+            "predicted-rpc"
+        } else {
+            "compatibility-rpc"
+        };
         let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        tracing::info!(read_origin, latency_ms, success=result.is_ok(), failure_class=?result.as_ref().err(),
+        tracing::info!(read_origin,preparation_policy,local_check_performed,local_context_slot,prewarm_miss,
+            prewarm_scope=?prewarm_scope,latency_ms,success=result.is_ok(),failure_class=?result.as_ref().err(),
+            checked_trigger=?checked_trigger.filter(|_|admission_due).map(|id|bs58::encode(id.0).into_string()),
             checked_trigger_present=checked_trigger.is_some() && admission_due,
             "route preparation attempt completed");
         let _ = sender
@@ -2557,6 +2657,7 @@ fn reconcile_materialization_scope(
                 generation,
                 latency_ms,
                 checked_trigger.filter(|_| admission_due),
+                origin,
                 result,
             ))
             .await;
@@ -3510,5 +3611,46 @@ mod tests {
         assert_eq!(runtime.pending.len(), 1);
         assert_eq!(runtime.pending[0].signal.trigger_id, signal.trigger_id);
         assert_eq!(runtime.diagnostics.empty_window_events_rejected, 1);
+    }
+    #[test]
+    fn cold_event_skip_is_permanent_for_that_id_and_preserves_later_work() {
+        let (sender, _) = broadcast::channel(4);
+        let mut runtime = MaterialRuntime::new(sender, 1, 4);
+        let (mut signal, selection) = predicted_fixture();
+        signal.evidence = arb_contracts::TriggerEvidence::Executed;
+        runtime.enqueue(selection, signal.clone());
+        runtime.reject_local_event(signal.trigger_id, "prewarm-current-event-skipped");
+        runtime.enqueue(selection, signal.clone());
+        assert!(runtime.pending.is_empty());
+        let old = signal.trigger_id;
+        signal.trigger_id = TriggerId([21; 32]);
+        runtime.enqueue(selection, signal.clone());
+        runtime.reject_local_event(old, "prewarm-local-rejected-PumpAccount");
+        assert_eq!(runtime.pending.len(), 1);
+        assert_eq!(runtime.pending[0].signal.trigger_id, signal.trigger_id);
+        assert_eq!(runtime.diagnostics.local_events_skipped, 1);
+    }
+    #[test]
+    fn local_rejection_labels_satisfy_the_monitor_contract() {
+        use MaterializationFailureClass::*;
+        let (signal, _) = predicted_fixture();
+        for class in [
+            LocalStateUnavailable,
+            AllMeteoraPoolsHaveEmptyQuoteWindow,
+            PumpAccount,
+        ] {
+            let mut payload =
+                material_event_monitor_payload(&signal, MonitorStage::AccountReadinessFailed);
+            payload.normalized_error = Some(local_event_rejection_reason(class));
+            let event = arb_contracts::MonitorEvent {
+                schema_version: arb_contracts::CURRENT_MONITOR_SCHEMA_VERSION,
+                producer: MonitorProducer::Searcher,
+                boot_id: [1; 16],
+                sequence: 1,
+                observed_at_unix_ms: 1000,
+                payload,
+            };
+            assert!(event.validate().is_ok(), "{class:?}");
+        }
     }
 }

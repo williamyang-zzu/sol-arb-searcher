@@ -7,6 +7,17 @@
 - Full, confirmed RPC baselines plus continuous account FIFO execution progress authorize immutable local views.
 - Preserve actual account write slots; context fences certify unchanged accounts, not invented writes.
 - Bound accounts, routes, bytes, versions, queues and RPC work. Missing is not empty liquidity.
+- READY idle retention, unfinished recovery deadlines and recent-event protection are independent.
+- Admit complete deduplicated cohorts within the account budget; defer individual scopes without stalling valid filter updates.
+- Account admission is not generation installation or READY. Never truncate a cohort to fit a budget.
+- Within the same pin/recent protections, established account cohorts precede cold preparation residence; finite recovery deadlines still apply.
+- Attribute local deferrals with typed miss reasons and bounded diagnostic history, never infer event identity from temporal proximity.
 - New live discoveries cannot activate until a prior readiness boundary; never replay their first event.
 - No wallet, signing, sending, new strategy, full-market hydration or automatic endpoint fallback.
 - Loopback fixtures do not establish PublicNode capacity or real hot-path acceptance.
+
+- Enabled executed-event preparation must not fall back to RPC or retry that cold event after background repair.
+- Run current Materializer checks on coherent full state for positive and known negative results; historical failures are diagnostic only.
+- Required keys need pre-receipt baseline acquisition in the retained epoch. Repair/re-add resets that witness.
+- Revalidate epoch/context/age proof for positive and negative asynchronous results. A skip affects only its event ID, not later events or existing leases.
+- Predicted Shred materialization remains separate; this compacting cache is not a historical bank.

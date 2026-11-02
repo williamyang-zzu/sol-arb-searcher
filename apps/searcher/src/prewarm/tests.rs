@@ -385,6 +385,13 @@ fn local_view_must_also_be_near_the_independent_main_head() {
         .get_mut(&request().scope)
         .unwrap()
         .ready_since = Some((Instant::now(), 11));
+    h.state
+        .write()
+        .unwrap()
+        .recipes
+        .get_mut(&request().scope)
+        .unwrap()
+        .account_admitted_at = Some(Instant::now());
     assert!(h.view_at(&request(), 12).is_some());
     assert!(h.view_at(&request(), 50).is_none());
     assert_eq!(h.counters().miss_coverage, 1);
@@ -429,6 +436,7 @@ fn prepared_family() -> (PrewarmHandle, MaterializationRequest) {
             .unwrap();
         s.cache.completed(1, 11, Instant::now());
         s.recipes.get_mut(&req.scope).unwrap().ready_since = Some((Instant::now(), 11));
+        s.recipes.get_mut(&req.scope).unwrap().account_admitted_at = Some(Instant::now());
     }
     (h, req)
 }
@@ -524,4 +532,477 @@ async fn catchup_timeout_and_authority_loss_remain_closed_and_bounded() {
         .is_none());
     invalidator.await.unwrap();
     assert_eq!(h.counters().miss_transport, 1);
+}
+
+fn unique_key(n: u32) -> Address {
+    let mut bytes = [0; 32];
+    bytes[..4].copy_from_slice(&n.to_le_bytes());
+    Address::new(bytes)
+}
+fn budget_scope(
+    h: &PrewarmHandle,
+    n: u8,
+    keys: BTreeSet<Address>,
+    pinned: bool,
+) -> MaterializationScope {
+    let mut req = request();
+    req.scope = MaterializationScope::PumpAnchored {
+        target_mint: a(n),
+        pump_pool: a(n.wrapping_add(100)),
+    };
+    let scope = req.scope;
+    h.hint(req, pinned);
+    h.state
+        .write()
+        .unwrap()
+        .recipes
+        .get_mut(&scope)
+        .unwrap()
+        .required = keys;
+    scope
+}
+#[test]
+fn ready_idle_is_optional_and_recovery_deadline_does_not_follow_activity() {
+    let (mut h, req) = prepared_family();
+    let now = Instant::now();
+    h.state
+        .write()
+        .unwrap()
+        .recipes
+        .get_mut(&req.scope)
+        .unwrap()
+        .touched = now.checked_sub(Duration::from_secs(3600)).unwrap();
+    retention::expire(&mut h.state.write().unwrap(), &h.config, now);
+    assert!(h.state.read().unwrap().recipes.contains_key(&req.scope));
+    h.state
+        .write()
+        .unwrap()
+        .recipes
+        .get_mut(&req.scope)
+        .unwrap()
+        .invalidate(now);
+    retention::expire(&mut h.state.write().unwrap(), &h.config, now);
+    assert!(h.state.read().unwrap().recipes.contains_key(&req.scope));
+    h.hint(req.clone(), false);
+    h.state
+        .write()
+        .unwrap()
+        .recipes
+        .get_mut(&req.scope)
+        .unwrap()
+        .invalidate(now + Duration::from_secs(60));
+    assert_eq!(
+        h.state.read().unwrap().recipes[&req.scope].unready_since,
+        Some(now)
+    );
+    retention::expire(
+        &mut h.state.write().unwrap(),
+        &h.config,
+        now + Duration::from_secs(121),
+    );
+    assert!(!h.state.read().unwrap().recipes.contains_key(&req.scope));
+    assert_eq!(h.counters().unready_expired, 1);
+    let (h2, req2) = prepared_family();
+    h.config.ready_idle_ttl = Some(Duration::from_secs(120));
+    h2.state
+        .write()
+        .unwrap()
+        .recipes
+        .get_mut(&req2.scope)
+        .unwrap()
+        .touched = now.checked_sub(Duration::from_secs(3600)).unwrap();
+    retention::expire(&mut h2.state.write().unwrap(), &h.config, now);
+    assert_eq!(h2.counters().ready_idle_expired, 1);
+}
+#[test]
+fn sixty_four_scopes_share_accounts_and_expire_only_when_unready_and_unpinned() {
+    let h = handle();
+    let now = Instant::now();
+    for n in 1..=64 {
+        budget_scope(
+            &h,
+            n,
+            BTreeSet::from([
+                unique_key(1000),
+                unique_key(1001),
+                unique_key(2000 + u32::from(n)),
+            ]),
+            false,
+        );
+    }
+    let keys = retention::allocate(&mut h.state.write().unwrap(), &h.config, now);
+    assert_eq!(keys.len(), 66);
+    assert_eq!(h.state.read().unwrap().recipes.len(), 64);
+    assert!(h
+        .state
+        .read()
+        .unwrap()
+        .recipes
+        .values()
+        .all(|r| r.account_admitted_at.is_some()));
+    let scope = *h.state.read().unwrap().recipes.keys().next().unwrap();
+    h.state
+        .write()
+        .unwrap()
+        .recipes
+        .get_mut(&scope)
+        .unwrap()
+        .pinned = true;
+    retention::expire(
+        &mut h.state.write().unwrap(),
+        &h.config,
+        now + Duration::from_secs(121),
+    );
+    assert_eq!(h.state.read().unwrap().recipes.len(), 1);
+    assert_eq!(h.counters().unready_expired, 63);
+}
+#[test]
+fn overbudget_scope_does_not_block_other_admissions_or_displace_existing_pins() {
+    let h = handle();
+    let now = Instant::now();
+    let mut existing = Vec::new();
+    for n in 1..=5 {
+        existing.push(budget_scope(
+            &h,
+            n,
+            (0..100)
+                .map(|i| unique_key(1000 + u32::from(n) * 100 + i))
+                .collect(),
+            true,
+        ));
+    }
+    assert_eq!(
+        retention::allocate(&mut h.state.write().unwrap(), &h.config, now).len(),
+        500
+    );
+    let big = budget_scope(
+        &h,
+        6,
+        (0..100).map(|i| unique_key(3000 + i)).collect(),
+        true,
+    );
+    let small = budget_scope(
+        &h,
+        7,
+        (0..12).map(|i| unique_key(4000 + i)).collect(),
+        false,
+    );
+    let keys = retention::allocate(&mut h.state.write().unwrap(), &h.config, now);
+    assert_eq!(keys.len(), 512);
+    let s = h.state.read().unwrap();
+    assert!(existing
+        .iter()
+        .all(|key| s.recipes[key].account_admitted_at.is_some()));
+    assert!(s.recipes[&big].account_admitted_at.is_none());
+    assert!(s.recipes[&small].account_admitted_at.is_some());
+    drop(s);
+    assert_eq!(h.counters().account_deferred, 1);
+    retention::allocate(&mut h.state.write().unwrap(), &h.config, now);
+    assert_eq!(h.counters().account_deferred, 1); // blocked transitions, not every maintenance tick
+}
+#[test]
+fn dependency_growth_replans_within_budget_and_revokes_deferred_views() {
+    let mut h = handle();
+    h.config.max_accounts = 195;
+    let now = Instant::now();
+    let first = budget_scope(&h, 1, (0..95).map(|n| unique_key(1000 + n)).collect(), true);
+    let second = budget_scope(
+        &h,
+        2,
+        (0..100).map(|n| unique_key(2000 + n)).collect(),
+        false,
+    );
+    let (plans, _) = watch::channel(Plan::default());
+    h.state.write().unwrap().cache.completed(0, 10, now);
+    maintain(&h, &plans);
+    assert_eq!(plans.borrow().accounts.len(), 195);
+    {
+        let mut s = h.state.write().unwrap();
+        s.cache.completed(1, 11, now);
+        let r = s.recipes.get_mut(&first).unwrap();
+        r.required.extend((95..100).map(|n| unique_key(1000 + n)));
+        r.invalidate(now);
+        s.recipes.get_mut(&second).unwrap().ready_since = Some((now, 11));
+    }
+    maintain(&h, &plans);
+    assert_eq!(plans.borrow().generation, 2);
+    assert_eq!(plans.borrow().accounts.len(), 100);
+    assert!(h.state.read().unwrap().recipes[&second]
+        .ready_since
+        .is_none());
+    assert_eq!(h.counters().account_evictions, 1);
+}
+#[test]
+fn future_baseline_waits_for_stream_without_repeated_rpc_baselines() {
+    let mut c = ready_cache();
+    let keys = BTreeSet::from([a(1), a(2)]);
+    c.baseline(&keys, 20, vec![account(1, 20, 0)]).unwrap();
+    assert!(view(&c, 11).is_none());
+    assert!(!c.needs_baseline(&keys));
+    assert!(c.needs_baseline(&BTreeSet::from([a(3)])));
+    c.completed(1, 20, Instant::now());
+    assert!(view(&c, 20).is_some());
+    c.reset();
+    assert!(c.needs_baseline(&keys));
+}
+
+#[test]
+fn unrelated_sibling_scope_does_not_overfill_an_already_complete_event_view() {
+    let (h, req) = prepared_family();
+    let now = Instant::now();
+    let mut sibling = req.clone();
+    sibling.scope = MaterializationScope::Exact(arb_contracts::CandidateKey {
+        target_mint: req.scope.target_mint(),
+        pump_pool: req.scope.pump_pool(),
+        meteora_pool: a(4),
+    });
+    sibling.meteora_pairs[0].address = a(4);
+    h.hint(sibling.clone(), false);
+    let sibling_keys = (0..100)
+        .map(|n| unique_key(10000 + n))
+        .collect::<BTreeSet<_>>();
+    {
+        let mut s = h.state.write().unwrap();
+        let mut all = initial_keys(&req);
+        all.extend(&sibling_keys);
+        s.cache.replace_plan(Plan {
+            generation: 2,
+            accounts: all,
+        });
+        s.cache.completed(2, 12, now);
+        s.cache.baseline(&sibling_keys, 12, vec![]).unwrap();
+        let r = s.recipes.get_mut(&sibling.scope).unwrap();
+        r.required = sibling_keys;
+        r.account_admitted_at = Some(now);
+        r.ready_since = Some((now, 12));
+    }
+    assert!(h.view(&req).is_some());
+}
+
+#[test]
+fn cold_preparation_residence_cannot_displace_an_established_account_cohort() {
+    let mut h = handle();
+    h.config.max_accounts = 100;
+    let now = Instant::now();
+    let old = now.checked_sub(Duration::from_secs(60)).unwrap();
+    let established = budget_scope(&h, 1, (0..100).map(unique_key).collect(), false);
+    {
+        let mut s = h.state.write().unwrap();
+        let r = s.recipes.get_mut(&established).unwrap();
+        r.account_admitted_at = Some(old);
+        r.ready_since = Some((old, 11));
+        r.touched = old;
+    }
+    let cold = budget_scope(&h, 2, (100..200).map(unique_key).collect(), false);
+    {
+        let mut s = h.state.write().unwrap();
+        s.recipes.get_mut(&cold).unwrap().account_admitted_at = Some(now);
+    }
+    retention::allocate(&mut h.state.write().unwrap(), &h.config, now);
+    let s = h.state.read().unwrap();
+    assert!(s.recipes[&established].account_admitted_at.is_some());
+    assert!(s.recipes[&established].ready_since.is_some());
+    assert!(s.recipes[&cold].account_admitted_at.is_none());
+}
+
+#[test]
+fn ordinary_scope_pressure_releases_unfinished_work_before_ready_scope() {
+    let mut h = handle();
+    h.config.max_routes = 2;
+    let now = Instant::now();
+    let old = now.checked_sub(Duration::from_secs(60)).unwrap();
+    let ready = budget_scope(&h, 1, BTreeSet::from([unique_key(1)]), false);
+    let unfinished = budget_scope(&h, 2, BTreeSet::from([unique_key(2)]), false);
+    {
+        let mut s = h.state.write().unwrap();
+        for r in s.recipes.values_mut() {
+            r.admitted = old;
+            r.touched = old;
+        }
+        s.recipes.get_mut(&ready).unwrap().ready_since = Some((old, 11));
+        s.recipes.get_mut(&unfinished).unwrap().touched = old + Duration::from_secs(1);
+    }
+    budget_scope(&h, 3, BTreeSet::from([unique_key(3)]), false);
+    let s = h.state.read().unwrap();
+    assert!(s.recipes.contains_key(&ready));
+    assert!(!s.recipes.contains_key(&unfinished));
+}
+
+#[test]
+fn recovering_established_cohort_keeps_residence_but_yields_to_a_current_pin() {
+    let mut h = handle();
+    h.config.max_accounts = 100;
+    let now = Instant::now();
+    let established = budget_scope(&h, 1, (0..100).map(unique_key).collect(), false);
+    {
+        let mut s = h.state.write().unwrap();
+        let r = s.recipes.get_mut(&established).unwrap();
+        r.account_admitted_at = Some(now.checked_sub(Duration::from_secs(60)).unwrap());
+        r.prepared_once = true;
+        r.unready_since = Some(now);
+        r.touched = now.checked_sub(Duration::from_secs(60)).unwrap();
+    }
+    let cold = budget_scope(&h, 2, (100..200).map(unique_key).collect(), false);
+    retention::allocate(&mut h.state.write().unwrap(), &h.config, now);
+    assert!(h.state.read().unwrap().recipes[&established]
+        .account_admitted_at
+        .is_some());
+    h.state
+        .write()
+        .unwrap()
+        .recipes
+        .get_mut(&cold)
+        .unwrap()
+        .pinned = true;
+    retention::allocate(&mut h.state.write().unwrap(), &h.config, now);
+    assert!(h.state.read().unwrap().recipes[&cold]
+        .account_admitted_at
+        .is_some());
+    assert!(h.state.read().unwrap().recipes[&established]
+        .account_admitted_at
+        .is_none());
+    retention::expire(
+        &mut h.state.write().unwrap(),
+        &h.config,
+        now + Duration::from_secs(121),
+    );
+    assert!(!h.state.read().unwrap().recipes.contains_key(&established));
+    assert_eq!(
+        h.state.read().unwrap().scope_miss(&request()),
+        ViewMiss::ScopeAbsent
+    );
+}
+
+#[test]
+fn readiness_diagnostics_distinguish_installation_baseline_and_consumed_progress() {
+    use cache::ReadinessGap;
+    let mut c = Cache::default();
+    let keys = BTreeSet::from([a(1)]);
+    assert_eq!(c.readiness_gap(&keys), Some(ReadinessGap::Unsubscribed));
+    c.replace_plan(Plan {
+        generation: 1,
+        accounts: keys.clone(),
+    });
+    assert_eq!(c.readiness_gap(&keys), Some(ReadinessGap::Installation));
+    c.completed(1, 10, Instant::now());
+    assert_eq!(c.readiness_gap(&keys), Some(ReadinessGap::Baseline));
+    c.baseline(&keys, 11, vec![]).unwrap(); // Proven absent is a valid baseline.
+    assert_eq!(c.readiness_gap(&keys), Some(ReadinessGap::BaselineAhead));
+    c.completed(1, 11, Instant::now());
+    assert_eq!(c.readiness_gap(&keys), None);
+    assert!(c
+        .view(&keys, 11, 32, Duration::from_secs(5), Instant::now())
+        .is_some());
+}
+
+#[test]
+fn scope_retirement_history_is_bounded_and_does_not_authorize_a_view() {
+    let (h, req) = prepared_family();
+    let now = Instant::now();
+    {
+        let mut s = h.state.write().unwrap();
+        s.recipes.clear();
+        s.remember_retirement(req.scope, diagnostics::RetiredReason::Capacity, now);
+        assert_eq!(s.scope_miss(&req), ViewMiss::ScopeEvicted);
+        s.remember_retirement(req.scope, diagnostics::RetiredReason::UnreadyDeadline, now);
+        assert_eq!(s.scope_miss(&req), ViewMiss::ScopeExpired);
+        for n in 0..300 {
+            let scope = MaterializationScope::PumpAnchored {
+                target_mint: unique_key(1000 + n),
+                pump_pool: a(200),
+            };
+            s.remember_retirement(
+                scope,
+                diagnostics::RetiredReason::Capacity,
+                now + Duration::from_millis(u64::from(n) + 1),
+            );
+        }
+        assert_eq!(s.retired.len(), 256);
+        assert_eq!(s.scope_miss(&req), ViewMiss::ScopeAbsent);
+    }
+    assert!(h.view(&req).is_none());
+}
+
+#[tokio::test]
+async fn diagnosed_view_miss_is_counted_once_and_retains_fail_closed_gates() {
+    let (h, req) = prepared_family();
+    {
+        let mut s = h.state.write().unwrap();
+        let r = s.recipes.get_mut(&req.scope).unwrap();
+        r.budget_blocked = true;
+        r.account_admitted_at = None;
+        r.invalidate(Instant::now());
+    }
+    let miss = h
+        .view_after_catchup_result(&req, 11, Duration::from_millis(500))
+        .await
+        .unwrap_err();
+    assert_eq!(miss, ViewMiss::AccountBudget);
+    assert_eq!(h.counters().catchup_waits, 0);
+    assert_eq!(h.counters().local_misses, 1);
+    assert_eq!(h.state.read().unwrap().miss_reasons[&miss], 1);
+    let mut s = h.state.write().unwrap();
+    let r = s.recipes.get_mut(&req.scope).unwrap();
+    r.budget_blocked = false;
+    r.account_admitted_at = Some(Instant::now());
+    r.last_check_failure =
+        Some(materializer::MaterializationFailureClass::AllMeteoraPoolsHaveEmptyQuoteWindow);
+    assert_eq!(s.scope_miss(&req), ViewMiss::ValidationFailed);
+}
+
+#[test]
+fn protected_cold_scope_residence_cannot_force_an_ordinary_ready_eviction() {
+    let mut h = handle();
+    h.config.max_routes = 2;
+    let now = Instant::now();
+    let old = now.checked_sub(Duration::from_secs(60)).unwrap();
+    let ready = budget_scope(&h, 1, BTreeSet::from([unique_key(1)]), false);
+    budget_scope(&h, 2, BTreeSet::from([unique_key(2)]), false);
+    {
+        let mut s = h.state.write().unwrap();
+        let r = s.recipes.get_mut(&ready).unwrap();
+        r.admitted = old;
+        r.touched = old;
+        r.ready_since = Some((old, 11));
+    }
+    let mut next = request();
+    next.scope = MaterializationScope::PumpAnchored {
+        target_mint: a(3),
+        pump_pool: a(103),
+    };
+    h.hint(next.clone(), false);
+    assert!(h.state.read().unwrap().recipes.contains_key(&ready));
+    assert!(!h.state.read().unwrap().recipes.contains_key(&next.scope));
+    assert_eq!(h.counters().admission_deferred, 1);
+    // A real current pin retains its ability to displace ordinary scopes.
+    h.hint(next.clone(), true);
+    assert!(h.state.read().unwrap().recipes.contains_key(&next.scope));
+}
+
+#[test]
+fn event_baseline_cutoff_survives_retention_but_not_repair_or_readmission() {
+    let before = Instant::now();
+    let mut c = ready_cache();
+    let keys = BTreeSet::from([a(1), a(2)]);
+    assert!(!c.baselines_precede(&keys, before));
+    let received = Instant::now();
+    assert!(c.baselines_precede(&keys, received));
+    c.compact();
+    c.baseline(&keys, 12, vec![account(1, 12, 0)]).unwrap();
+    assert!(c.baselines_precede(&keys, received));
+    c.replace_plan(Plan {
+        generation: 2,
+        accounts: BTreeSet::from([a(1)]),
+    });
+    assert!(!c.baselines_precede(&keys, received));
+    c.replace_plan(Plan {
+        generation: 3,
+        accounts: keys.clone(),
+    });
+    c.completed(3, 13, Instant::now());
+    c.baseline(&keys, 13, vec![account(1, 13, 0)]).unwrap();
+    assert!(!c.baselines_precede(&keys, received));
+    assert!(c.baselines_precede(&keys, Instant::now()));
+    c.reset();
+    assert!(!c.baselines_precede(&keys, Instant::now()));
 }

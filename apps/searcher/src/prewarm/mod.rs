@@ -1,6 +1,9 @@
 //! Optional bounded execution-account plane; the primary directory stays authoritative.
 pub mod cache;
 pub mod config;
+mod diagnostics;
+pub mod event;
+mod retention;
 pub mod transport;
 
 use crate::{
@@ -12,6 +15,7 @@ use crate::{
 use arb_contracts::Address;
 use cache::{Cache, LocalView, MissingDependencies, WriteFailure};
 use config::PrewarmConfig;
+pub use diagnostics::ViewMiss;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
@@ -21,6 +25,11 @@ use tokio::sync::{mpsc, watch};
 use transport::{Event, Plan};
 
 const MIN_ROUTE_RESIDENCE: Duration = Duration::from_secs(30);
+#[derive(Clone, Copy)]
+enum ViewUse {
+    ReadyRoute,
+    EventCheck { received: Instant },
+}
 struct Recipe {
     request: MaterializationRequest,
     required: BTreeSet<Address>,
@@ -30,7 +39,21 @@ struct Recipe {
     ready_since: Option<(Instant, u64)>,
     retry_at: Instant,
     baseline_started: Option<Instant>,
+    baseline_loaded_at: Option<Instant>,
     recent_until: Option<Instant>,
+    unready_since: Option<Instant>,
+    account_admitted_at: Option<Instant>,
+    budget_blocked: bool,
+    prepared_once: bool,
+    last_check_failure: Option<materializer::MaterializationFailureClass>,
+    readmitted_after: Option<diagnostics::RetiredReason>,
+}
+impl Recipe {
+    fn invalidate(&mut self, now: Instant) {
+        if self.ready_since.take().is_some() || self.unready_since.is_none() {
+            self.unready_since = Some(now);
+        }
+    }
 }
 #[derive(Default)]
 struct State {
@@ -41,6 +64,8 @@ struct State {
     baseline_pools: Option<BTreeSet<Address>>,
     matured_pools: BTreeMap<Address, (Instant, u64)>,
     counters: Counters,
+    retired: BTreeMap<MaterializationScope, (Instant, diagnostics::RetiredReason)>,
+    miss_reasons: BTreeMap<ViewMiss, u64>,
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counters {
@@ -50,6 +75,8 @@ pub struct Counters {
     pub local_reject_missing: u64,
     pub local_reject_liquidity: u64,
     pub local_reject_other: u64,
+    pub local_deferred: u64,
+    pub local_known_failures: u64,
     pub shared_views: u64,
     pub catchup_waits: u64,
     pub catchup_ready: u64,
@@ -57,6 +84,7 @@ pub struct Counters {
     pub local_misses: u64,
     pub rpc_fallbacks: u64,
     pub baseline_reads: u64,
+    pub baseline_continuations: u64,
     pub baseline_failures: u64,
     pub baseline_rate_limited: u64,
     pub baseline_min_slot: u64,
@@ -71,6 +99,14 @@ pub struct Counters {
     pub admission_deferred: u64,
     pub new_pool_skips: u64,
     pub budget_rejections: u64,
+    pub scope_evictions: u64,
+    pub ready_idle_expired: u64,
+    pub unready_expired: u64,
+    pub account_deferred: u64,
+    pub account_evictions: u64,
+    pub ready_scope_evictions: u64,
+    pub ready_account_evictions: u64,
+    pub dependency_expansions: u64,
     pub miss_transport: u64,
     pub miss_scope: u64,
     pub miss_coverage: u64,
@@ -108,8 +144,9 @@ impl State {
         self.epoch = self.epoch.checked_add(1).expect("prewarm epoch exhausted");
         self.cache.reset();
         for r in self.recipes.values_mut() {
-            r.ready_since = None;
+            r.invalidate(Instant::now());
             r.retry_at = Instant::now();
+            r.baseline_loaded_at = None;
         }
         self.counters.state_repairs = self.counters.state_repairs.saturating_add(1);
     }
@@ -220,13 +257,14 @@ impl PrewarmHandle {
         if let Some(r) = s.recipes.get_mut(&request.scope) {
             if pair_keys(&r.request) != pair_keys(&request) {
                 r.required = initial_keys(&request);
-                r.ready_since = None;
+                r.invalidate(now);
+                r.baseline_loaded_at = None;
             }
             r.request = request;
             r.touched = now;
             r.pinned |= pinned;
             if pinned {
-                r.recent_until = now.checked_add(self.config.idle_ttl);
+                r.recent_until = now.checked_add(self.config.recent_ttl);
             }
             return;
         }
@@ -235,25 +273,49 @@ impl PrewarmHandle {
             return;
         }
         if s.recipes.len() >= self.config.max_routes {
+            // Cold residence protects preparation from other cold churn, but
+            // cannot force an ordinary hint to evict established state.
+            let all_established = s
+                .recipes
+                .values()
+                .all(|r| r.prepared_once || r.ready_since.is_some());
             let victim = s
                 .recipes
                 .iter()
                 .filter(|(_, r)| {
                     !r.pinned
                         && (pinned
+                            || all_established
+                            || !(r.prepared_once || r.ready_since.is_some()))
+                        && (pinned
                             || (r.recent_until.is_none_or(|until| until <= now)
                                 && now.saturating_duration_since(r.admitted)
-                                    >= MIN_ROUTE_RESIDENCE.min(self.config.idle_ttl)))
+                                    >= MIN_ROUTE_RESIDENCE.min(self.config.unready_timeout)))
                 })
-                .min_by_key(|(_, r)| (r.recent_until.is_some_and(|until| until > now), r.touched))
+                .min_by_key(|(_, r)| {
+                    (
+                        r.recent_until.is_some_and(|until| until > now),
+                        r.prepared_once || r.ready_since.is_some(),
+                        r.touched,
+                    )
+                })
                 .map(|(k, _)| *k);
             if let Some(victim) = victim {
-                s.recipes.remove(&victim);
+                if s.recipes
+                    .remove(&victim)
+                    .is_some_and(|r| r.ready_since.is_some())
+                {
+                    s.counters.ready_scope_evictions =
+                        s.counters.ready_scope_evictions.saturating_add(1);
+                }
+                s.remember_retirement(victim, diagnostics::RetiredReason::Capacity, now);
+                s.counters.scope_evictions = s.counters.scope_evictions.saturating_add(1);
             } else {
                 s.counters.admission_deferred = s.counters.admission_deferred.saturating_add(1);
                 return;
             }
         }
+        let readmitted_after = s.retired.remove(&request.scope).map(|(_, reason)| reason);
         s.recipes.insert(
             request.scope,
             Recipe {
@@ -265,9 +327,16 @@ impl PrewarmHandle {
                 ready_since: None,
                 retry_at: now,
                 baseline_started: None,
+                baseline_loaded_at: None,
                 recent_until: pinned
-                    .then(|| now.checked_add(self.config.idle_ttl))
+                    .then(|| now.checked_add(self.config.recent_ttl))
                     .flatten(),
+                unready_since: Some(now),
+                account_admitted_at: None,
+                budget_blocked: false,
+                prepared_once: false,
+                last_check_failure: None,
+                readmitted_after,
             },
         );
     }
@@ -315,40 +384,99 @@ impl PrewarmHandle {
         s: &State,
         request: &MaterializationRequest,
         head: u64,
-    ) -> Result<(LocalView, bool), u8> {
+    ) -> Result<(LocalView, bool), ViewMiss> {
+        self.select_view_for(s, request, head, ViewUse::ReadyRoute)
+    }
+    fn select_view_for(
+        &self,
+        s: &State,
+        request: &MaterializationRequest,
+        head: u64,
+        purpose: ViewUse,
+    ) -> Result<(LocalView, bool), ViewMiss> {
         if !self.transport_current(s) {
-            return Err(1);
+            return Err(ViewMiss::Transport);
         }
         if s.cache
             .progress_at
             .is_none_or(|at| at.elapsed() > self.max_age)
         {
-            return Err(2);
+            return Err(ViewMiss::Stale);
         }
         let mut required = initial_keys(request);
         let mut covered = BTreeSet::new();
         let mut sources = BTreeSet::new();
-        for (scope, recipe) in &s.recipes {
-            if recipe.ready_since.is_some()
-                && scope.target_mint() == request.scope.target_mint()
-                && scope.pump_pool() == request.scope.pump_pool()
-            {
-                required.extend(&recipe.required);
-                covered.extend(pair_keys(&recipe.request));
-                sources.insert(*scope);
+        let wanted = pair_keys(request);
+        let family = s
+            .recipes
+            .iter()
+            .filter(|(scope, recipe)| {
+                recipe.account_admitted_at.is_some()
+                    && (matches!(purpose, ViewUse::EventCheck { .. })
+                        || recipe.ready_since.is_some())
+                    && scope.target_mint() == request.scope.target_mint()
+                    && scope.pump_pool() == request.scope.pump_pool()
+            })
+            .collect::<Vec<_>>();
+        // A larger cache must not make a small complete event view exceed its
+        // cohort budget by pulling in unrelated READY siblings.
+        let single = family
+            .iter()
+            .copied()
+            .filter(|(_, r)| wanted.is_subset(&pair_keys(&r.request)))
+            .filter(|(_, r)| {
+                s.cache
+                    .view(
+                        &r.required,
+                        s.cache.completed,
+                        self.max_lag,
+                        self.max_age,
+                        Instant::now(),
+                    )
+                    .is_some()
+            })
+            .filter(|(_, r)| preexisting_baselines(s, r, purpose))
+            .min_by_key(|(scope, r)| {
+                (
+                    r.ready_since.is_none(),
+                    **scope != request.scope,
+                    r.required.len(),
+                )
+            });
+        let selected = single.map_or_else(
+            || {
+                family
+                    .into_iter()
+                    .filter(|(_, r)| !wanted.is_disjoint(&pair_keys(&r.request)))
+                    .filter(|(_, r)| preexisting_baselines(s, r, purpose))
+                    .collect::<Vec<_>>()
+            },
+            |source| vec![source],
+        );
+        for (scope, recipe) in selected {
+            required.extend(&recipe.required);
+            covered.extend(pair_keys(&recipe.request));
+            sources.insert(*scope);
+        }
+        if required.len() > 100 {
+            return Err(ViewMiss::CohortTooLarge);
+        }
+        if sources.is_empty() {
+            return Err(absent_view_miss(s, request, purpose));
+        }
+        if !pair_keys(request).is_subset(&covered) {
+            return Err(ViewMiss::PairCoverage);
+        }
+        if let ViewUse::EventCheck { received } = purpose {
+            if !s.cache.baselines_precede(&required, received) {
+                return Err(ViewMiss::BaselineAfterEvent);
             }
         }
-        if sources.is_empty() || !pair_keys(request).is_subset(&covered) || required.len() > 100 {
-            return Err(if s.recipes.contains_key(&request.scope) {
-                5
-            } else {
-                4
-            });
+        if s.cache.completed < request.min_context_slot {
+            return Err(ViewMiss::EventFence);
         }
-        if s.cache.completed < request.min_context_slot
-            || head.saturating_sub(s.cache.completed) > self.max_lag
-        {
-            return Err(3);
+        if head.saturating_sub(s.cache.completed) > self.max_lag {
+            return Err(ViewMiss::HeadLag);
         }
         let view = s
             .cache
@@ -359,32 +487,40 @@ impl PrewarmHandle {
                 self.max_age,
                 Instant::now(),
             )
-            .ok_or(5)?;
+            .ok_or_else(|| {
+                s.cache
+                    .readiness_gap(&required)
+                    .map_or(ViewMiss::ViewUnavailable, ViewMiss::from_gap)
+            })?;
         Ok((view, !sources.contains(&request.scope)))
     }
     fn record_view(
         s: &mut State,
-        selected: Result<(LocalView, bool), u8>,
-    ) -> Option<(u64, LocalView)> {
+        selected: Result<(LocalView, bool), ViewMiss>,
+    ) -> Result<(u64, LocalView), ViewMiss> {
         match selected {
             Ok((view, shared)) => {
                 s.counters.local_views = s.counters.local_views.saturating_add(1);
                 if shared {
                     s.counters.shared_views = s.counters.shared_views.saturating_add(1);
                 }
-                Some((s.epoch, view))
+                Ok((s.epoch, view))
             }
             Err(miss) => {
                 s.counters.local_misses = s.counters.local_misses.saturating_add(1);
                 let counter = match miss {
-                    1 => &mut s.counters.miss_transport,
-                    2 => &mut s.counters.miss_stale,
-                    3 => &mut s.counters.miss_coverage,
-                    4 => &mut s.counters.miss_scope,
+                    ViewMiss::Transport => &mut s.counters.miss_transport,
+                    ViewMiss::Stale => &mut s.counters.miss_stale,
+                    ViewMiss::EventFence | ViewMiss::HeadLag => &mut s.counters.miss_coverage,
+                    ViewMiss::ScopeAbsent | ViewMiss::ScopeEvicted | ViewMiss::ScopeExpired => {
+                        &mut s.counters.miss_scope
+                    }
                     _ => &mut s.counters.miss_dependencies,
                 };
                 *counter = counter.saturating_add(1);
-                None
+                let count = s.miss_reasons.entry(miss).or_default();
+                *count = count.saturating_add(1);
+                Err(miss)
             }
         }
     }
@@ -396,57 +532,7 @@ impl PrewarmHandle {
     pub fn view_at(&self, request: &MaterializationRequest, head: u64) -> Option<(u64, LocalView)> {
         let mut s = self.state.write().expect("prewarm lock");
         let selected = self.select_view(&s, request, head);
-        Self::record_view(&mut s, selected)
-    }
-    /// Gives an already complete READY cohort a bounded chance to cross the event fence.
-    /// Cold, incomplete, stale or disconnected state never waits. No RPC is used here.
-    /// # Panics
-    /// A poisoned state lock terminates fail closed.
-    pub async fn view_after_catchup(
-        &self,
-        request: &MaterializationRequest,
-        head: u64,
-        budget: Duration,
-    ) -> Option<(u64, LocalView)> {
-        let budget = budget.min(Duration::from_millis(500));
-        let started = Instant::now();
-        let mut waiting_epoch = None;
-        loop {
-            {
-                let mut s = self.state.write().expect("prewarm lock");
-                if waiting_epoch.is_some_and(|epoch| epoch != s.epoch) {
-                    return Self::record_view(&mut s, Err(1));
-                }
-                let selected = self.select_view(&s, request, head);
-                if selected.is_ok() {
-                    if waiting_epoch.is_some() {
-                        s.counters.catchup_ready = s.counters.catchup_ready.saturating_add(1);
-                    }
-                    return Self::record_view(&mut s, selected);
-                }
-                let mut probe = request.clone();
-                probe.min_context_slot = s.cache.completed;
-                let can_wait = matches!(selected, Err(3))
-                    && s.cache.completed < request.min_context_slot
-                    && self.select_view(&s, &probe, head).is_ok();
-                if !can_wait || started.elapsed() >= budget {
-                    if can_wait && waiting_epoch.is_some() {
-                        s.counters.catchup_timeout = s.counters.catchup_timeout.saturating_add(1);
-                    }
-                    return Self::record_view(&mut s, selected);
-                }
-                if waiting_epoch.is_none() {
-                    waiting_epoch = Some(s.epoch);
-                    s.counters.catchup_waits = s.counters.catchup_waits.saturating_add(1);
-                }
-            }
-            tokio::time::sleep(
-                budget
-                    .saturating_sub(started.elapsed())
-                    .min(Duration::from_millis(20)),
-            )
-            .await;
-        }
+        Self::record_view(&mut s, selected).ok()
     }
     #[must_use]
     /// # Panics
@@ -478,6 +564,11 @@ impl PrewarmHandle {
         let class = materializer::classify_failure(error);
         let mut s = self.state.write().expect("prewarm lock");
         s.counters.local_rejections = s.counters.local_rejections.saturating_add(1);
+        if class == materializer::MaterializationFailureClass::LocalStateUnavailable {
+            s.counters.local_deferred = s.counters.local_deferred.saturating_add(1);
+        } else {
+            s.counters.local_known_failures = s.counters.local_known_failures.saturating_add(1);
+        }
         let counter = match class {
             materializer::MaterializationFailureClass::LocalStateUnavailable => {
                 &mut s.counters.local_reject_missing
@@ -493,7 +584,7 @@ impl PrewarmHandle {
             if let Some(r) = s.recipes.get_mut(&scope) {
                 if r.required.union(&missing.0).count() <= 100 {
                     r.required.extend(&missing.0);
-                    r.ready_since = None;
+                    r.invalidate(Instant::now());
                     r.retry_at = Instant::now();
                 }
             }
@@ -518,16 +609,64 @@ impl PrewarmHandle {
         {
             s.recipes
                 .values()
-                .filter(|r| r.ready_since.is_some())
+                .filter(|r| {
+                    r.ready_since.is_some()
+                        && r.account_admitted_at.is_some()
+                        && s.cache
+                            .view(
+                                &r.required,
+                                s.cache.completed,
+                                self.max_lag,
+                                self.max_age,
+                                Instant::now(),
+                            )
+                            .is_some()
+                })
                 .count()
         } else {
             0
         };
+        let account_admitted = s
+            .recipes
+            .values()
+            .filter(|r| r.account_admitted_at.is_some())
+            .count();
+        let account_blocked = s.recipes.values().filter(|r| r.budget_blocked).count();
+        let oldest_ready_idle_ms = s
+            .recipes
+            .values()
+            .filter(|r| r.ready_since.is_some())
+            .map(|r| r.touched.elapsed().as_millis())
+            .max()
+            .unwrap_or(0);
+        Self::readiness_diagnostics(&s);
         tracing::info!(counters=?s.counters, routes=s.recipes.len(), ready,
+            account_admitted, account_blocked, oldest_ready_idle_ms,
             accounts=s.cache.plan.accounts.len(), bytes=s.cache.bytes(), completed_slot=s.cache.completed,
             stream_healthy=self.transport_current(&s), "prewarm diagnostics");
     }
 }
+fn absent_view_miss(state: &State, request: &MaterializationRequest, purpose: ViewUse) -> ViewMiss {
+    if let ViewUse::EventCheck { received } = purpose {
+        if state.recipes.get(&request.scope).is_some_and(|recipe| {
+            state.cache.readiness_gap(&recipe.required).is_none()
+                && !state.cache.baselines_precede(&recipe.required, received)
+        }) {
+            return ViewMiss::BaselineAfterEvent;
+        }
+    }
+    state.scope_miss(request)
+}
+
+fn preexisting_baselines(state: &State, recipe: &Recipe, purpose: ViewUse) -> bool {
+    match purpose {
+        ViewUse::ReadyRoute => true,
+        ViewUse::EventCheck { received } => {
+            state.cache.baselines_precede(&recipe.required, received)
+        }
+    }
+}
+
 fn pair_keys(request: &MaterializationRequest) -> BTreeSet<Address> {
     request.meteora_pairs.iter().map(|p| p.address).collect()
 }
@@ -596,6 +735,9 @@ async fn worker(
                 let mut s=handle.state.write().expect("prewarm lock");
                 if result.epoch==s.epoch && s.recipes.get(&result.scope).is_some_and(|r|r.required==result.keys) {
                     let applied=result.result.and_then(|(slot,accounts)|s.cache.baseline(&result.keys,slot,accounts));
+                    if applied.is_ok() {
+                        if let Some(r)=s.recipes.get_mut(&result.scope) {r.baseline_loaded_at=Some(Instant::now());}
+                    }
                     if let Err(error)=applied {
                         let class=materializer::classify_failure(&error);
                         if class==materializer::MaterializationFailureClass::RpcRateLimited {s.counters.baseline_rate_limited=s.counters.baseline_rate_limited.saturating_add(1);}
@@ -623,6 +765,7 @@ async fn worker(
             s.recipes
                 .iter()
                 .filter_map(|(scope, r)| {
+                    r.account_admitted_at?;
                     let view = s.cache.view(
                         &r.required,
                         s.cache.completed,
@@ -667,13 +810,22 @@ async fn worker(
                     r.required = required;
                     r.ready_since
                         .get_or_insert((Instant::now(), view.context_slot));
+                    r.unready_since = None;
+                    r.prepared_once = true;
+                    r.last_check_failure = None;
                 }
                 Err(error) => {
-                    r.ready_since = None;
+                    r.last_check_failure = Some(materializer::classify_failure(&error));
+                    r.invalidate(Instant::now());
                     if let Some(missing) = error.downcast_ref::<MissingDependencies>() {
-                        if r.required.len() + missing.0.len() <= 100 {
+                        if r.required.union(&missing.0).count() <= 100 {
+                            let before = r.required.len();
                             r.required.extend(&missing.0);
                             r.retry_at = Instant::now();
+                            if r.required.len() > before {
+                                s.counters.dependency_expansions =
+                                    s.counters.dependency_expansions.saturating_add(1);
+                            }
                         }
                     }
                 }
@@ -708,28 +860,23 @@ async fn worker(
                 .iter()
                 .filter(|(_, r)| r.retry_at <= now)
                 .filter_map(|(scope, r)| {
+                    r.account_admitted_at?;
                     // Missing baseline only: ordinary healthy updates never cause polling RPC.
-                    if s.cache
-                        .view(
-                            &r.required,
-                            s.cache.completed,
-                            handle.max_lag,
-                            handle.max_age,
-                            now,
-                        )
-                        .is_some()
-                    {
+                    if !s.cache.needs_baseline(&r.required) {
                         return None;
                     }
                     Some((
                         *scope,
                         r.required.clone(),
                         s.cache.installation_floor(&r.required)?,
-                        r.baseline_started,
                     ))
                 })
-                .min_by_key(|(_, _, _, started)| *started);
-            next.map(|(scope, keys, floor, _)| {
+                .min_by_key(|(scope, _, _)| retention::baseline_priority(&s.recipes[scope], now));
+            next.map(|(scope, keys, floor)| {
+                if s.recipes[&scope].baseline_loaded_at.is_some() {
+                    s.counters.baseline_continuations =
+                        s.counters.baseline_continuations.saturating_add(1);
+                }
                 s.counters.baseline_reads = s.counters.baseline_reads.saturating_add(1);
                 if let Some(r) = s.recipes.get_mut(&scope) {
                     r.retry_at = now + Duration::from_secs(5);
@@ -760,21 +907,12 @@ async fn worker(
 fn maintain(handle: &PrewarmHandle, plans: &watch::Sender<Plan>) {
     let mut s = handle.state.write().expect("prewarm lock");
     let now = Instant::now();
-    s.recipes.retain(|_, r| {
-        r.pinned || now.saturating_duration_since(r.touched) < handle.config.idle_ttl
-    });
+    retention::expire(&mut s, &handle.config, now);
     // At most one unacknowledged generation. Input hints coalesce while it installs.
     if s.cache.applied_generation != Some(s.cache.plan.generation) {
         return;
     }
-    let mut union = BTreeSet::new();
-    for r in s.recipes.values() {
-        union.extend(&r.required);
-    }
-    if union.len() > handle.config.max_accounts {
-        s.counters.budget_rejections = s.counters.budget_rejections.saturating_add(1);
-        return;
-    }
+    let union = retention::allocate(&mut s, &handle.config, now);
     if union != s.cache.plan.accounts {
         let generation = s
             .cache

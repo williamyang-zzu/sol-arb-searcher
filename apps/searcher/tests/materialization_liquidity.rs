@@ -654,3 +654,132 @@ async fn live_prewarm_worker_installs_full_cohort_hits_locally_and_recovers_clos
     assert!(warm.counters().baseline_reads >= 3);
     server.abort();
 }
+
+#[tokio::test]
+async fn complete_future_baseline_is_not_polled_while_waiting_for_account_execution() {
+    use sol_arb_searcher::prewarm::{
+        config::PrewarmConfig, transport::ConnectionConfig, PrewarmHandle,
+    };
+    use yellowstone_grpc_proto::geyser::geyser_server::GeyserServer;
+    let f = fixture(true).await;
+    f.context_slot.store(105, Ordering::SeqCst);
+    let peer = prewarm_peer::Provider::default();
+    peer.slot.store(100, Ordering::SeqCst);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(GeyserServer::new(peer.clone()))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let warm = PrewarmHandle::start(
+        PrewarmConfig {
+            enabled: true,
+            rpc_interval: Duration::from_millis(250),
+            ..Default::default()
+        },
+        ConnectionConfig {
+            endpoint,
+            token: None,
+            timeout: Duration::from_secs(2),
+            update_interval: Duration::from_millis(20),
+        },
+        f.rpc.clone(),
+        CoveragePolicy::default(),
+        arb_contracts::SourceFreshnessPolicy::default(),
+    )
+    .unwrap();
+    warm.hint(f.request.clone(), false);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while f.total_reads.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(warm.view(&f.request).is_none());
+    // Exceeds the existing five-second baseline retry delay. The intact future
+    // bank must wait for FIFO progress instead of repeatedly moving the bank ahead.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    assert_eq!(f.total_reads.load(Ordering::SeqCst), 1);
+    peer.slot.store(105, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !warm.event_allowed(f.request.scope, address(2), 106, std::time::Instant::now()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(warm.view(&f.request).unwrap().1.context_slot, 105);
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn progressive_cohort_completes_before_unrelated_cold_baselines_drain() {
+    use sol_arb_searcher::prewarm::{
+        config::PrewarmConfig, transport::ConnectionConfig, PrewarmHandle,
+    };
+    use yellowstone_grpc_proto::geyser::geyser_server::GeyserServer;
+    let f = fixture(true).await;
+    let peer = prewarm_peer::Provider::default();
+    peer.slot.store(100, Ordering::SeqCst);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(GeyserServer::new(peer.clone()))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let warm = PrewarmHandle::start(
+        PrewarmConfig {
+            enabled: true,
+            max_routes: 64,
+            rpc_interval: Duration::from_millis(250),
+            ..Default::default()
+        },
+        ConnectionConfig {
+            endpoint,
+            token: None,
+            timeout: Duration::from_secs(2),
+            update_interval: Duration::from_millis(20),
+        },
+        f.rpc.clone(),
+        CoveragePolicy::default(),
+        arb_contracts::SourceFreshnessPolicy::default(),
+    )
+    .unwrap();
+    warm.hint(f.request.clone(), false);
+    for n in 100..163_u8 {
+        warm.hint(
+            MaterializationRequest {
+                scope: MaterializationScope::PumpAnchored {
+                    target_mint: address(n),
+                    pump_pool: address(n),
+                },
+                meteora_pairs: f.request.meteora_pairs.clone(),
+                min_context_slot: 100,
+            },
+            false,
+        );
+    }
+    // One successful cohort needs staged reserves/Bin/mint dependencies. It must
+    // finish within its preparation lease without draining 63 unrelated first reads.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if warm.event_allowed(f.request.scope, address(2), 101, std::time::Instant::now()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(warm.view(&f.request).is_some());
+    assert!(warm.counters().baseline_reads < 16);
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[path = "support/local_only.rs"]
+mod local_only;

@@ -2092,6 +2092,9 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 ## ADR-080: Keep a bounded full-account stream and certify local executed preparation
 
 - Status: accepted for implementation, 2026-11-01; real-provider acceptance OPEN.
+- Enabled executed-event RPC fallback/retry clauses are superseded by ADR-085;
+  other accepted boundaries below retain their stated scope.
+
 - Preserve the stable primary sliced Yellowstone stream and compact directory.
   An opt-in second stream retains its Subscribe request sink; membership changes
   replace full filters on that stream, never reconnect it. Account dedup,
@@ -2129,6 +2132,9 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 - Status: accepted repair, 2026-11-02; real-provider acceptance remains tracked
   separately in `work-status.md`.
+- Enabled executed-event RPC fallback/retry clauses are superseded by ADR-085;
+  other accepted boundaries below retain their stated scope.
+
 - The first read-only attempt never reached READY: membership changed every
   update interval while no baseline started. ADR-080's global generation guard
   could starve previously installed cohorts. Require installation evidence for
@@ -2163,6 +2169,9 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 
 - Status: accepted repair, 2026-11-02; real-source acceptance is recorded
   separately in `work-status.md`.
+- Enabled executed-event RPC fallback/retry clauses are superseded by ADR-085;
+  other accepted boundaries below retain their stated scope.
+
 - The first stable ten-minute run had READY scopes but no successful local
   preparation. READY is scoped, not a global promise for any new event. Do not
   accept an initial-key-only recipe as a ready execution cohort. Share certified
@@ -2185,6 +2194,117 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   with RPC stuck at the earlier slot, timeout/epoch-loss closure, metadata versus
   membership changes and retention priority. No shared schema, Program, amount,
   fee, strategy, main source recovery or transport lifecycle change.
+
+## ADR-083: Separate prewarm retention and admit complete cohorts within account budgets
+
+- Status: accepted, 2026-11-02, operator-approved development and read-only gate.
+- Enabled executed-event RPC fallback/retry clauses are superseded by ADR-085;
+  other accepted boundaries below retain their stated scope.
+
+- Increase the default scope ceiling to 64, retaining 512 deduplicated account
+  keys, 64 MiB stored payloads, one background RPC in flight and existing request
+  pacing. The scope ceiling is not a promise that all scopes fit or reach READY.
+- Split ADR-081/082's shared idle parameter: READY has no default idle expiry
+  but retains capacity eviction; unpinned unready/recovery work has a finite
+  preparation deadline; recent-event protection is separately finite. READY
+  loss starts recovery timing anew without extending event deadlines. Repeated
+  activity/errors cannot indefinitely renew an unfinished preparation deadline.
+  Preserve explicit finite legacy configuration as a documented fallback; only
+  the new READY timer supports zero. No actual private configuration migration.
+- Replace whole-plan over-budget rejection with deterministic complete-cohort
+  admission: pins, recent events, admitted preparation residence, then ordinary
+  recent use. Keep existing protected cohorts before new same-tier demands.
+  Deduplicate actual keys, defer sets that do not fit and continue fitting other
+  sets. Dependency growth may release lower-priority sets. Never truncate state,
+  relabel budget admission as READY or lose proof for unrelated retained keys.
+- Polling RPC is for missing baselines, not an intact baseline awaiting consumed
+  execution progress. Preserve generation, epoch, age, event and main-head gates.
+- Prefer a complete single certified view before combining relevant same-family
+  sources; unrelated sibling scopes cannot exhaust a small request's key budget.
+- Regression must cover 64 shared scopes, 512-key pressure with smaller tasks
+  progressing, dependency growth, protected retention, timeout/recovery timing,
+  explicit legacy migration and an ahead-of-stream baseline without RPC polling.
+  Defaults do not authorize sending, full-market hydration, new subscriptions per
+  membership change, strategy/fee/amount edits or Shred prediction-bank reuse.
+
+## ADR-084: Preserve established prewarm cohorts and attribute event fallback
+
+- Status: accepted, 2026-11-02, operator requested diagnosis and minimal repair.
+- Enabled executed-event RPC fallback/retry clauses are superseded by ADR-085;
+  other accepted boundaries below retain their stated scope.
+
+- ADR-083's ordinary preparation residence could outrank an older READY cohort
+  at the account boundary. Regression reproduces this loss. Within unchanged
+  budgets, pins and recent events still lead; already admitted established
+  cohorts precede cold preparation residence. A previously successful cohort
+  recovering dependencies retains this priority only within its existing finite
+  unready lifetime. Current higher-priority work can still evict it.
+- At the scope boundary, release unfinished ordinary scopes before established
+  ones within the existing protection rules. LRU remains the final tie-breaker;
+  the finite scope ceiling, deadlines and the ability to admit new work remain.
+  If cold minimum residence leaves only established victims, defer a new ordinary
+  hint instead of sacrificing established state. Current pins can still preempt;
+  an entirely established set still permits capacity LRU replacement.
+  Priority is resource placement, never permission to use an invalid view.
+- Replace the ambiguous unavailable-dependencies diagnostic with typed miss
+  reasons and exact-scope snapshots. Record each preparation attempt's existing
+  public Trigger identity so retries can be counted per event. No new Monitor
+  or Feed schema; no account addresses, endpoints, raw errors or private policy.
+- Keep at most 256 diagnostic retirement records; eviction from this history
+  means unknown history, never proof of a first-ever scope. Current-instance
+  preparation history cannot prove readiness before an earlier eviction.
+- Distinguish subscription installation, missing baseline, baseline ahead of
+  consumed progress, failed validation, candidate coverage and event/head fences.
+  Periodic last-failure counts describe retained scopes, not individual events.
+  Historical logs without per-attempt identity cannot gain exact attribution.
+- The actual-worker 64-scope regression also exposed staged baseline starvation:
+  unattempted unrelated cohorts always preceded a successful cohort's discovered
+  dependencies. Within pin/recent/established priority, continue a successfully
+  baselined finite cohort before opening cold first reads, then use least recent
+  attempt order. Failed first reads earn no continuation priority; retry delays,
+  deadlines, one RPC in flight and minimum start spacing remain unchanged.
+  Connection loss and account eviction clear that scheduling hint. It is not
+  evidence of complete state or permission to publish.
+- All original event age, execution fences, immutable views, new-pool gates,
+  RPC retry/expiration, filter pacing and stream lifetimes remain in force.
+  Verify regression before another fixed read-only observation; no sending.
+
+## ADR-085: Local-only executed preparation and permanent cold-event skip
+
+- Status: accepted, 2026-11-02, operator explicitly selected skipping the current
+  cold event and repairing in the background for later independent events.
+- Supersedes only the enabled executed-event RPC fallback/retry clauses in
+  ADR-080 through ADR-084. Prewarm-disabled compatibility retains ordinary RPC.
+  Snapshot, background baselines/recovery, source-health probes, Executor and
+  Monitor RPC responsibilities remain. This is not an entirely RPC-free system.
+- A complete coherent immutable account view runs the existing Materializer,
+  even if its retained recipe has never passed background validation. Success
+  and known failure are evaluated locally on current bytes. Never substitute a
+  cached historical error, cached route choice or incomplete liquidity evidence.
+- Unknown, stale, missing dependency, budget/installation gap, disconnect or
+  invalid proof skips only the associated event ID. Do not retry that same
+  event after asynchronous repair, add a token blacklist/cooldown, revoke
+  broadcast transactions or interrupt/extend an active context lease. A later
+  independent event can qualify normally. Existing dedup remains in force.
+- Each required key must have acquired its initial baseline before the actual
+  signal receipt instant in its uninterrupted retained epoch. Re-addition or
+  repair clears the witness; refresh/compaction preserves it. This prevents a
+  cold event waiting in a queue from indirectly depending on later baseline RPC.
+- Already baselined state may retain the existing bounded FIFO catchup to the
+  event slot, never extending activation age. Current epoch/context/age proof is
+  rechecked for positive AND negative asynchronous results before consumption.
+  Missing dependency hints schedule background work only for future events.
+- Preserve one stable primary and one stable full-account stream, bounded
+  filter updates, cohorts, baseline spacing, resource budgets, maturity gates,
+  execution fences and all original Materializer coverage/relationship checks.
+  No ABI/Feed/Monitor schema, fee, amount, TPS, concurrency or strategy change.
+- Predicted Shred materialization retains its separate real pre-target RPC path;
+  executed fallback follows the local-only rule when enabled. No historical
+  compacting-cache bank or real Shred acceptance is claimed. Verify offline
+  regression before a fixed Yellowstone-only read-only observation; no sending.
+- Monitor rejection labels use the existing lowercase/digit/hyphen contract;
+  validate new failure labels against that contract. Debug enum formatting alone
+  cannot be used as a normalized label. No schema change or historical DB rewrite.
 
 ## Decision update rule
 

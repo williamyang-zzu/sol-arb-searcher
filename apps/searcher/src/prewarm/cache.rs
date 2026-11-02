@@ -15,6 +15,13 @@ pub enum WriteFailure {
     BehindFence { baseline_loaded: bool },
     VersionCapacity,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReadinessGap {
+    Unsubscribed,
+    Installation,
+    Baseline,
+    BaselineAhead,
+}
 impl std::fmt::Display for WriteFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "prewarm write rejected: {self:?}")
@@ -24,6 +31,7 @@ impl std::error::Error for WriteFailure {}
 #[derive(Clone, Debug)]
 struct Entry {
     active_since: Option<u64>,
+    first_baseline_at: Option<Instant>,
     confirmed_floor: u64,
     baseline: Option<(u64, Option<AccountSnapshot>)>,
     writes: BTreeMap<(u64, u64), Option<AccountSnapshot>>,
@@ -84,12 +92,36 @@ impl LocalView {
     }
 }
 impl Cache {
+    pub(super) fn readiness_gap(&self, keys: &BTreeSet<Address>) -> Option<ReadinessGap> {
+        if keys.iter().any(|key| !self.entries.contains_key(key)) {
+            return Some(ReadinessGap::Unsubscribed);
+        }
+        if keys
+            .iter()
+            .any(|key| self.entries[key].active_since.is_none())
+        {
+            return Some(ReadinessGap::Installation);
+        }
+        if keys.iter().any(|key| self.entries[key].baseline.is_none()) {
+            return Some(ReadinessGap::Baseline);
+        }
+        if keys.iter().any(|key| {
+            self.entries[key]
+                .baseline
+                .as_ref()
+                .is_some_and(|(slot, _)| *slot > self.completed)
+        }) {
+            return Some(ReadinessGap::BaselineAhead);
+        }
+        None
+    }
     pub fn reset(&mut self) {
         self.applied_generation = None;
         self.completed = 0;
         self.progress_at = None;
         for entry in self.entries.values_mut() {
             entry.active_since = None;
+            entry.first_baseline_at = None;
             entry.confirmed_floor = 0;
             entry.baseline = None;
             entry.writes.clear();
@@ -100,6 +132,7 @@ impl Cache {
         for address in &plan.accounts {
             self.entries.entry(*address).or_insert(Entry {
                 active_since: None,
+                first_baseline_at: None,
                 confirmed_floor: 0,
                 baseline: None,
                 writes: BTreeMap::new(),
@@ -164,6 +197,12 @@ impl Cache {
             .map(|a| self.entries.get(a)?.active_since)
             .try_fold(0, |m, s| Some(m.max(s?)))
     }
+    /// A loaded future baseline waits for execution progress, not another RPC snapshot.
+    #[must_use]
+    pub fn needs_baseline(&self, keys: &BTreeSet<Address>) -> bool {
+        keys.iter()
+            .any(|key| self.entries.get(key).is_none_or(|e| e.baseline.is_none()))
+    }
     /// Full baseline must be an immutable confirmed bank, obtained after installation.
     /// # Errors
     /// Rejects incomplete sets, stale installation or version-history gaps.
@@ -191,6 +230,7 @@ impl Cache {
         }
         for address in keys {
             let e = self.entries.get_mut(address).expect("installation checked");
+            e.first_baseline_at.get_or_insert_with(Instant::now);
             // Never regress a baseline already installed by another shared route.
             if e.baseline.as_ref().is_some_and(|(s, _)| *s > slot) {
                 continue;
@@ -200,6 +240,17 @@ impl Cache {
             e.writes.retain(|(s, _), _| *s > slot);
         }
         Ok(())
+    }
+    /// Baselines loaded after an event cannot retroactively prewarm that event.
+    /// Retained continuous accounts keep their first witness across compaction.
+    #[must_use]
+    pub fn baselines_precede(&self, keys: &BTreeSet<Address>, event_received: Instant) -> bool {
+        keys.iter().all(|key| {
+            self.entries
+                .get(key)
+                .and_then(|e| e.first_baseline_at)
+                .is_some_and(|at| at <= event_received)
+        })
     }
     #[must_use]
     pub fn view(
