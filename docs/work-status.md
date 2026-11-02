@@ -1,5 +1,354 @@
 # Current work status
 
+## Executed-event prewarm handoff repair — 2026-11-02
+
+Operator requested cause localization, repair and another fixed ten-minute
+mainnet-data observation without trading. The prior result is not evidence
+that all local checks were mathematically wrong: only 11 of 260 effective-window
+material detections survived the universe rejection, local failure logs were
+deduplicated and lacked origin, and READY was a different scope-level fact.
+Historical per-local-attempt attribution cannot be recovered from those logs.
+
+Code inspection/tests established these repairable handoff problems (ADR-082):
+initial-key-only recipes could enter a local check before execution readiness;
+exact and Pump-anchored scopes could not reuse certified same-family bytes;
+an otherwise complete READY cohort immediately fell back when the transaction
+arrived before its account execution fence; metadata-only Pair-ref changes
+discarded dependencies; recently pending scopes had no retention priority after
+pins ended unless a Feed delivery produced a context lease.
+
+Implemented READY-family projection (one mint/Pump family, at most 100 keys,
+fresh request selection and unchanged checks), dependency-preserving metadata
+updates, missing-state feedback only to bounded background repair, a maximum
+500-ms asynchronous event-fence catchup for already complete cohorts, and recent
+scope retention within the existing idle budget. No cold-state waiting, RPC
+semaphore held during catchup, expiration extension or Shred prediction reuse.
+Every preparation attempt now logs origin, success/failure class, trigger-check
+presence and job latency; local reject and catchup counters are separated.
+Unknown mint-owner reads now retain typed MissingDependencies.
+
+Final Rust/Cargo 1.88.0, formatting, strict locked workspace/all-target Clippy,
+and all three locked Release builds passed. Workspace: **399 passed, three
+external Surfpool cases ignored/unrun, one previously reproduced unmodified
+Monitor pressure failure explicitly excluded**; not an unqualified full pass.
+New unit coverage proves READY versus initial keys, metadata versus membership,
+cross-scope byte reuse, bounded catchup/timeout/authority loss and recent lease
+release. Actual worker + loopback proves Pump-family warming then an exact
+Meteora event at 101: full-account update/Processed fence advances to 101 while
+RPC remains at 100, and the selected exact route validates without another RPC
+read. Existing disconnect, primary recovery, new-pool and Shred regressions pass.
+
+Read-only observation COMPLETE: **five real executed events successfully
+prepared through the qualified local path without event-job RPC**.
+`/root/mev/arb-runtime/runs/ys-prewarm-hotpath-20261102T034602Z-7340ee`.
+Only Monitor/Searcher, Yellowstone/material-event and prewarm enabled, same
+operational limits as the prior run. No Executor/Feed subscriber, wallet/.env
+contents inspected, ATA operation, transaction, deployment, pin/ABI/dependency
+change or commit/push.
+
+Effective window: 03:50:08.027–04:00:08.689 UTC
+(11:50:08.027–12:00:08.689 Asia/Shanghai), 600.662 seconds after READY
+stabilization, zero supervisor-unqualified seconds. Both owned processes were
+stopped by 04:00:11.728 UTC and verified absent. Final source/binary hashes match.
+
+Evidence and limits:
+- Five distinct checked Trigger IDs in `read_origin=prewarm` successful jobs
+  also have successful `warm route materialized` acceptance records. SQLite
+  confirms their original event slots; all five logged route contexts equal
+  their respective event slots (no fence relaxation). Preparation job times,
+  including catchup, were 62, <1, 147, 169 and 63 ms (integer log value zero is
+  sub-millisecond resolution, not missing evidence). Four bounded catchup waits
+  succeeded; zero timed out. No local validation rejected. Source code's local
+  reader has no RPC handle; background baseline queries remain independent.
+- The event-detection journal to successful materialization-log intervals were
+  70.918, 44.365, 173.916, 177.840 and 101.422 ms. These are local software
+  timestamps, not chain execution/broadcast latency. Five samples do not prove
+  a general latency improvement.
+- Exact-window preparation jobs: five local successes; 44 RPC jobs including
+  three successes, 34 RpcMinContextSlot failures, four empty quote-window
+  failures and three PumpAccount failures. These are attempts/retries, not
+  distinct-opportunity hit rates. Existing cold/incomplete fallback remains.
+- Exact-window Monitor: 221 material detections, 207 target-not-in-universe
+  rejections, eight route selections, four route-account readiness failures and
+  two trigger expirations. Zero execution attempts and started Bursts. Without
+  a subscriber, Trigger delivery/client readiness is untested, not an IPC fault.
+- Both streams had zero disconnects across the attempt; no observed HTTP 429,
+  compression/frame error, account continuity rejection or overflow log. One
+  initial connection invalidation is normal and outside the effective window.
+  No comprehensive zero-loss claim or real injected-reconnect test. Prewarm used
+  one Subscribe with 368 filter replacements (295 in-window), 20–276 keys;
+  effective-window READY samples ranged 3–9 scopes.
+- Last periodic process totals (including preparation): 1,046 baseline starts,
+  68 minimum-slot failures, no baseline rate limit; 68 local misses and ordinary
+  fallback selections, all classified as unavailable dependencies. There were
+  211 resource rejections and 4,887 deferred ordinary hints within existing
+  budgets. These counters are not global or exact-window RPC request counts.
+- Sampled peak RSS: Searcher 291,284 KiB, Monitor 9,476 KiB. Peak five-second
+  CPU samples: 25.91% and 2.00% of one core. Provider-observed cross-scope reuse
+  count remained zero; that added capability is loopback-verified only.
+
+`analysis.json` stores per-case event/context evidence without addresses,
+precise window aggregates, origin/class diagnostics, resources and open gates;
+`verification.json`, hashes, test/build logs, SQLite, both process logs, public
+start configuration/scripts and stop records are retained in the run directory.
+This establishes the qualified already-warmed executed-event local preparation
+path on this provider, not all-event zero-RPC coverage or production/financial
+readiness. Shred, client/Feed delivery, simulation, controlled real reconnect,
+external Surfpool, the independent Monitor pressure failure and primary
+recovery-fence review remain separate open gates. Any trading needs separate
+explicit authorization; this run never started an Executor.
+
+## Prewarm scheduling and execution-fence repair — 2026-11-02
+
+Operator authorized the repair and read-only retest. Implemented ADR-081:
+per-retained-key installation eligibility during unrelated plan replacement,
+bounded ordinary-scope residence with pending/active priority, least-recently
+attempted cohort dispatch and distinct state-repair counters. Two regression
+tests reproduced the original baseline/eviction failures before the fix.
+
+The first diagnostic retest resumed background baseline reads but exposed a
+second defect: full account writes arrived after same-slot raw SlotCompleted,
+both with and without an installed baseline. Agave defines SlotCompleted as
+all shreds received, not execution completion. Only the prewarm stream now uses
+generation-labelled SlotProcessed execution evidence; raw SlotCompleted cannot
+install, compact or mark READY. Actual behind-execution-fence writes still
+invalidate state. No main ingestion/recovery, strategy, Sender, amount, fee,
+ABI, shared schema, dependency or lock change. Review of the primary stream's
+existing raw Completed fence semantics is a separate unresolved item.
+
+Final strict locked workspace/all-target Clippy, formatting and all three
+locked Release builds passed. Final workspace tests: **394 passed, three
+external Surfpool scenarios ignored/unrun, one previously reproduced unmodified
+Monitor pressure failure explicitly excluded**. Full workspace remains NOT
+green. Loopback now deliberately sends raw SlotCompleted before account writes
+and SlotProcessed afterward; only the execution fence can advance readiness.
+Continuous unrelated membership changes complete target preparation on one
+Subscribe, and existing reconnect/new-pool/late-write regressions remain intact.
+
+Stopped diagnostic attempt evidence:
+`/root/mev/arb-runtime/runs/ys-prewarm-fix-observe-20261102T030457Z-bab208`.
+`diagnosis.json` distinguishes actual HTTP errors from a naive substring match:
+digits 429 inside a slot number were not an HTTP 429. It records the real
+same-slot late-write repair evidence. No effective window completed there.
+
+Final repaired read-only observation: **ten-minute stability window completed;
+successful local event preparation remains NOT accepted**.
+`/root/mev/arb-runtime/runs/ys-prewarm-fixed-20261102T031434Z-850eec`.
+Only Monitor/Searcher, Yellowstone/material-event, prewarm enabled; no Feed
+subscriber/Executor, wallet reads, ATA operation or send. Early samples show
+READY scopes and baseline progress. Effective window was
+03:17:39.876–03:27:40.004 UTC (11:17:39.876–11:27:40.004 Asia/Shanghai),
+600.128 seconds after preparation and 60-second READY stabilization. No
+unqualified seconds were recorded by the consumed-progress/periodic-readiness
+supervisor. Searcher then Monitor stopped at 03:27:43 UTC; both owned PIDs were
+verified absent. No commit/push or production-policy adjustment.
+
+Final real-provider evidence:
+- Prewarm opened one stream, with 345 full-filter replacements across the whole
+  attempt (291 in the effective window); subscribed set ranged 15–256 keys.
+  Window READY samples ranged 4–7 scopes. No prewarm disconnect, behind-fence
+  write, conflicting version, version/byte overflow, observed HTTP 429 or
+  compression/frame error. No matching queue-overflow log is not comprehensive
+  proof of zero queue loss.
+- Main stream had one startup disconnect at 03:14:35 UTC (`invalid_argument`,
+  normalized reason unknown, no consumer cursor); snapshot recovery completed
+  before the readiness window. There was no main disconnect in the window.
+  Two startup invalidations (connection and primary authority gap) occurred;
+  no state invalidation occurred in the effective window. No controlled
+  real-provider disconnect was injected; recovery remains loopback-verified.
+- Last periodic diagnostic: 1,079 background baseline starts, 57 failed minimum
+  slot checks, zero baseline rate limits; three local views selected, three
+  local checks rejected, **zero successful local checks**, 47 ordinary RPC
+  fallback selections (39 dependency misses, eight coverage misses). These are
+  process totals at the final periodic sample, including preparation; they are
+  not exact-window/global RPC counts. No protection was bypassed for these
+  retries. There were 124 budget rejections and 4,825 ordinary hints deferred
+  by bounded admission; no unbounded waiting queue was created.
+- Monitor's exact effective-window records: 260 material-event detections,
+  249 target-not-in-universe rejections, six route selections, three trigger
+  expirations and one account-readiness failure. Zero attempts and zero started
+  Bursts. All six successful preparation logs used RPC (logged job-latency
+  P50 48 ms/P95 52 ms); no successful local latency distribution exists.
+  Logged failure classes included empty quote window, empty reserve, ordinary
+  RpcMinContextSlot and LocalStateUnavailable. Existing failure logs do not
+  identify local/RPC origin, so do not assign individual rejection causes to
+  the three local attempts without further instrumentation.
+- Sampled peak RSS: Searcher 311,972 KiB, Monitor 9,764 KiB; peak five-second
+  CPU samples 21.40% and 2.00% of one core. These are samples, not sustained
+  utilization or a long-run memory bound.
+
+`analysis.json` contains exact-window SQLite/log aggregates, resource samples,
+counter limits and open gates; `verification.json` and
+`source-binary-hashes.json` identify the final validated code/binaries. Logs,
+SQLite, public start scripts/configuration, periodic diagnostics and stop
+records are retained alongside them. Final source/binary hashes still matched
+after shutdown. Trigger delivery/client readiness was not exercised without a
+subscriber; absent publication is not an IPC defect.
+
+Next: inspect bounded coverage and local-check rejection evidence before
+claiming a real zero-RPC event hot path or latency improvement. A further
+external observation/simulation stage remains separately bounded; do not
+extend this run to manufacture a hit. The independent Monitor pressure gate,
+primary recovery-fence review, external Surfpool scenarios and real Shred are
+still open. This read-only result does not authorize a live Smoke.
+
+## Read-only Yellowstone prewarm observation — 2026-11-02
+
+**BLOCKED before the effective window; not a ten-minute acceptance pass.**
+Operator authorized Monitor + Searcher only, Yellowstone signal/ingestion,
+material-event and prewarm enabled. No Executor/Feed subscriber, signing,
+simulation, ATA operation or sending was started. No actual `.env`/wallet
+contents were read, endpoint substituted, service deployed or Git commit/push
+performed. Existing persistent checkpoint was reused. No production Rust or
+runtime-policy change was made during this observation.
+
+Preflight: branch main, HEAD `1da6657a16fa220e458aceacb1a9248ed673ac2c`, known
+prewarm worktree sources matched the prior offline verification manifest;
+actual Rust/Cargo 1.88.0 selected. All three Release binaries rebuilt together
+with `--locked --jobs 1`; cached build passed. No conflicting application or
+active production systemd unit, port conflict or NTP readiness issue was found.
+Independent run paths override old runtime paths; no deploy.sh/systemd startup.
+
+Preparation ran 02:39:03–02:44:47 UTC (10:39:03–10:44:47 Asia/Shanghai),
+approximately 344 seconds including shutdown. Main ingestion synchronized and
+source freshness became ready at 02:40:00.860 UTC, but periodic prewarm READY
+scope count stayed zero. The required READY stabilization and 600-second
+effective window never began. Assistant stopped this attempt after identifying
+the preparation blocker; it was not a user-requested stop or a completed window.
+
+Observed evidence:
+- Primary and prewarm streams had zero logged disconnects; prewarm opened once.
+  141 full-filter replacements used the existing prewarm stream, approximately
+  every two seconds. No 429 or compression/protocol-response error was observed
+  in the available logs. This short preparation run does not prove long-term
+  provider capacity or reconnect recovery.
+- Last periodic prewarm diagnostic (02:44:09 sample): 16 scopes, zero READY,
+  zero baseline RPC starts/failures, zero local views/hits, 98 local misses and
+  ordinary RPC fallback selections. Misses: dependencies 73, stale 17, coverage
+  8. These are periodic counters, not an exact shutdown snapshot or global RPC
+  request count. It also recorded 40 internal state repairs, 64 resource-budget
+  rejections and two new-pool skips. Repair reasons are not differentiated by
+  current telemetry and remain unestablished.
+- Seven successful route-materialization log records all used RPC; none used
+  prewarm. Logged materialization failure classes included one each of
+  RpcMinContextSlot, AllMeteoraPoolsHaveEmptyReserve and PumpAccount. These log
+  samples are not a complete count of all underlying RPC requests/errors.
+- Monitor persisted 79 material-event detections, seven route selections,
+  61 target-not-in-universe route rejections and eight trigger expirations.
+  There were zero attempts and zero started Bursts. Without a Feed subscriber,
+  absent Trigger publication is not evidence of IPC failure.
+- Sampled peak RSS: Searcher 271,356 KiB, Monitor 9,584 KiB. Peak five-second CPU
+  samples: Searcher 17.40%, Monitor 1.80% of one core. Stored-account byte count
+  is not total RSS. No comprehensive queue-loss or global RPC-load claim is made.
+
+Code inspection found a baseline scheduling starvation risk matching this run:
+the worker invokes `maintain` before selecting baseline work. When recipes have
+changed, `maintain` immediately replaces an acknowledged plan with the next
+unacknowledged generation, then `installation_floor` rejects baseline work for
+that generation. Continuous scope/membership churn can repeat this sequence
+without a baseline ever starting. The run supports this diagnosis but does not
+establish it as the unique cause without scheduling/repair-reason telemetry.
+
+Evidence directory:
+`/root/mev/arb-runtime/runs/ys-prewarm-observe-20261102T023748Z-c6e44d`.
+`analysis.json` contains sanitized log/SQLite aggregates and limitations;
+`observation-summary.json`, `prewarm-samples.jsonl`, `resources.jsonl`, public
+configuration/start scripts, binary hashes, build log, both process logs and
+`monitor.sqlite3` are retained. Supervisor's generic phase is `operator-stopped`;
+`analysis.json` explicitly records assistant stop for the preparation blocker.
+`stop-status.json` records Searcher SIGINT exit -2 and Monitor exit 0; both owned
+processes were verified absent afterward. No unrelated process was stopped.
+
+Next: address baseline scheduling fairness under continuous membership hints,
+route retention during preparation and reason-classified state repairs, with
+deterministic worker/loopback regressions, before rerunning separately tracked
+ten-minute effective read-only acceptance. Local hot hits, latency improvement,
+true-disconnect repair and real Shred remain unverified. The independent Monitor
+pressure-test failure described below remains open; this no-Executor run does
+not exercise or resolve that gate. No live Smoke is authorized by this result.
+
+## Yellowstone prewarm reimplementation — 2026-11-01
+
+Local implementation/testing milestone complete; real-provider acceptance OPEN.
+Operator prioritized Yellowstone; Shred real-source testing remains deferred.
+Entry checkout main 1da6657a16fa220e458aceacb1a9248ed673ac2c was clean.
+Actual rustup-selected Rust/Cargo 1.88.0 verified. No installation, global
+Rust change, dependency/lock/pin/IDL change, Program, amount, fee, Sender,
+concurrency, shared schema or Monitor business-source change. No actual
+configuration/wallet contents read; no production services, real Executor,
+ATA operations or mainnet sending started. No commit/push.
+
+Implemented opt-in `SEARCHER_PREWARM_ENABLED` (default false): a second stable
+full-account/slot stream retaining its request sink, deduplicated/coalesced
+full-filter replacements, generation-labelled installation evidence and
+bounded true-disconnect backoff. Primary sliced ingestion and recovery cursor
+remain unchanged. Complete single-bank confirmed RPC cohorts are acquired only
+in bounded background work after installation, then merged with ordered full
+account updates through the same consumed Completed FIFO. Account, byte,
+version, queue and route bounds are explicit. Missing keys are Unknown, known
+absent PDAs remain explicit, and actual account write slots are preserved.
+
+Executed preparation and context refresh reuse the existing Materializer's
+protocol/relationship/window/coverage checks through a local reader with no RPC
+handle. A qualified view must cover the event and remain near the independent
+main head; missing state retains ordinary bounded RPC fallback for mature pools.
+Connection watch and consumer epochs must agree: a new healthy connection
+cannot revive an old view before its FIFO connection marker. Primary gaps also
+invalidate local proofs without reconnecting the second stream. Dependency
+reads are traced so obsolete support keys can be released after successful
+validation. No full-market hydrate or alternative cached-pool selection.
+
+New live discoveries still enter the directory and warm, but creation/unprepared
+events cannot activate or replay after warming. The snapshot/checkpoint pool
+baseline is captured before live recovery writes. First readiness records a
+bounded maturity boundary, allowing later independent events and ordinary
+fallback on subsequent cache outages. Selected pools as well as the triggering
+pool must qualify. Deletions remove prior eligibility. No permanent blacklist
+or arbitrary age/cooldown. See ADR-080 and `yellowstone-prewarm.md`.
+
+Verification on final sources:
+- Format and strict locked workspace/all-target Clippy passed.
+- Three `--release --locked --jobs 1` binaries built successfully together.
+- **389 tests passed** in the final workspace run explicitly excluding the
+  already reproduced Monitor pressure failure below. **Three external Surfpool
+  scenarios were ignored/unrun**, not passed. Full workspace gate is NOT green.
+- New deterministic/loopback coverage includes 30 account-set changes on one
+  Subscribe, true-disconnect restoration, baseline/installation/READY separation,
+  version and deletion handling, bounds, prior-event non-retroactivity, mature
+  pool fallback, current main-head distance and connection-watch/FIFO epoch races.
+- Actual worker plus loopback RPC/gRPC proves complete baselines, intact-state no
+  polling RPC, full-account update consumption and common-context advancement:
+  RPC stays at slot 100 while Bin state and FIFO advance to 101; local checks
+  select the updated pool without another RPC read. Disconnect revokes the old
+  epoch and a repaired cohort restores use. Local and RPC checks agree on the
+  same complete fixture; missing dependencies do not mean empty liquidity.
+- Existing real Searcher subprocess recovery, Shred loopback/ALT/dedup,
+  Executor, protocol, Feed and remaining Monitor regressions passed. Initial
+  sandbox loopback bind was denied; permission-enabled reruns passed.
+
+Outstanding independent gate: unmodified
+`collector::tests::four_thousand_attempts_at_ten_tps_drain_with_bounded_parallel_queries`
+failed in both the original full workspace run and an isolated exact-name rerun,
+at its existing bounded-drain completeness assertion. It uses only Mock RPC;
+prewarm is not running in that test. All 4,000 terminal outcomes were recorded,
+but details/indexes did not fully drain. Root cause is NOT established; no
+Monitor fix or deadline/rate relaxation was made to manufacture a pass.
+
+Evidence directory: `/root/mev/arb-runtime/runs/ys-prewarm-offline-20261101T145703Z`.
+`verification.json` records versions, source/binary SHA-256, exact test exclusions
+and absent external actions. Logs retain the original full-suite failure,
+isolated Monitor failure, final remaining-workspace pass, Clippy and Release
+build. The remaining-workspace pass must not be reported as an unqualified full
+workspace pass. Test files and logs contain only generated/loopback data.
+
+Next: diagnose the independent Monitor drain gate; then conduct separately
+tracked send-disabled PublicNode two-stream/generation-label/full-payload and
+10-minute effective hot-hit/resource/429/protocol-response acceptance. No real
+hot-hit or latency improvement is established by fixtures. Simulation and any
+live Smoke remain later gates with real sending and ATA controls separately
+explicit. Shred's existing prior-target RPC cohorts remain; this compacting
+execution cache is not a historical prediction bank.
+
 ## Remote thirty-minute Yellowstone Smoke result — 2026-10-29
 
 Operator manually started the prepared Executor. Actual run was

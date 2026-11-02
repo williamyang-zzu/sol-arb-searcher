@@ -18,6 +18,13 @@ baseline is 1.88.0; the manifest minimum 1.85 is not a toolchain selection.
 
 ## Current production-oriented path
 
+Optional Yellowstone execution prewarm (ADR-080) is described in
+`yellowstone-prewarm.md`. It is opt-in, preserves the primary stream, shares
+Materializer checks and keeps true disconnect/READY boundaries independent.
+Defaults retain ordinary RPC preparation. Real-provider hot-hit acceptance
+remains open until explicitly recorded in `work-status.md`. Shred's existing
+pre-target RPC cohort path remains separate; no historical local bank is claimed.
+
 Optional Entry work (2026-10-25) is tracked in `work-status.md` and
 `shred-integration.md`, ADR-077. `SEARCHER_SIGNAL_MODE` is independent of
 `SEARCHER_INGESTION_TRANSPORT`: the latter remains Yellowstone in every supported

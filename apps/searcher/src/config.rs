@@ -65,6 +65,7 @@ impl fmt::Debug for SecretString {
 
 #[derive(Clone)]
 pub struct SearcherConfig {
+    pub prewarm: crate::prewarm::config::PrewarmConfig,
     pub shred: crate::shred::config::ShredConfig,
     pub source_freshness: arb_contracts::SourceFreshnessPolicy,
     pub rpc_url: String,
@@ -339,7 +340,15 @@ impl SearcherConfig {
             SelectionMode::MaterialEvent => 0,
             SelectionMode::HistoricalSpam => parse("SEARCHER_MIN_PUMP_SWAP_QUOTE_LAMPORTS", "0")?,
         };
+        let prewarm = crate::prewarm::config::PrewarmConfig::from_env()?;
+        if prewarm.enabled
+            && (ingestion_transport != IngestionTransport::Yellowstone
+                || selection_mode != SelectionMode::MaterialEvent)
+        {
+            bail!("prewarm requires Yellowstone ingestion and material-event selection");
+        }
         Ok(Self {
+            prewarm,
             shred,
             source_freshness,
             rpc_url,

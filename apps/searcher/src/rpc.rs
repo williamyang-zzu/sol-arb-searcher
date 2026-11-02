@@ -463,6 +463,43 @@ impl RpcReconciler {
         .await
     }
 
+    /// Reads one complete, immutable confirmed cohort for background prewarm.
+    /// Never batches across banks or changes the ordinary RPC endpoint.
+    /// # Errors
+    /// Rejects oversized cohorts, malformed responses and unmet installation fences.
+    pub async fn confirmed_accounts(
+        &self,
+        addresses: &BTreeSet<Address>,
+        minimum: u64,
+    ) -> Result<(u64, Vec<AccountSnapshot>)> {
+        if addresses.is_empty() || addresses.len() > 100 {
+            return Err(anyhow!("prewarm cohort must contain 1..=100 accounts"));
+        }
+        let keys: Vec<_> = addresses.iter().map(ToString::to_string).collect();
+        let result = self.call_with_limit(&self.client, &self.endpoint, "getMultipleAccounts",
+            json!([keys, {"commitment":"confirmed", "encoding":"base64", "minContextSlot":minimum}]), Some(4 * 1024 * 1024)).await?;
+        let slot = response_context_slot(&result)?;
+        validate_context_fence(slot, Some(minimum))?;
+        let values = result["value"]
+            .as_array()
+            .ok_or_else(|| anyhow!("prewarm values missing"))?;
+        if values.len() != addresses.len() {
+            return Err(anyhow!("prewarm value count mismatch"));
+        }
+        let mut accounts = Vec::new();
+        for (address, value) in addresses.iter().zip(values) {
+            if value.is_null() {
+                continue;
+            }
+            let account = parse_account(*address, value, slot)?;
+            if account.data.len() > 16 * 1024 {
+                return Err(anyhow!("prewarm account exceeds size bound"));
+            }
+            accounts.push(account);
+        }
+        Ok((slot, accounts))
+    }
+
     /// Fetches and classifies the owner of one account.
     ///
     /// # Errors
@@ -891,8 +928,20 @@ impl RpcReconciler {
         method: &'static str,
         params: Value,
     ) -> Result<Value> {
+        self.call_with_limit(client, endpoint, method, params, None)
+            .await
+    }
+
+    async fn call_with_limit(
+        &self,
+        client: &Client,
+        endpoint: &str,
+        method: &'static str,
+        params: Value,
+        max_bytes: Option<usize>,
+    ) -> Result<Value> {
         let id = self.request_id.fetch_add(1, Ordering::Relaxed);
-        let response = client
+        let mut response = client
             .post(endpoint)
             .json(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
             .send()
@@ -908,13 +957,38 @@ impl RpcReconciler {
         if !status.is_success() {
             return Err(anyhow!("{method} returned HTTP {status}"));
         }
-        let body: Value = response.json().await.map_err(|error| {
-            anyhow!(
-                "{method} response failed ({}/{}) [endpoint redacted]",
-                reqwest_error_class(&error),
-                reqwest_cause_class(&error)
-            )
-        })?;
+        let body: Value = if let Some(limit) = max_bytes {
+            if response
+                .content_length()
+                .is_some_and(|n| n > u64::try_from(limit).unwrap_or(u64::MAX))
+            {
+                return Err(anyhow!("prewarm RPC response exceeds size bound"));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| anyhow!("prewarm RPC body unavailable"))?
+            {
+                if bytes
+                    .len()
+                    .checked_add(chunk.len())
+                    .is_none_or(|n| n > limit)
+                {
+                    return Err(anyhow!("prewarm RPC response exceeds size bound"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice(&bytes).map_err(|_| anyhow!("prewarm RPC response malformed"))?
+        } else {
+            response.json().await.map_err(|error| {
+                anyhow!(
+                    "{method} response failed ({}/{}) [endpoint redacted]",
+                    reqwest_error_class(&error),
+                    reqwest_cause_class(&error)
+                )
+            })?
+        };
         if let Some(error) = body.get("error") {
             let code = error
                 .get("code")

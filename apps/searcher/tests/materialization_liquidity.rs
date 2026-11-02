@@ -40,6 +40,8 @@ struct Fixture {
     truncated: Arc<AtomicBool>,
     drift: Arc<AtomicBool>,
     support_reads: Arc<AtomicUsize>,
+    total_reads: Arc<AtomicUsize>,
+    context_slot: Arc<std::sync::atomic::AtomicU64>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Fixture {
@@ -137,7 +139,10 @@ fn fixture_request() -> MaterializationRequest {
     }
 }
 
+#[allow(clippy::too_many_lines)] // One self-contained bounded HTTP protocol fixture.
 async fn fixture(alternative_live: bool) -> Fixture {
+    let total_reads = Arc::new(AtomicUsize::new(0));
+    let context_slot = Arc::new(std::sync::atomic::AtomicU64::new(100));
     let bank = fixture_bank(alternative_live);
     let first_live = Arc::new(AtomicBool::new(false));
     let truncated = Arc::new(AtomicBool::new(false));
@@ -149,10 +154,14 @@ async fn fixture(alternative_live: bool) -> Fixture {
     let short = truncated.clone();
     let moved = drift.clone();
     let reads = support_reads.clone();
+    let calls = total_reads.clone();
+    let context = context_slot.clone();
     let bank = Arc::new(bank);
     let task = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
+            let calls = calls.clone();
+            let context = context.clone();
             let bank = bank.clone();
             let first = first.clone();
             let short = short.clone();
@@ -163,9 +172,13 @@ async fn fixture(alternative_live: bool) -> Fixture {
                     return;
                 };
                 assert_eq!(req["method"], "getMultipleAccounts");
-                let len =
-                    usize::try_from(req["params"][1]["dataSlice"]["length"].as_u64().unwrap())
-                        .unwrap();
+                calls.fetch_add(1, Ordering::SeqCst);
+                let len = usize::try_from(
+                    req["params"][1]["dataSlice"]["length"]
+                        .as_u64()
+                        .unwrap_or(1_000_000),
+                )
+                .unwrap();
                 if len == meteora::BIN_ARRAY_ACCOUNT_LEN {
                     reads.fetch_add(1, Ordering::SeqCst);
                 }
@@ -201,7 +214,7 @@ async fn fixture(alternative_live: bool) -> Fixture {
                     })
                     .collect();
                 let body = json!({"jsonrpc":"2.0", "id":req["id"],
-                    "result":{"context":{"slot":100}, "value":values}})
+                    "result":{"context":{"slot":context.load(Ordering::SeqCst)}, "value":values}})
                 .to_string();
                 let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
@@ -225,6 +238,8 @@ async fn fixture(alternative_live: bool) -> Fixture {
         truncated,
         drift,
         support_reads,
+        total_reads,
+        context_slot,
         task,
     }
 }
@@ -314,4 +329,328 @@ async fn active_drift_is_evaluated_from_the_same_batch_as_bin_contents() {
         .unwrap();
     assert_eq!(result.route.meteora_pair.address, address(3));
     assert_eq!(result.route.coverage.observed_active_id, 60);
+}
+
+#[tokio::test]
+async fn complete_local_view_uses_identical_preflight_without_an_rpc_handle() {
+    use sol_arb_searcher::{
+        materializer::{materialize_from, AccountReader},
+        prewarm::cache::LocalView,
+    };
+    let f = fixture(true).await;
+    let remote = materialize(&f.rpc, &f.request, CoveragePolicy::default(), true)
+        .await
+        .unwrap();
+    let accounts = fixture_bank(true)
+        .into_iter()
+        .map(|(address, (owner, data))| {
+            (
+                address,
+                Some(arb_protocol_adapters::AccountSnapshot {
+                    address,
+                    owner,
+                    slot: 100,
+                    local_sequence: 0,
+                    data,
+                }),
+            )
+        })
+        .collect();
+    let mut view = LocalView {
+        context_slot: 100,
+        accounts,
+    };
+    for b in [3, 4] {
+        for index in
+            sol_arb_searcher::coverage::coverage_array_indices(30, CoveragePolicy::default())
+        {
+            view.accounts
+                .entry(meteora::bin_array_address(address(b), index))
+                .or_insert(None);
+        }
+    }
+    let reads = f.support_reads.load(Ordering::SeqCst);
+    f.task.abort(); // even the fixture RPC is unavailable from here onward
+    let local = materialize_from(
+        AccountReader::Local(&view),
+        &f.request,
+        CoveragePolicy::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(local.route, remote.route);
+    assert_eq!(local.diagnostics, remote.diagnostics);
+    assert_eq!(f.support_reads.load(Ordering::SeqCst), reads);
+}
+
+#[tokio::test]
+async fn local_missing_dependency_is_unknown_not_an_empty_pool_or_a_cheaper_selection() {
+    use sol_arb_searcher::{
+        materializer::{materialize_from, AccountReader},
+        prewarm::cache::{LocalView, MissingDependencies},
+    };
+    let accounts = fixture_bank(true)
+        .into_iter()
+        .filter(|(key, _)| *key != address(13))
+        .map(|(address, (owner, data))| {
+            (
+                address,
+                Some(arb_protocol_adapters::AccountSnapshot {
+                    address,
+                    owner,
+                    data,
+                    slot: 100,
+                    local_sequence: 0,
+                }),
+            )
+        })
+        .collect();
+    let view = LocalView {
+        context_slot: 100,
+        accounts,
+    };
+    let error = materialize_from(
+        AccountReader::Local(&view),
+        &fixture_request(),
+        CoveragePolicy::default(),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.downcast_ref::<MissingDependencies>().is_some());
+    assert_ne!(
+        classify_failure(&error),
+        MaterializationFailureClass::AllMeteoraPoolsHaveEmptyQuoteWindow
+    );
+}
+
+#[path = "support/prewarm_peer.rs"]
+mod prewarm_peer;
+
+#[tokio::test]
+async fn baseline_progress_survives_continuous_unrelated_filter_changes() {
+    use sol_arb_searcher::prewarm::{
+        config::PrewarmConfig, transport::ConnectionConfig, PrewarmHandle,
+    };
+    use yellowstone_grpc_proto::geyser::geyser_server::GeyserServer;
+    let f = fixture(true).await;
+    let peer = prewarm_peer::Provider::default();
+    peer.slot.store(100, Ordering::SeqCst);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(GeyserServer::new(peer.clone()))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let warm = PrewarmHandle::start(
+        PrewarmConfig {
+            enabled: true,
+            max_routes: 2,
+            rpc_interval: Duration::from_millis(250),
+            ..Default::default()
+        },
+        ConnectionConfig {
+            endpoint,
+            token: None,
+            timeout: Duration::from_secs(2),
+            update_interval: Duration::from_millis(20),
+        },
+        f.rpc.clone(),
+        CoveragePolicy::default(),
+        arb_contracts::SourceFreshnessPolicy::default(),
+    )
+    .unwrap();
+    warm.hint(f.request.clone(), false);
+    let churn_handle = warm.clone();
+    let churn = tokio::spawn(async move {
+        for n in 0..1000_u16 {
+            churn_handle.hint(
+                MaterializationRequest {
+                    scope: MaterializationScope::PumpAnchored {
+                        target_mint: address(200),
+                        pump_pool: address(201),
+                    },
+                    meteora_pairs: vec![PairMaterializationRef {
+                        address: address(210 + u8::try_from(n % 30).unwrap()),
+                        swap_count_1m: 0,
+                    }],
+                    min_context_slot: 100,
+                },
+                false,
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if warm.event_allowed(f.request.scope, address(2), 101, std::time::Instant::now()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!churn.is_finished()); // preparation succeeded while membership was still changing
+    let (_, view) = warm.view(&f.request).unwrap();
+    assert_eq!(view.context_slot, 100);
+    assert!(warm.counters().baseline_reads > 0);
+    assert!(peer.requests.lock().unwrap().len() > 3);
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 1);
+    churn.abort();
+    server.abort();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One closed-world scenario proves installation, gRPC-only advancement and recovery.
+async fn live_prewarm_worker_installs_full_cohort_hits_locally_and_recovers_closed() {
+    use sol_arb_searcher::prewarm::{
+        config::PrewarmConfig, transport::ConnectionConfig, PrewarmHandle,
+    };
+    use yellowstone_grpc_proto::geyser::geyser_server::GeyserServer;
+    let f = fixture(true).await;
+    let peer = prewarm_peer::Provider::default();
+    peer.slot.store(100, Ordering::SeqCst);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(GeyserServer::new(peer.clone()))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let config = PrewarmConfig {
+        enabled: true,
+        update_interval: Duration::from_millis(250),
+        rpc_interval: Duration::from_millis(250),
+        ..Default::default()
+    };
+    let warm = PrewarmHandle::start(
+        config,
+        ConnectionConfig {
+            endpoint,
+            token: None,
+            timeout: Duration::from_secs(2),
+            update_interval: Duration::from_millis(20),
+        },
+        f.rpc.clone(),
+        CoveragePolicy::default(),
+        arb_contracts::SourceFreshnessPolicy::default(),
+    )
+    .unwrap();
+    let first_event = std::time::Instant::now();
+    warm.hint(f.request.clone(), false);
+    assert!(!warm.event_allowed(f.request.scope, address(2), 100, first_event));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if warm.event_allowed(f.request.scope, address(2), 101, std::time::Instant::now()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (epoch, view) = warm.view(&f.request).unwrap();
+    assert_eq!(view.context_slot, 100);
+    assert!(warm.valid_epoch(epoch));
+    assert!(!warm.event_allowed(f.request.scope, address(2), 100, first_event));
+    let before = f.total_reads.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(f.total_reads.load(Ordering::SeqCst), before); // no polling RPC for an intact cohort
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 1);
+    // RPC remains at 100. Only the full gRPC stream advances state to the event's 101.
+    let mut event_request = f.request.clone();
+    event_request.scope = MaterializationScope::Exact(CandidateKey {
+        target_mint: address(1),
+        pump_pool: address(2),
+        meteora_pool: address(3),
+    });
+    event_request
+        .meteora_pairs
+        .retain(|p| p.address == address(3));
+    event_request.min_context_slot = 101;
+    assert!(warm.view(&event_request).is_none());
+    let bin_address = meteora::bin_array_address(address(3), 0);
+    let mut bin_data = fixture_bank(true).remove(&bin_address).unwrap().1;
+    let offset = meteora::BIN_ARRAY_PREFIX_LEN + 30 * 144;
+    bin_data[offset..offset + 8].copy_from_slice(&1_u64.to_le_bytes());
+    let waiting = warm.clone();
+    let awaited_request = event_request.clone();
+    let catchup = tokio::spawn(async move {
+        waiting
+            .view_after_catchup(&awaited_request, 101, Duration::from_millis(500))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    peer.writes
+        .lock()
+        .unwrap()
+        .push(yellowstone_grpc_proto::prelude::SubscribeUpdate {
+            update_oneof: Some(
+                yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof::Account(
+                    yellowstone_grpc_proto::prelude::SubscribeUpdateAccount {
+                        slot: 101,
+                        account: Some(
+                            yellowstone_grpc_proto::prelude::SubscribeUpdateAccountInfo {
+                                pubkey: bin_address.to_bytes().to_vec(),
+                                owner: meteora::program_id().to_bytes().to_vec(),
+                                data: bin_data,
+                                lamports: 1,
+                                write_version: 999,
+                                ..Default::default()
+                            },
+                        ),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        });
+    peer.slot.store(101, Ordering::SeqCst);
+    let (_, current) = catchup.await.unwrap().unwrap();
+    assert_eq!(warm.counters().catchup_ready, 1);
+    assert!(warm.counters().shared_views > 0);
+    let local = sol_arb_searcher::materializer::materialize_from(
+        sol_arb_searcher::materializer::AccountReader::Local(&current),
+        &event_request,
+        CoveragePolicy::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(local.route.meteora_pair.address, address(3));
+    assert_eq!(local.route.context_slot, 101);
+    assert_eq!(f.context_slot.load(Ordering::SeqCst), 100);
+    assert_eq!(f.total_reads.load(Ordering::SeqCst), before);
+    peer.disconnect.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while warm.valid_epoch(epoch) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(warm.view(&f.request).is_none());
+    // Restored transport is not enough. A newer confirmed baseline and FIFO fence must repair state.
+    f.context_slot.store(102, Ordering::SeqCst);
+    peer.slot.store(102, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if warm
+                .view(&f.request)
+                .is_some_and(|(new_epoch, v)| new_epoch != epoch && v.context_slot == 102)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 2);
+    assert!(f.total_reads.load(Ordering::SeqCst) > before);
+    assert!(warm.counters().baseline_reads >= 3);
+    server.abort();
 }

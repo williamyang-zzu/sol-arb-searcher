@@ -10,6 +10,7 @@ pub mod material_event;
 pub mod materializer;
 pub mod opportunity;
 pub mod pool_registry;
+pub mod prewarm;
 pub mod publisher;
 pub mod recovery;
 pub mod rolling_metrics;

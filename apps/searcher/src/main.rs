@@ -40,6 +40,7 @@ use sol_arb_searcher::{
         MaterialRouteSelection, PoolRegistry, RegistryHealth, SwapObservationResult,
         WarmRouteDiagnostics,
     },
+    prewarm::PrewarmHandle,
     publisher::CandidatePublisher,
     recovery::{AppliedReplayCursor, ConsumerProgress, RecoveryBuffer},
     rpc::{ReconciliationSnapshot, RpcReconciler, SupportReconciliationSnapshot},
@@ -141,6 +142,7 @@ struct ExecutedEvidence {
 }
 
 struct MaterialRuntime {
+    prewarm: Option<PrewarmHandle>,
     detector: MaterialEventDetector,
     pending: VecDeque<PendingMaterialEvent>,
     context_leases: BTreeMap<Address, MaterialContextLease>,
@@ -178,6 +180,7 @@ impl MaterialRuntime {
     }
     fn new(sender: broadcast::Sender<TriggerEnvelope>, epoch: u64, capacity: usize) -> Self {
         Self {
+            prewarm: None,
             detector: MaterialEventDetector::default(),
             pending: VecDeque::with_capacity(capacity),
             context_leases: BTreeMap::new(),
@@ -721,6 +724,7 @@ struct CachedRoute {
 
 #[derive(Default)]
 struct MaterializationState {
+    local_epochs: HashMap<MaterializationScope, u64>,
     checked_triggers: BTreeMap<MaterializationScope, TriggerId>,
     desired: BTreeSet<MaterializationScope>,
     generations: HashMap<MaterializationScope, u64>,
@@ -740,6 +744,7 @@ impl MaterializationState {
     fn invalidate_removed(&mut self, desired: &BTreeSet<MaterializationScope>) {
         let removed: Vec<_> = self.desired.difference(desired).copied().collect();
         for scope in removed {
+            self.local_epochs.remove(&scope);
             self.checked_triggers.remove(&scope);
             self.next_generation(scope);
             self.in_flight.remove(&scope);
@@ -762,6 +767,7 @@ impl MaterializationState {
             .copied()
             .collect();
         for scope in keys {
+            self.local_epochs.remove(&scope);
             self.checked_triggers.remove(&scope);
             self.next_generation(scope);
             self.in_flight.remove(&scope);
@@ -836,6 +842,7 @@ async fn main() -> Result<()> {
         config.snapshot_rpc_mode,
         config.snapshot_page_size,
     )?;
+    let prewarm = PrewarmHandle::spawn(&config, reconciler.clone());
     let mut head_receiver = spawn_head_probe(reconciler.clone(), config.source_freshness.max_age);
     let shred_enabled =
         config.shred.mode != sol_arb_searcher::shred::config::SignalMode::Yellowstone;
@@ -939,6 +946,7 @@ async fn main() -> Result<()> {
     let mut material_runtime =
         MaterialRuntime::new(trigger_sender, epoch, config.trigger_feed_capacity)
             .with_monitor(monitor);
+    material_runtime.prewarm.clone_from(&prewarm);
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
     let (support_refresh_sender, mut support_refresh_receiver) = mpsc::channel(1);
     let (materialization_sender, mut materialization_receiver) =
@@ -964,6 +972,9 @@ async fn main() -> Result<()> {
             .as_ref()
             .context("replay mode requires a validated checkpoint")?;
         apply_checkpoint(&mut registry, checkpoint);
+        if let Some(warm) = &prewarm {
+            warm.capture_directory(&registry);
+        }
         registry.set_health(RegistryHealth::Recovering);
         tracing::info!(
             checkpoint_slot = checkpoint.slot,
@@ -1010,7 +1021,11 @@ async fn main() -> Result<()> {
                     let _ = material_runtime.monitor.try_emit(material_event_monitor_payload(&signal, MonitorStage::ShredPredicted));
                     if config.shred.mode.publishes_predictions() {
                         let evaluation = registry.evaluate_material_route_for_event(signal.target_mint,signal.trigger_venue,signal.trigger_pool);
-                        if let Some(selection) = evaluation.selection { material_runtime.enqueue(selection, signal); }
+                        if let Some(selection) = evaluation.selection {
+                            if prewarm.as_ref().is_none_or(|warm|warm.event_allowed(selection.scope,signal.trigger_pool,signal.trigger_slot,signal.observed_at)) {
+                                material_runtime.enqueue(selection, signal);
+                            }
+                        }
                     }
                 }
             }
@@ -1090,6 +1105,12 @@ async fn main() -> Result<()> {
                                     .saturating_add(1);
                             }
                             dirty_candidates.merge(DirtyImpact::Target(target));
+                            if let Some(warm) = &prewarm {
+                                let venue = if is_pump { TriggerVenue::Pump } else { TriggerVenue::Meteora };
+                                if let Some(selection) = registry.evaluate_material_route_for_event(target,venue,material_observation.pool()).selection {
+                                    if let Some(request) = registry.materialization_request(selection.scope) { warm.hint(request,false); }
+                                }
+                            }
                             if config.selection_mode == SelectionMode::MaterialEvent
                                 && material_event_is_fresh_at_ingest(
                                     live_head_slot,
@@ -1160,7 +1181,9 @@ async fn main() -> Result<()> {
                                         &route_evaluation,
                                     );
                                     if let Some(selection) = route_evaluation.selection {
-                                        material_runtime.enqueue(selection, signal);
+                                        if prewarm.as_ref().is_none_or(|warm|warm.event_allowed(selection.scope,signal.trigger_pool,signal.trigger_slot,signal.observed_at)) {
+                                            material_runtime.enqueue(selection, signal);
+                                        }
                                     } else {
                                         material_runtime.diagnostics.cross_venue_rejected =
                                             material_runtime
@@ -1290,6 +1313,10 @@ async fn main() -> Result<()> {
                 materialization_diagnostics.observe_latency(latency_ms);
                 match result {
                     Ok(outcome) => {
+                        if let Some(epoch) = outcome.local_epoch {
+                            if prewarm.as_ref().is_none_or(|warm|!warm.valid_epoch(epoch)) { continue; }
+                            materialization_state.local_epochs.insert(scope,epoch);
+                        } else { materialization_state.local_epochs.remove(&scope); }
                         materialization_diagnostics.successes =
                             materialization_diagnostics.successes.saturating_add(1);
                         if outcome.diagnostics.empty_reserve_pairs > 0 {
@@ -1327,6 +1354,10 @@ async fn main() -> Result<()> {
                                 empty_reserve_pools_filtered = outcome.diagnostics.empty_reserve_pairs,
                                 empty_quote_window_pools_filtered = outcome.diagnostics.empty_quote_window_pairs,
                                 incompatible_pools = outcome.diagnostics.incompatible_pairs,
+                                read_origin = if outcome.local_epoch.is_some() {"prewarm"} else {"rpc"},
+                                checked_trigger = ?checked_trigger.map(|id|bs58::encode(id.0).into_string()),
+                                context_slot = registry.candidate_for_scope(scope).map(|c|c.source_slot),
+                                latency_ms,
                                 "warm route materialized"
                             );
                         }
@@ -1384,6 +1415,7 @@ async fn main() -> Result<()> {
                     let snapshot_sync_slot = snapshot.context_slot;
                     let snapshot_support_accounts = Vec::new();
                     apply_reconciliation(&mut registry, &snapshot, unix_ms()?);
+                    if let Some(warm)=&prewarm {warm.capture_directory(&registry);}
                     if !checkpoint
                         .replace(CheckpointData::from_reconciliation(snapshot))
                         .await
@@ -1641,6 +1673,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     ChainEvent::GapDetected(failure) => {
+                        if let Some(warm)=&prewarm {warm.invalidate_authority();}
                         ingestion_diagnostics.gaps = ingestion_diagnostics.gaps.saturating_add(1);
                         pending_sync_slot = None;
                         recovery_started_at = Instant::now();
@@ -1956,6 +1989,9 @@ async fn main() -> Result<()> {
         }
         last_health_ready = source_health.ready;
         if emit_diagnostics {
+            if let Some(warm) = &prewarm {
+                warm.diagnostics();
+            }
             if shred_enabled {
                 let counters = shred.stats.snapshot();
                 tracing::info!(?counters, "shred signal lane diagnostics");
@@ -1976,6 +2012,26 @@ async fn main() -> Result<()> {
                 runtime_cursor_slot = runtime_cursor_sender.borrow().map(|c| c.completed_slot),
                 "searcher recovery progress"
             );
+        }
+        if let Some(warm) = &prewarm {
+            let pins = material_runtime.pinned_scopes();
+            warm.set_pins(&pins);
+            for scope in &pins {
+                if let Some(request) = registry.materialization_request(*scope) {
+                    warm.hint(request, true);
+                }
+            }
+            let invalid: Vec<_> = materialization_state
+                .local_epochs
+                .iter()
+                .filter(|(_, epoch)| !warm.valid_epoch(**epoch))
+                .map(|(scope, _)| *scope)
+                .collect();
+            for scope in invalid {
+                materialization_state.invalidate_target(scope.target_mint());
+                materialization_state.local_epochs.remove(&scope);
+                registry.evict_materialized_target(scope.target_mint());
+            }
         }
         if config.selection_mode == SelectionMode::MaterialEvent {
             material_runtime.prune_context_leases(unix_ms()?);
@@ -2016,6 +2072,7 @@ async fn main() -> Result<()> {
                 &mut registry,
                 &mut materialization_state,
                 &MaterializationReconcileContext {
+                    prewarm: prewarm.as_ref(),
                     config: &config,
                     reconciler: &reconciler,
                     sender: &materialization_sender,
@@ -2267,6 +2324,7 @@ fn exact_materialization_keys<'a>(
 }
 
 struct MaterializationReconcileContext<'a> {
+    prewarm: Option<&'a PrewarmHandle>,
     config: &'a SearcherConfig,
     reconciler: &'a RpcReconciler,
     sender: &'a mpsc::Sender<MaterializationMessage>,
@@ -2344,6 +2402,7 @@ fn reconcile_materializations(
     }
 }
 
+#[allow(clippy::too_many_lines)] // Local and RPC lanes share admission, generation and result ownership.
 fn reconcile_materialization_scope(
     registry: &mut PoolRegistry,
     state: &mut MaterializationState,
@@ -2424,21 +2483,74 @@ fn reconcile_materialization_scope(
             request.retain_context_pair(key);
         }
     }
+    let local_request = if context.predicted_scopes.contains(&scope) || context.prewarm.is_none() {
+        None
+    } else {
+        let mut local_request = request.clone();
+        local_request.min_context_slot = context
+            .minimum_context_slots
+            .get(&scope)
+            .copied()
+            .or_else(|| registry.candidate_for_scope(scope).map(|c| c.source_slot))
+            .unwrap_or(request.min_context_slot);
+        Some(local_request)
+    };
+    let local_head = registry.latest_slot();
+    let catchup_budget = context
+        .config
+        .material_activation_max_age
+        .min(Duration::from_millis(500));
     let generation = state.next_generation(scope);
     state.in_flight.insert(scope);
     let reconciler = context.reconciler.clone();
     let sender = context.sender.clone();
     let semaphore = Arc::clone(context.semaphore);
     let policy = context.config.coverage_policy();
+    let prewarm_handle = context.prewarm.cloned();
     tokio::spawn(async move {
-        let Ok(_permit) = semaphore.acquire_owned().await else {
-            return;
-        };
         let started = Instant::now();
-        let result = materializer::materialize(&reconciler, &request, policy, admission_due)
+        let local = if let (Some(warm), Some(local_request)) = (&prewarm_handle, local_request) {
+            let selected = warm
+                .view_after_catchup(&local_request, local_head, catchup_budget)
+                .await;
+            if selected.is_none() {
+                warm.rpc_fallback();
+            }
+            selected.map(|(epoch, view)| (epoch, view, local_request))
+        } else {
+            None
+        };
+        let read_origin = if local.is_some() { "prewarm" } else { "rpc" };
+        let result = if let Some((epoch, view, local_request)) = local {
+            let result = materializer::materialize_from(
+                materializer::AccountReader::Local(&view),
+                &local_request,
+                policy,
+                admission_due,
+            )
             .await
-            .map_err(|error| materializer::classify_failure(&error));
+            .map(|mut outcome| {
+                outcome.local_epoch = Some(epoch);
+                outcome
+            });
+            if let Some(warm) = prewarm_handle {
+                match &result {
+                    Ok(_) => warm.local_result(true),
+                    Err(error) => warm.local_rejection(scope, error),
+                }
+            }
+            result
+        } else {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
+            materializer::materialize(&reconciler, &request, policy, admission_due).await
+        }
+        .map_err(|error| materializer::classify_failure(&error));
         let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        tracing::info!(read_origin, latency_ms, success=result.is_ok(), failure_class=?result.as_ref().err(),
+            checked_trigger_present=checked_trigger.is_some() && admission_due,
+            "route preparation attempt completed");
         let _ = sender
             .send((
                 scope,
@@ -2502,6 +2614,20 @@ fn publish_ready_material_triggers(
             retained.push_back(pending);
             continue;
         };
+        if runtime.prewarm.as_ref().is_some_and(|warm| {
+            [context.key.pump_pool, context.key.meteora_pool]
+                .into_iter()
+                .any(|pool| {
+                    !warm.event_allowed(
+                        pending.selection.scope,
+                        pool,
+                        pending.signal.trigger_slot,
+                        pending.signal.observed_at,
+                    )
+                })
+        }) {
+            continue;
+        }
         // A Material Event may arrive while the same route is already warm.
         // Never publish that event with the older cached coverage: retain it
         // until the forced materialization is fenced at or after the event.

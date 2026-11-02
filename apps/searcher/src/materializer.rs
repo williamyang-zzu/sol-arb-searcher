@@ -106,6 +106,7 @@ pub struct MaterializationDiagnostics {
 
 #[derive(Debug)]
 pub struct MaterializationOutcome {
+    pub local_epoch: Option<u64>,
     pub route: MaterializedRoute,
     pub diagnostics: MaterializationDiagnostics,
 }
@@ -114,6 +115,7 @@ pub struct MaterializationOutcome {
 /// deliberately exclude endpoint details, account addresses, and raw errors.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum MaterializationFailureClass {
+    LocalStateUnavailable,
     RpcMinContextSlot,
     RpcRateLimited,
     RpcTimeout,
@@ -141,7 +143,13 @@ pub enum MaterializationFailureClass {
 #[must_use]
 pub fn classify_failure(error: &anyhow::Error) -> MaterializationFailureClass {
     let message = format!("{error:#}");
-    if message.contains("RPC error -32016") || message.contains("minimum context slot") {
+    if error
+        .downcast_ref::<crate::prewarm::cache::MissingDependencies>()
+        .is_some()
+        || message.contains("local view before event fence")
+    {
+        MaterializationFailureClass::LocalStateUnavailable
+    } else if message.contains("RPC error -32016") || message.contains("minimum context slot") {
         MaterializationFailureClass::RpcMinContextSlot
     } else if message.contains("HTTP 429") || message.contains("RPC error 429") {
         MaterializationFailureClass::RpcRateLimited
@@ -202,6 +210,65 @@ pub fn classify_failure(error: &anyhow::Error) -> MaterializationFailureClass {
 #[allow(clippy::similar_names, clippy::too_many_lines)] // Keep the fail-closed staged fetch visible.
 pub async fn materialize(
     rpc: &RpcReconciler,
+    request: &MaterializationRequest,
+    policy: CoveragePolicy,
+    check_output_liquidity: bool,
+) -> Result<MaterializationOutcome> {
+    materialize_from(
+        AccountReader::Rpc(rpc),
+        request,
+        policy,
+        check_output_liquidity,
+    )
+    .await
+}
+
+/// Shared validation for ordinary RPC and an immutable complete local view.
+/// The local variant has no RPC handle and cannot accidentally hydrate on a miss.
+pub enum AccountReader<'a> {
+    Rpc(&'a RpcReconciler),
+    Local(&'a crate::prewarm::cache::LocalView),
+    TracingLocal {
+        view: &'a crate::prewarm::cache::LocalView,
+        requested: &'a std::sync::Mutex<std::collections::BTreeSet<Address>>,
+    },
+}
+impl AccountReader<'_> {
+    async fn accounts(
+        &self,
+        keys: Vec<Address>,
+        prefix: Option<usize>,
+        minimum: Option<u64>,
+    ) -> Result<(u64, Vec<arb_protocol_adapters::AccountSnapshot>)> {
+        match self {
+            Self::Rpc(rpc) => rpc.accounts(keys, prefix, minimum).await,
+            Self::Local(view) => view.accounts(&keys, minimum),
+            Self::TracingLocal { view, requested } => {
+                requested.lock().expect("prewarm read trace").extend(&keys);
+                view.accounts(&keys, minimum)
+            }
+        }
+    }
+    async fn account_owner(&self, address: Address) -> Result<Option<Address>> {
+        match self {
+            Self::Rpc(rpc) => rpc.account_owner(address).await,
+            Self::TracingLocal { view, requested } => {
+                requested
+                    .lock()
+                    .expect("prewarm read trace")
+                    .insert(address);
+                Ok(view.accounts(&[address], None)?.1.first().map(|a| a.owner))
+            }
+            Self::Local(view) => Ok(view.accounts(&[address], None)?.1.first().map(|a| a.owner)),
+        }
+    }
+}
+
+/// # Errors
+/// Uses the same protocol, relationship, output-window and coverage checks for both sources.
+#[allow(clippy::similar_names, clippy::too_many_lines)]
+pub async fn materialize_from(
+    rpc: AccountReader<'_>,
     request: &MaterializationRequest,
     policy: CoveragePolicy,
     check_output_liquidity: bool,
@@ -441,6 +508,7 @@ pub async fn materialize(
         .context("warm target mint uses an unsupported token program")?;
 
     Ok(MaterializationOutcome {
+        local_epoch: None,
         route: MaterializedRoute {
             target_mint: request.scope.target_mint(),
             target_token_program,
@@ -482,7 +550,10 @@ fn select_best_pair(pairs: Vec<SelectablePair>) -> Option<SelectablePair> {
     pairs.into_iter().min_by(compare_pairs)
 }
 
-fn support_addresses(pair: &MeteoraPairSnapshot, policy: CoveragePolicy) -> Vec<Address> {
+pub(crate) fn support_addresses(
+    pair: &MeteoraPairSnapshot,
+    policy: CoveragePolicy,
+) -> Vec<Address> {
     let mut addresses: Vec<_> = coverage::coverage_array_indices(pair.active_id, policy)
         .into_iter()
         .map(|index| meteora::bin_array_address(pair.address, index))

@@ -40,6 +40,12 @@ Do not import the proxy's ledger/RocksDB/UDP/FEC implementation into Searcher.
 
 ## State and latency
 
+ADR-080's optional second Yellowstone full-account stream currently accelerates
+executed-event preparation only. It does not replace this module's prior-target
+RPC cohorts. The compacting execution cache is not safe as a historical Shred
+baseline without a separately implemented immutable prior-slot view. Real Shred
+acceptance remains deferred while Yellowstone prewarm is tested.
+
 Use only complete, versioned known state, bounded in memory and by age. A target
 already included in a state must not be applied twice. A same-slot account write
 does not prove invocation ordering. Unknown state attribution skips prediction.

@@ -2089,6 +2089,103 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   formatting, locked tests, strict Clippy and binary-build gates. Record actual
   results in `work-status.md`, not assumed server compatibility.
 
+## ADR-080: Keep a bounded full-account stream and certify local executed preparation
+
+- Status: accepted for implementation, 2026-11-01; real-provider acceptance OPEN.
+- Preserve the stable primary sliced Yellowstone stream and compact directory.
+  An opt-in second stream retains its Subscribe request sink; membership changes
+  replace full filters on that stream, never reconnect it. Account dedup,
+  coalescing, generation witnesses and bounded retry own its lifecycle.
+- Require service-observed generation labels, complete confirmed RPC cohorts,
+  continuous account FIFO and consumed Completed fences before local use.
+  Sink/Pong acknowledgements do not establish account readiness. Preserve actual
+  write slots, explicit absence and immutable common-context views; do not
+  stitch same-slot processed RPC bytes into guessed state.
+- Reuse the existing Materializer checks with a local reader that has no RPC
+  handle. Complete current local views may prepare executed events and context
+  revisions without event-path RPC. Existing-pool misses retain ordinary bounded
+  fallback. Never change route selection to prefer whichever route is cached.
+- Newly discovered pools remain registered and may warm, but cannot activate
+  through their creation/unprepared event or retroactive publication. A later
+  independent event must follow a proven readiness boundary. Check final selected
+  pools as well as the trigger pool. This does not add a permanent blacklist or
+  arbitrary pool-age threshold.
+- Bounds cover scopes, accounts, bytes, versions, queues and cohort reads.
+  Disconnect/late-write/overflow/dead-state failures revoke local proofs;
+  prewarm recovery cannot reset the primary source cursor. First implementation
+  uses fresh small baselines after reconnect, not account-stream Replay.
+- Supersedes ADR-076's RPC-only source requirement for executed-event full
+  liquidity checks when local state has these proofs; all its protocol and
+  event-identity checks remain. Supersedes ADR-055's ordinary-RPC refresh source
+  only for qualified local revisions; Burst timing, feedback and authority stay.
+  ADR-036's compact market and bounded execution scope remain. ADR-067/074 primary
+  recovery/live-health boundaries remain. No Program, ABI/pin, Sender, amount,
+  fee, strategy or shared Feed/Monitor schema change.
+- Shred retains ADR-077 RPC cohorts and prior-target rules; the compacting local
+  execution cache is not yet a historical prediction source. Real Shred testing
+  is deferred. See `yellowstone-prewarm.md` for configuration and acceptance.
+
+## ADR-081: Preserve installed-account progress under changing prewarm membership
+
+- Status: accepted repair, 2026-11-02; real-provider acceptance remains tracked
+  separately in `work-status.md`.
+- The first read-only attempt never reached READY: membership changed every
+  update interval while no baseline started. ADR-080's global generation guard
+  could starve previously installed cohorts. Require installation evidence for
+  every requested key, retaining that evidence across unrelated replacements;
+  newly added/re-added keys and disconnected epochs still require new witnesses.
+  This refines ADR-080 without weakening baseline, FIFO or event freshness gates.
+- Bound ordinary hint churn with a short minimum residence for admitted scopes,
+  capped by idle retention. Pending/active work retains priority over ordinary
+  preparation. Baseline dispatch gives the least recently attempted eligible
+  cohort a turn, with the same one-in-flight and rate limits. No strategy,
+  opportunity selection, send envelope or unbounded queue is introduced.
+- Classify state-repair causes separately; aggregate repair counts cannot
+  establish provider ordering failure or cache pressure. Preserve fail-closed
+  behavior for behind-fence/conflicting writes and resource overflow.
+- Real repair diagnostics then showed same-slot account writes after raw
+  `SlotCompleted`, both with and without a baseline. That status means all
+  shreds received, not execution finished. Replace ADR-080's raw Completed
+  prewarm witness with the full-account stream's generation-labelled
+  `SlotProcessed` execution fence. Ignore raw SlotCompleted for installation,
+  compaction and readiness. Continue rejecting any writes behind the actual
+  execution fence; do not add a timing guess or accept a late write silently.
+  [Agave v2.2.1 interface](https://github.com/anza-xyz/agave/blob/v2.2.1/geyser-plugin-interface/src/geyser_plugin_interface.rs)
+  defines these distinct statuses. No primary-stream recovery change is part
+  of this repair; its existing fence semantics require a separate review.
+- Regression evidence must include a target cohort completing while unrelated
+  membership continues changing on one Subscribe, removed/re-added witness
+  invalidation, bounded retention/pin priority and existing reconnect recovery.
+  Loopback success is not real-provider hot-hit acceptance. Shred remains under
+  ADR-077/080's separate prior-target cohort boundary.
+
+## ADR-082: Join warmed account families to executed-event preparation
+
+- Status: accepted repair, 2026-11-02; real-source acceptance is recorded
+  separately in `work-status.md`.
+- The first stable ten-minute run had READY scopes but no successful local
+  preparation. READY is scoped, not a global promise for any new event. Do not
+  accept an initial-key-only recipe as a ready execution cohort. Share certified
+  account bytes across compatible scopes in the same mint/Pump family, bounded
+  to one 100-key immutable view. Preserve request-time pool selection and checks.
+- Preserve dependencies when only selection metadata changes; revoke readiness
+  when the actual Pair membership changes. Missing local dependencies schedule
+  bounded background repair, never appear as known absence or trigger an
+  unbounded speculative fetch. Record every local validation failure's category.
+- A complete healthy READY cohort may briefly await the full-account stream's
+  execution fence after the transaction stream delivers an event. Bound the
+  asynchronous wait to 500 ms and the existing activation-age budget. Never wait
+  for cold state, hold the RPC semaphore, extend event TTL, weaken account proof
+  or introduce this executed-state behavior into Shred predictions. On timeout
+  or invalidation, retain existing fail-closed fallback/publication checks.
+- Retain recently pending/active scopes against ordinary hints for the existing
+  bounded idle interval, independent of Feed delivery. This is cache retention
+  only; it cannot activate/replay a discarded event or override new-pool gates.
+- Regression must cover cross-scope reuse, transaction-before-account timing
+  with RPC stuck at the earlier slot, timeout/epoch-loss closure, metadata versus
+  membership changes and retention priority. No shared schema, Program, amount,
+  fee, strategy, main source recovery or transport lifecycle change.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR
