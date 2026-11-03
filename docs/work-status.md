@@ -1,5 +1,150 @@
 # Current work status
 
+## Prewarm-enabled ten-minute live Smoke — 2026-11-02 (finished; incomplete Monitor coverage)
+
+Operator explicitly requested a real600s mainnet Smoke using the last
+pre-prewarm ten-minute transaction envelope, after simulate-only was blocked by
+missing target ATAs. This authorizes the historical bounded ATA preparation
+(max20 new targets) for the manual live run; it does not retrospectively pass
+the simulation/build gate. Real Executor remains operator-manual.
+
+Entry HEAD `1c8a2f71f915c654af7bf6b6eda0c3a22b08b3aa` was clean and commits the
+previously verified prewarm work. Actual Rust/Cargo1.88.0; all three Release
+binaries rebuilt --locked --jobs1. Business source/binary hashes match the
+same final verified code from the prior simulation. No strategy/ABI/Program,
+fee/amount/TPS/concurrency/dependency changes, secret-file inspection, global
+Rust change, install, systemd/deploy or commit/push. Prior same-source422
+applicable test evidence retains its three ignored external scenarios and
+known independent excluded Monitor pressure failure.
+
+Historical10/29 and10/30 ten-minute envelopes agree: Yellowstone/material-event,
+SWQoS-only, best-direction/dynamic0.005–0.25WSOL, CU350000/price300/tip5000,
+20ms interval, Burst60000ms/3000, Smoke600s/30000 broadcasts, max20 new target
+ATAs. Other internally loaded runtime settings retained. Historical10/29 had
+complete results;10/30's saved final report has incomplete terminal/financial
+coverage and must not be described as a complete pass or profitable result.
+This run retains enabled strict local-only prewarm64 scopes/512 keys/64MiB.
+
+Unique run directory:
+`/root/mev/arb-runtime/runs/ys-prewarm-live-10m-20261102T130241Z-b2807a`.
+Monitor -> Searcher ready. At13:09:06 UTC /21:09:06 Asia/Shanghai,
+Synced/source freshness/prewarm READY stability60.8s passed;26 READY scopes,
+recent FIFO progress, both processes alive. No observed disconnect/HTTP429
+during preparation. The manual wrapper rechecks these conditions at launch. No conflicting process/service, free Feed
+port and synchronized clock at preflight. .env existence only checked. Public
+persistent ATA catalog trader matches the previously confirmed signer,12
+managed entries preserved; no cache deletion or wallet/path content inspection.
+
+Public-only run scripts use this directory for all logs/socket/database/reports
+and shared persistent checkpoint/ATA cache. Manual Executor wrapper enables
+real sending/non-simulation and existing explicit mainnet/ATA acknowledgements,
+keeps live tee output and separate exit codes, rejects repeated launches and
+changed HEAD/source/Release hashes, rechecks current readiness before starting.
+Release Monitor exports exact broadcasts manifest against this database with
+300s collection deadline. Missing/unknown data cannot be represented as zeros.
+Bash syntax and isolated fake-process cases passed: success, Executor failure,
+tee failure, incomplete report, readiness failure, missing manifest and duplicate
+launch rejection. No real binary/network/wallet invoked by those wrapper tests.
+
+Manual launch attempts initially returned silently before Executor startup.
+Root cause: historical `public_overrides.RUN_DIR` was copied after the new path,
+so common.sh overwrote the current run directory and silent binary hash checks
+read the historical run. No launch marker/PID/log/manifest was created. This was
+a run-script generation defect, not Searcher or trading behavior.
+Fixed the actual common.sh and public run-config to one current directory,
+added fixed-directory rejection and visible preflight errors to the launcher,
+and corrected the temporary generator. The previous fake-process fixture had
+replaced common.sh, masking this bug; it now uses the actual public config and
+adds a wrong-directory case. Seven offline cases pass; actual sourced-path
+regression fails on preserved pre-fix config and passes after repair. No real
+Executor was invoked by tests. Original scripts/config preserved beside fixed
+ones, with run-dir-fix.json and wrapper-validation-after-run-dir-fix.json.
+At13:15:29 UTC readiness passed with57 READY and443.7s stability; source/binary
+hashes unchanged. Trading/fee/ATA limits and the unique run directory unchanged.
+
+Operator manually started the repaired wrapper. Actual send window
+13:16:27–13:26:27 UTC /21:16:27–21:26:27 Asia/Shanghai,600s;
+duration-limit stop, Executor/tee exit0. Bounded300s result collection ended
+around13:31:27 UTC; owned Searcher/Monitor stopped by13:31:32.956718 UTC.
+Final process audit confirms all three absent. No automatic Executor restart,
+additional send, window extension or configuration change.
+
+Exact manifest5595 unique broadcasts,5595 ACK,zero ACK errors/unknown.
+Three Bursts2746/2793/56 across three tokens. Send-window persisted155 Material
+Events,11 Trigger publications/11 receipts. Known chain results4766 reverted,
+zero known successful/expired,829 unresolved:809 absent attempts plus20 still
+build-succeeded. Do not label unresolved as rollback/expiry. Known errors4695
+NoProfitableDirection,56 QuoteIncomplete,13 ProgramFailedToComplete,2
+ComputationalBudgetExceeded; generic failure causes not individually reproduced.
+Known4766 have details/financial/index coverage; CU60886–350000,mean66417.70.
+Each known fee5105 lamports,total known24330430 (0.02433043SOL);known paid tip0,
+gross WSOL delta0,net -24330430. Full totals remain null due829 unknown; ATA
+creation count/rent not independently collected and not mixed into those fees.
+
+Main operational failure: Executor last periodic monitor_dropped_events=5258
+(events, not transactions; unsampled final total may be higher). Monitor
+sampled detail/index backlog peaked1078/3983. Exact-manifest export uses Release
+Monitor and this database; export exit0 means written, completeness exit2:
+terminal_states_complete=false,financial_totals_complete=false,complete=false.
+Zero missing details/indexes refers only to known landed attempts. Overall
+coverage4766/5595; waiting cannot reconstruct missing producer entrance events.
+The generic collection-deadline error alone does not prove database read failure.
+
+Prewarm evidence is distinct from Monitor failure:106 send-window preparation
+jobs (26 event,80 context refresh),all local-only/prewarm;90 local checks,
+86 successes. Event preparation P50/P95/max42/253/272ms, excluding downstream
+client preparation/signing/send. Current-event skips persisted14; zero observed
+event RPC fallback. READY periodic samples58–60,healthy;prewarm stream opened
+once,405 in-stream filter updates over whole process. No observed HTTP429 or
+explicit compression/frame error; no controlled disconnect injection. Last
+process periodic counters13:31:05 UTC baseline_reads930,min-slot274,rate-limited0,
+rpc_fallbacks0 include startup and collection,not all RPC calls. Source freshness
+never changed to unavailable during send;176 recorded context-wait ticks and1
+sender-capacity tick are skips,not sends,and Executor telemetry is incomplete.
+Full-window average broadcasts9.325/s,not sustained50TPS.
+
+Temporary read-only supplemental RPC example built --locked but completed after
+the original deadline:NOT RUN,no supplemental RPC. Source/build log archived
+under this run and temporary source removed; no database/event reconstruction.
+Final production source/lock/IDL/three Release binary hashes still match.
+Sampled resource peaks and exact per-Burst correlation are in run-analysis.json
+and burst-analysis.json; CPU/RSS tracker misses first147s of Executor.
+
+Evidence in the run directory:acceptance.md,run-analysis.json,burst-analysis.json,
+monitor.sqlite3 with logs,exact smoke-report.broadcasts.json,canonical
+smoke-report.monitor.json,unresolved-monitor-attempts.json,resource/exit/hash/build
+and public-script evidence. smoke-report.json remains monitor-pending submission
+evidence,not final chain results. Original raw files preserved.
+
+Current phase: live window and collection FINISHED,full acceptance NOT PASSED.
+Next prioritize Monitor backpressure/event-loss diagnosis before another live
+Smoke. recheck-report.sh performs Release local SQLite export only and cannot
+recover absent entrance records. Completing829 outcomes needs a separately
+bounded read-only chain-query window; no new send/ATA operation is authorized by
+this result. Real Shred source and active reconnect tests remain deferred.
+
+Operator subsequently requested exact signatures/slots/indexes for the three
+trigger transactions and each Burst's first manifest transaction. A separate
+60s-bounded read-only lookup at13:51:10 UTC used the existing compiled temporary
+helper and internally configured MONITOR_RPC_URL;three getTransaction plus
+three getBlock signature-list queries completed exit0. No wallet/signing/send,
+process restart,production source change or original DB/report rewrite.
+Trigger slots/indexes (zero-based):464509267/6,464509913/269,464510524/212;
+first manifest transactions' original Monitor slots/indexes:
+464509273/208,464509914/174,464510529/108. Exact local detection-to-first-broadcast
+deltas1278/66/1072ms;not precise on-chain execution-time differences. Independent
+evidence and complete signature/time CSV/JSON/Markdown are under this run's
+burst-detail-20261102T135110Z/. This three-trigger lookup does not resolve the
+829 unknown arbitrage transactions or retrospectively pass Monitor acceptance.
+
+Further exact lifecycle timing: publish-to-first-submission995/1/871ms is not
+Sender delivery latency. TriggerReceived-to-BurstStarted993/1/871ms precedes
+arbitrage submission and contains account readiness plus activation handoff;
+individual RPC/ATA creation durations were not logged at the enabled level.
+First submissions' measured Sender ACK latencies25/20/10ms do not establish
+leader receipt or execution time. client-sender-timeline.json preserves this
+distinction; no endpoint/fee/account-preparation policy changed.
+
 ## Yellowstone prewarm client simulation — 2026-11-02
 
 **COMPLETE but NOT PASSED: blocked by missing target Token ATAs.** Operator
