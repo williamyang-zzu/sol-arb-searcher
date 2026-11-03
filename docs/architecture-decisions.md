@@ -2306,6 +2306,59 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   validate new failure labels against that contract. Debug enum formatting alone
   cannot be used as a normalized label. No schema change or historical DB rewrite.
 
+## ADR-086: Executor background wallet proofs and bounded ATA ownership
+
+- Status: accepted, 2026-11-03. Operator approved implementation and selected
+  read-only acceptance first. Real account operations and funding budgets are
+  not authorized by this decision.
+- Supersedes only Trigger-driven account preparation for the opt-in
+  `EXECUTOR_ACCOUNT_PREWARM_ENABLED` material-event path. Disabled compatibility
+  retains ADR-054 behavior. Searcher local-only materialization (ADR-085),
+  source/blockhash guards and Sender scheduling remain unchanged.
+- Searcher publishes a separate schema-1 latest-full-state preparation directory
+  on the existing local tonic server. Bounded retained scope/mint membership is
+  separate from known token-program/cashback hints; missing metadata and lost
+  authority never imply deletion. No additional external Yellowstone stream.
+  Existing Candidate v4, Trigger v3 and Monitor v5 are unchanged; deploy all
+  binaries from the same source.
+- Executor owns batched, rate-limited wallet reads, finite local certificates,
+  background control operations and a network/signer journal. Trigger admission,
+  construction and submission do not wait for account RPC, disk writes or ATA
+  confirmation. Preserve actual first ingress and continuous readiness evidence;
+  a cold event stays skipped even after background recovery or duplicate delivery.
+- Local permits cover queue, readiness channel, Active/Pending and submitting
+  work. Submission records a conservative account blockheight watermark before
+  initial polling. Draining and acquisition exclude each other; removal alone
+  never closes an account still referenced or possibly usable by submitted work.
+- Creation and closing default independently off. Enabling either requires the
+  existing ATA acknowledgement plus explicit durable fee/creation/rent budgets
+  as applicable. Keep 50 target slots, rolling 24-hour creation accounting,
+  a monotonic operator budget epoch and restart-preserved Smoke creation counts.
+  Unknown operations reserve their slot and funds; never blindly retry/refund.
+- Only confirmed-created managed accounts with zero balance, no references,
+  idle grace and safe drain evidence may close. External/shared and unproven
+  legacy accounts are protected. Persist protection before exposing readiness;
+  recovered protected records require the durable expiry barrier below;records
+  without historical bounds stay held. Journal and immutable control
+  receipts separate rent/maintenance fees from arbitrage financial results.
+- Same-wallet ownership is exclusive within a shared temporary filesystem
+  namespace on one host;cross-PrivateTmp/container ownership is not covered. Stale ownership locks fail
+  closed; no blind lock removal or multi-host ownership claim. Finite local
+  proofs are invalidated when their actor exits. Smoke separates bounded startup
+  from its trading window; all account tasks stop before final reporting.
+- Before exposing a send-capable proof, the background actor durably reserves
+  an upper last-valid-blockheight bound (latest observed validity plus512 block
+  heights). The send loop only compares its cached blockhash to that bound;
+  exceeding it skips the tick until a background extension,without hot-path RPC
+  or disk I/O. Shutdown atomically revokes control permission before aborting
+  tasks. A restarted actor may release its prior crash hold only after finalized
+  height strictly exceeds the recovered durable bound. Current-process permits,
+  expiry watermarks,ownership,zero balance and idle grace still apply. Never
+  infer an old bound from a fresh blockhash when historical evidence is absent.
+- Yellowstone is the current acceptance priority. No Program/ABI/IDL,
+  dependency pin, strategy, amount, fee, TPS or concurrency change. Real Shred,
+  account fund lifecycles and crash-hold release require their own evidence.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

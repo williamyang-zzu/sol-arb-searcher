@@ -223,6 +223,55 @@ fn handle() -> PrewarmHandle {
         max_age: Duration::from_secs(5),
     }
 }
+
+#[test]
+fn wallet_directory_precedes_route_ready_and_unknown_metadata_keeps_membership() {
+    use arb_protocol_adapters::pump;
+    let (h, req) = prepared_family();
+    {
+        let mut s = h.state.write().unwrap();
+        s.recipes.get_mut(&req.scope).unwrap().ready_since = None;
+        let token = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+            .parse()
+            .unwrap();
+        let mut mint = account(1, 12, 1);
+        mint.owner = token;
+        let mut pool = account(2, 12, 1);
+        pool.owner = pump::program_id();
+        pool.data = vec![0; pump::POOL_PREFIX_LEN];
+        pool.data[..8].copy_from_slice(&pump::POOL_DISCRIMINATOR);
+        pool.data[43..75].copy_from_slice(&a(1).to_bytes());
+        pool.data[75..107].copy_from_slice(&crate::universe::wsol_address().to_bytes());
+        pool.data[244] = 1;
+        s.cache.write(mint, false).unwrap();
+        s.cache.write(pool, false).unwrap();
+        s.cache.completed(1, 12, Instant::now());
+    }
+    let (ids, mints, hints) = h.account_preparation_hints().unwrap();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(mints, vec![a(1)]);
+    assert_eq!(hints.len(), 1);
+    assert!(hints[0].needs_cashback);
+    assert!(h.state.read().unwrap().recipes[&req.scope]
+        .ready_since
+        .is_none());
+    h.state
+        .write()
+        .unwrap()
+        .cache
+        .write(account(1, 13, 1), false)
+        .unwrap();
+    h.state
+        .write()
+        .unwrap()
+        .cache
+        .completed(1, 13, Instant::now());
+    let (_, mints, hints) = h.account_preparation_hints().unwrap();
+    assert_eq!(mints, vec![a(1)]);
+    assert!(hints.is_empty());
+    h.state.write().unwrap().connected_epoch = None;
+    assert!(h.account_preparation_hints().is_none());
+}
 fn request() -> MaterializationRequest {
     MaterializationRequest {
         scope: MaterializationScope::PumpAnchored {

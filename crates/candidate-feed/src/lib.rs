@@ -6,6 +6,7 @@ pub mod pb {
 }
 
 mod convert;
+pub mod preparation;
 pub mod server;
 
 pub use convert::FeedConversionError;

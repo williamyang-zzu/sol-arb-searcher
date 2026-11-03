@@ -30,6 +30,14 @@ Real-provider acceptance is recorded with exact limits in `work-status.md`.
 Shred's existing
 pre-target RPC cohort path remains separate; no historical local bank is claimed.
 
+Executor wallet prewarm is a separate opt-in control plane (ADR-086), described
+in `executor-account-prewarm.md`. Its preparation directory shares the existing
+local Feed listener, not another external Yellowstone subscription. Strict
+Trigger account admission uses finite local wallet proofs and original ingress;
+cold events never wait for account RPC or creation. Independent create/close
+permissions and durable budgets default off. Read-only/local-build acceptance
+does not establish simulation success, real fund lifecycle or real Shred parity.
+
 Optional Entry work (2026-10-25) is tracked in `work-status.md` and
 `shred-integration.md`, ADR-077. `SEARCHER_SIGNAL_MODE` is independent of
 `SEARCHER_INGESTION_TRANSPORT`: the latter remains Yellowstone in every supported

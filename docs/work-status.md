@@ -1,5 +1,133 @@
 # Current work status
 
+## Executor account prewarm — 2026-11-03 (development complete; real positive path NOT accepted)
+
+Operator approved development and explicitly chose read-only acceptance first;
+fund budgets remain undecided. No authorization to broadcast/create/close.
+Entry main HEAD `3271e27acdad6dc069a590aa714c484b97476d4c`;preserved earlier proposal
+and work-status edits. Changes remain uncommitted. No Program/ABI/IDL/dependency
+pin changes,secret-file inspection,install,deploy/systemd change,commit or push.
+Native Rust/Cargo1.88.0;see ADR-086 and `executor-account-prewarm.md`.
+
+Implemented boundaries:
+- Independent schema1 AccountPreparationFeed on the existing local Feed server,
+  at most64 retained scopes/mints plus known token-program/cashback requirements.
+  Metadata can precede full route READY;unknown metadata/disconnect is not deletion.
+  No extra external Yellowstone stream or existing Candidate/Trigger/Monitor bump.
+- Executor batch validation,finite wallet proofs,original Trigger ingress,
+  permanent cold-event skip and nonblocking permits through queue/readiness/
+  Active/Pending/submission. Strict event account preparation performs no RPC,
+  ATA operation or disk wait;source/blockhash guards and Sender cadence remain.
+- 50 target catalog slots;independent default-off create/close;durable rent,
+  rolling24h creation,maintenance-fee and restart-preserved Smoke creation budgets.
+  Monotonic ATA_PREPARER_BUDGET_EPOCH does not reset rolling/cumulative budgets.
+  Unknown operations retain reservations;confirmed control receipts are separate
+  from arbitrage fees. Shared WSOL cannot be treated as a target for auto-closing.
+- Durable expiry reservation before send-capable readiness:background reserves
+  latest validity+512 block heights;send ticks only compare locally. Recovery
+  releases a prior crash hold only after finalized height exceeds the recovered
+  bound,retaining current references/in-flight protection. Missing historical
+  bounds and unproven legacy ownership are never guessed. Graceful stop revokes
+  account permission atomically before cancelling tasks;Smoke startup and trading
+  windows are separate. Ownership lock requires the same shared temporary
+  filesystem namespace;cross-PrivateTmp/container/multi-host control is not covered.
+
+Final offline verification:461 passed,0 failed,3 external Surfpool scenarios
+explicitly ignored/not run. Includes all19 Monitor tests and its4000-attempt
+pressure scenario (247.07s Monitor suite),115 Executor library and13 binary tests.
+Formatting,strict --locked --offline workspace/all-targets Clippy and all three
+native Release builds --locked --offline --jobs1 passed. No checks excluded to
+obtain this result. The historical829 unknown transactions/reports are unchanged.
+
+Remote read-only result (Asia/Shanghai):
+- Run:`/root/mev/arb-runtime/runs/ys-wallet-readonly-10m-20261103T060049Z-89d18e`.
+  Effective2026-11-03 14:04:23.667–14:14:23.667,exact600s after source/route/wallet
+  readiness. Monitor→Searcher→LocalBuild client;send=false,simulate=false,
+  readiness bypass=false,legacy ATA preparation/create/close independentlyfalse.
+  All owned processes stopped afterward;no production process remains.
+- Effective window:133 material events,10 published/received Triggers,4 target
+  mints. All10 were skipped locally with wallet-prewarm-not-ready;persisted
+  receipt→failure deltas0ms at millisecond resolution.0 Bursts/builds/broadcasts,
+  no simulation or chain result sample. **Positive Trigger→build NOT PASSED.**
+- Post-run read-only checks:all4 mints supported,all4 canonical target ATAs absent;
+  shared WSOL/cashback prerequisites valid. This supports the missing-account
+  explanation but is a current snapshot,not a reconstructed historical ingress
+  state. No accounts created to force a pass,no old event replayed or gate lowered.
+- Wallet ready21 at window-start sample,23–24 in subsequent diagnostics;last
+  sample50 catalog targets,24 ready,15 LegacyUnverified,0 managed,40 batches,
+ 536 query admissions,0 batch errors,10 cold skips,36 capacity deferrals,
+ 0 creates/closes. Wallet READY counts include revalidated retained catalog
+  entries,not necessarily the current Trigger targets. These are sampled
+  background admissions,not physical/per-event wire counts. Resource peak RSS:Monitor9.20MiB,Searcher284.72MiB,Client14.49MiB.
+- One full-account stream opened,no disconnect;no frame-error log or explicit
+  HTTP/RPC429;baseline rate-limit counter0. Last sampled background minimum-slot
+  failures175,executed-event RPC fallback0. Background baselines still use RPC.
+  Bare substring429 searches were invalid because slot digits matched;do not
+  reuse those early counts as evidence of rate limiting.
+- Monitor persisted executor sequences1..20 and searcher1..321 without internal
+  gaps;no sampled drop report. This is not proof of zero loss for all raw inputs.
+
+Remote issue fixed before that window:the chosen EXECUTOR_RPC_URL request path
+succeeded for1 and repeated2/8 public-account entries,but32/64-entry requests
+hit the actual3000ms timeout. A fragmented32-account loopback response succeeds.
+Use ATA_PREPARER_RPC_BATCH_SIZE=8 by default (bounded1..100),retain query spacing
+1s and all guards. This does not establish a universal provider limit or its
+network/server root cause. Earlier failed startup directories are preserved:
+`ys-wallet-readonly-10m-20261103T053713Z-a8a2b6` (observer45s threshold vs60s logs;
+corrected75s;no client/effective window),
+`ys-wallet-readonly-10m-20261103T054052Z-1ae0c0` and
+`ys-wallet-readonly-10m-20261103T054808Z-be5940` (large-batch readiness timeout).
+None is counted as a completed10-minute window.
+
+Evidence in the successful-duration run:
+`readonly-acceptance.json`,original `readonly-result.json`,public overrides,
+monitor/searcher/executor logs,monitor.sqlite3,samples/resources,
+post-run prerequisite checks and `verification/`. `binary-sha256.txt` identifies
+that observation's frozen binaries. Durable expiry-recovery/shared-WSOL guards
+were completed afterward and verified by the final offline matrix;their final
+Release hashes are separately archived. Do not claim a fund-enabled restart or
+latest-build positive mainnet path from this observation.
+
+Next gates:operator fund budgets and separate account-operation authorization
+remain pending. Before real Smoke,obtain a positive strict-local build and
+send-disabled/ATA-disabled simulation using actually prepared accounts. No real
+ATA create/close,unattended fund recovery,Sender broadcast or Shred acceptance
+is claimed. User chose budgets later;do not automatically spend or reuse a
+historical mainnet authorization.
+
+## Executor wallet-account prewarm proposal — 2026-11-03 (historical review checkpoint; subsequently approved)
+
+Operator accepted keeping wallet/ATA maintenance in Executor Client and requested
+a consolidated design before implementation. Read-only inventory:main,
+HEAD `3271e27acdad6dc069a590aa714c484b97476d4c`,clean at entry.
+Proposal:`docs/executor-account-prewarm-proposal.md`;all added capabilities and
+parameter names are PROPOSED,not implemented or accepted runtime defaults.
+
+Recommended scope:Searcher publishes a bounded separate local preparation
+directory from its existing route-prewarm set;Executor deduplicates wallet
+requirements,validates in background batches and publishes local readiness.
+Strict Trigger path performs no account RPC/create/close/disk wait;cold events
+are skipped permanently,background work serves later independent events.
+Preserve current event/source/blockhash guards,Sender cadence,Program/ABI,
+fees/amounts/strategy and deferred real Shred gates.
+
+Lifecycle design includes explicit route/active/pending/in-flight references,
+zero-reference idle grace,periodic confirmed zero-balance managed-account
+cleanup,external-account protection,race-safe local use permits and conservative
+crash recovery. Preserve50 target slots;add explicit locked-SOL/creation/fee
+budgets and reserve unknown operations. Slots cannot be freed by forgetting
+managed accounts;no safe victim means no additional creation. Existing3600s
+idle default/lower300s retained as review baseline. New finite verification
+TTL60s/renewal~30s and background query1/s are proposals only. Money budgets
+remain unset pending review;fund operations default disabled.
+
+This checkpoint changes documentation only. No source/config/lock/IDL changes,
+no .env/wallet reads,no application start,RPC query,account mutation,build/test,
+commit or push. Documentation whitespace/link checks only;new behavior has no
+test evidence. Monitor drops829 incomplete results/known pressure failure remain
+independent unresolved gates before any future live Smoke. Next:user review,
+then separately authorized implementation and staged no-send verification.
+
 ## Prewarm-enabled ten-minute live Smoke — 2026-11-02 (finished; incomplete Monitor coverage)
 
 Operator explicitly requested a real600s mainnet Smoke using the last

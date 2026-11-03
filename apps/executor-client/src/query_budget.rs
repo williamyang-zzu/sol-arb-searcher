@@ -14,6 +14,7 @@ use tokio::{
 
 #[derive(Clone)]
 pub struct QueryBudget {
+    started: Arc<std::sync::atomic::AtomicU64>,
     permits: Arc<Semaphore>,
     next_start: Arc<Mutex<Instant>>,
     spacing: Duration,
@@ -28,14 +29,31 @@ impl QueryBudget {
         if concurrency == 0 || requests_per_second == 0 || timeout.is_zero() {
             return Err(anyhow!("invalid query RPC budget"));
         }
+        Self::with_spacing(
+            concurrency,
+            Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(requests_per_second))),
+            timeout,
+        )
+    }
+
+    /// # Errors
+    /// Rejects empty budgets. This controls queries, never transaction cadence.
+    pub fn with_spacing(concurrency: usize, spacing: Duration, timeout: Duration) -> Result<Self> {
+        if concurrency == 0 || spacing.is_zero() || timeout.is_zero() {
+            return Err(anyhow!("invalid query RPC budget"));
+        }
         Ok(Self {
+            started: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             permits: Arc::new(Semaphore::new(concurrency)),
             next_start: Arc::new(Mutex::new(Instant::now())),
-            spacing: Duration::from_nanos(
-                1_000_000_000_u64.div_ceil(u64::from(requests_per_second)),
-            ),
+            spacing,
             timeout,
         })
+    }
+
+    #[must_use]
+    pub fn started_requests(&self) -> u64 {
+        self.started.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Rate-limits requests; an optional hard deadline includes queue/rate waits.
@@ -61,6 +79,8 @@ impl QueryBudget {
             let mut request = std::pin::pin!(timeout_at(request_deadline, request));
             // Fence only initial polling, not the network RTT. Anchoring before
             // this poll lets setup/scheduling delay compress later RPC starts.
+            self.started
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let initial = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
             *next = Instant::now() + self.spacing;
             drop(next);

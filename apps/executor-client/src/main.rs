@@ -39,7 +39,8 @@ use sol_arb_executor_client::{
         TransactionBuildError,
     },
     trigger_intake::TriggerIntake,
-    trigger_queue::TriggerQueue,
+    trigger_queue::{ReceivedTrigger, TriggerQueue},
+    wallet_preparer::{self, WalletKey, WalletLease, WalletReadiness},
 };
 use solana_hash::Hash;
 use solana_message::AddressLookupTableAccount;
@@ -62,6 +63,15 @@ struct ExecutionRuntime {
     blockhash_receiver: watch::Receiver<BlockhashSnapshot>,
     candidate_receiver: watch::Receiver<Option<arb_contracts::CandidateUpdate>>,
     rejection_sender: mpsc::Sender<QuoteIncompleteFeedback>,
+}
+
+struct WalletStopOnDrop(Option<WalletReadiness>);
+impl Drop for WalletStopOnDrop {
+    fn drop(&mut self) {
+        if let Some(wallet) = &self.0 {
+            wallet.stop();
+        }
+    }
 }
 
 fn live_source(
@@ -188,8 +198,10 @@ async fn main() -> Result<()> {
     run().await
 }
 
+#[allow(clippy::too_many_lines)] // Keep startup authorization, transport selection and mode dispatch ordered.
 async fn run() -> Result<()> {
     let config = ExecutorConfig::from_env()?;
+    tracing::info!(wallet_prewarm_enabled=config.wallet_preparer.is_some(),ata_create_allowed=config.wallet_preparer.as_ref().is_some_and(|c|c.allow_create),ata_close_allowed=config.wallet_preparer.as_ref().is_some_and(|c|c.allow_close),submission_mode=?config.submission_mode,"Executor account preparation boundary selected");
     let monitor = MonitorClient::from_env(MonitorProducer::ExecutorClient)
         .map_err(anyhow::Error::msg)
         .context("failed to initialize Executor Monitor client")?;
@@ -377,6 +389,7 @@ fn spawn_outcome_feedback(
 }
 
 enum MaterialAccountReadiness {
+    Local(WalletReadiness),
     Prepare(Box<AccountPreparer<RpcAtaBackend>>),
     CheckOnly { skip: bool },
 }
@@ -526,8 +539,10 @@ impl MaterialAccountReadiness {
         transport: &RpcTransport,
         trader: solana_pubkey::Pubkey,
         candidate: &arb_contracts::CandidateUpdate,
+        received: std::time::Instant,
     ) -> Result<bool> {
         match self {
+            Self::Local(local) => Ok(local.acquire(candidate, received).is_some()),
             Self::Prepare(preparer) => preparer.prepare(candidate, unix_ms()?).await,
             Self::CheckOnly { skip: true } => Ok(true),
             Self::CheckOnly { skip: false } => {
@@ -677,23 +692,37 @@ fn spawn_material_readiness_worker(
     maximum_age: Duration,
     monitor: MonitorClient,
     stop_at: Option<Instant>,
-) -> (mpsc::Receiver<ExecutionTrigger>, AbortOnDrop) {
+) -> (mpsc::Receiver<ReceivedTrigger>, AbortOnDrop) {
     let (ready_sender, ready_receiver) = mpsc::channel(1);
     let task = tokio::spawn(async move {
+        let mut strict_seen = std::collections::HashMap::<TriggerId, std::time::Instant>::new();
         loop {
-            let trigger = tokio::select! {
+            let mut queued = tokio::select! {
                 biased;
                 () = ready_sender.closed() => break,
                 () = wait_stop(stop_at) => break,
-                trigger = trigger_queue.pop() => trigger,
+                trigger = trigger_queue.pop_with_receipt() => trigger,
             };
+            let received = queued.received;
+            let trigger = &queued.trigger;
             if ready_sender.is_closed() || stop_at.is_some_and(|end| Instant::now() >= end) {
                 break;
+            }
+            if matches!(readiness, MaterialAccountReadiness::Local(_)) {
+                strict_seen.retain(|_, at| at.elapsed() <= maximum_age.saturating_mul(2));
+                if strict_seen.contains_key(&trigger.trigger_id) {
+                    continue;
+                }
+                if strict_seen.len() >= 2048 {
+                    tracing::error!("wallet ingress identity history full; fail closed without losing submitted records");
+                    break;
+                }
+                strict_seen.insert(trigger.trigger_id, received);
             }
             let current_slot = blockhash_receiver.borrow().context_slot;
             let now_unix_ms = unix_ms().unwrap_or(u64::MAX);
             let _ = monitor.try_emit(trigger_monitor_payload(
-                &trigger,
+                trigger,
                 MonitorStage::TriggerReceived,
             ));
             let context = MonitorAttemptContext {
@@ -710,7 +739,7 @@ fn spawn_material_readiness_worker(
                 elapsed_since_burst_start_ms: None,
             };
             if let Some(label) = material_trigger_expiry_label(
-                &trigger,
+                trigger,
                 current_slot,
                 now_unix_ms,
                 maximum_age,
@@ -733,13 +762,21 @@ fn spawn_material_readiness_worker(
                 biased;
                 () = ready_sender.closed() => break,
                 () = wait_stop(stop_at) => break,
-                result = readiness.ensure(&transport, trader, &trigger.candidate) => result,
+                result = readiness.ensure(&transport, trader, &trigger.candidate, received) => result,
             };
             let readiness_elapsed_ms = readiness_started
                 .elapsed()
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX);
+            if matches!(readiness, MaterialAccountReadiness::Local(_)) {
+                tracing::info!(
+                    readiness_elapsed_ms,
+                    ingress_to_check_ms = received.elapsed().as_millis(),
+                    ready = matches!(readiness_result, Ok(true)),
+                    "local wallet trigger admission checked"
+                );
+            }
             match readiness_result {
                 Ok(true) => {
                     tracing::debug!(
@@ -751,8 +788,17 @@ fn spawn_material_readiness_worker(
                 Ok(false) => {
                     let mut payload = context.payload(MonitorStage::AccountReadinessFailed);
                     payload.error_class = Some(MonitorErrorClass::AccountReadiness);
-                    payload.normalized_error =
-                        Some("account-readiness-prerequisite-missing".to_owned());
+                    payload.normalized_error = Some(
+                        if matches!(readiness, MaterialAccountReadiness::Local(_)) {
+                            "wallet-prewarm-not-ready"
+                        } else {
+                            "account-readiness-prerequisite-missing"
+                        }
+                        .to_owned(),
+                    );
+                    if let MaterialAccountReadiness::Local(local) = &readiness {
+                        local.record_cold_ingress();
+                    }
                     let _ = monitor.try_emit(payload);
                     continue;
                 }
@@ -774,7 +820,7 @@ fn spawn_material_readiness_worker(
             let current_slot = blockhash_receiver.borrow().context_slot;
             let now_unix_ms = unix_ms().unwrap_or(u64::MAX);
             if let Some(label) = material_trigger_expiry_label(
-                &trigger,
+                trigger,
                 current_slot,
                 now_unix_ms,
                 maximum_age,
@@ -792,7 +838,13 @@ fn spawn_material_readiness_worker(
                 emit_trigger_expired(&context, &monitor, "source-not-fresh-after-readiness");
                 continue;
             }
-            if ready_sender.send(trigger).await.is_err() {
+            if let MaterialAccountReadiness::Local(local) = &readiness {
+                let Some(lease) = local.acquire(&queued.trigger.candidate, received) else {
+                    continue;
+                };
+                queued.wallet_lease = Some(lease);
+            }
+            if ready_sender.send(queued).await.is_err() {
                 break;
             }
         }
@@ -931,9 +983,9 @@ fn readiness_channel_closed(stop_at: Option<Instant>) -> Result<()> {
 }
 
 async fn receive_material_ready(
-    receiver: &mut mpsc::Receiver<ExecutionTrigger>,
+    receiver: &mut mpsc::Receiver<ReceivedTrigger>,
     stop_at: Option<Instant>,
-) -> Result<Option<ExecutionTrigger>> {
+) -> Result<Option<ReceivedTrigger>> {
     tokio::select! {
         biased;
         () = wait_stop(stop_at) => Ok(None),
@@ -963,19 +1015,86 @@ async fn run_material_burst_loop(
         monitor,
         intake_tasks: _intake_tasks,
     } = runtime;
-    let stop_at = smoke_limits
+    let started = Instant::now();
+    let mut stop_at = smoke_limits
         .as_ref()
-        .map(|limits| Instant::now() + limits.duration);
-    let readiness = material_account_readiness(
-        &config,
-        transport.clone(),
-        signer.clone(),
-        smoke_limits
-            .as_ref()
-            .map(|limits| limits.max_new_target_atas),
-        stop_at,
-    )
-    .await?;
+        .map(|limits| started + limits.duration);
+    let startup_timeout = config.wallet_preparer.as_ref().map(|s| s.startup_timeout);
+    // Control work has a hard outer bound covering startup plus the send window.
+    // Dropping its tasks at the actual send deadline stops any remaining work.
+    let control_stop = stop_at.map(|end| end + startup_timeout.unwrap_or_default());
+    let (wallet, wallet_tasks) = if let Some(settings) = config.wallet_preparer.clone() {
+        let (directories, receiver) = watch::channel(None);
+        let backend = wallet_preparer::backend::RpcWalletBackend {
+            transport: transport.clone(),
+            signer: signer.clone(),
+            queries: QueryBudget::with_spacing(1, settings.rpc_spacing, config.rpc_timeout)?,
+            stop_at: control_stop,
+        };
+        let (local, worker) = wallet_preparer::start(
+            settings,
+            Arc::new(backend),
+            signer.pubkey(),
+            receiver,
+            config.source_freshness.max_age,
+            control_stop,
+            smoke_limits.as_ref().map(|s| s.max_new_target_atas),
+        )
+        .await?;
+        let intake = tokio::spawn(wallet_preparer::intake::run(
+            config.candidate_feed_url.clone(),
+            config.profile_id,
+            config.source_freshness.max_age,
+            directories,
+        ));
+        trigger_queue.set_wallet(local.clone());
+        (Some(local), vec![AbortOnDrop(worker), AbortOnDrop(intake)])
+    } else {
+        (None, Vec::new())
+    };
+    let wallet_shutdown = WalletStopOnDrop(wallet.clone());
+    if let (Some(local), Some(timeout), Some(limits)) = (&wallet, startup_timeout, &smoke_limits) {
+        let deadline = started + timeout;
+        loop {
+            if local.ready_count() > 0
+                && source_is_fresh(
+                    &health_receiver,
+                    config.source_freshness,
+                    &blockhash_receiver.borrow(),
+                    config.blockhash_max_age,
+                )
+            {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "wallet startup readiness timed out; no trading window started"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        trigger_queue.clear().await;
+        stop_at = Some(Instant::now() + limits.duration);
+        tracing::info!(
+            startup_elapsed_ms = started.elapsed().as_millis(),
+            ready_targets = local.ready_count(),
+            duration_secs = limits.duration.as_secs(),
+            "wallet startup complete; smoke trading window begins"
+        );
+    }
+    let readiness = if let Some(local) = &wallet {
+        MaterialAccountReadiness::Local(local.clone())
+    } else {
+        material_account_readiness(
+            &config,
+            transport.clone(),
+            signer.clone(),
+            smoke_limits
+                .as_ref()
+                .map(|limits| limits.max_new_target_atas),
+            stop_at,
+        )
+        .await?
+    };
     let (mut ready_receiver, _readiness_task) = spawn_material_readiness_worker(
         readiness,
         transport.clone(),
@@ -990,6 +1109,7 @@ async fn run_material_burst_loop(
         stop_at,
     );
     let mut controller = BurstController::new(config.burst.clone(), config.interval);
+    let mut wallet_pins = std::collections::BTreeMap::<WalletKey, WalletLease>::new();
     let mut sender_cadence = submission_cadence(&config)?;
     let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
     let mut submission_nonces = SubmissionNonceSequence::new()?;
@@ -1001,11 +1121,23 @@ async fn run_material_burst_loop(
     let (outcome_sender, outcome_task) =
         spawn_outcome_feedback(transport.clone(), feedback_sender.clone());
     let mut shutdown = SmokeShutdown::default();
+    let shutdown_signal = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown_signal);
 
     // Keep submission ownership outside the fallible scheduling scope. An early
     // failure must reach the same bounded finalizer as a normal deadline.
     let scheduling_result: Result<()> = async {
     'scheduling: loop {
+        if let Some(local)=&wallet {
+            let referenced=controller.wallet_references();
+            wallet_pins.retain(|key,_|referenced.iter().any(|c|WalletKey::from_candidate(c)==*key));
+            for candidate in referenced {
+                let key=WalletKey::from_candidate(candidate);
+                if let std::collections::btree_map::Entry::Vacant(entry)=wallet_pins.entry(key) {
+                    if let Some(lease)=local.acquire(candidate,std::time::Instant::now()){entry.insert(lease);}
+                }
+            }
+        }
         if smoke_deadline_reached(stop_at) {
             break;
         }
@@ -1031,13 +1163,19 @@ async fn run_material_burst_loop(
             .next_wake_at()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(3_600));
         tokio::select! {
+            signal = &mut shutdown_signal => { signal.context("Executor shutdown signal failed")?; break; }
             () = wait_stop(stop_at) => break,
             trigger = receive_material_ready(&mut ready_receiver, stop_at) => {
-                let Some(trigger) = trigger? else {
+                let Some(ready_trigger) = trigger? else {
                     break;
                 };
+                let trigger=ready_trigger.trigger;
                 if trigger_queue.is_revoked(trigger.trigger_id).await { continue; }
                 let offered_trigger = trigger.clone();
+                if let Some(local)=&wallet {
+                    let Some(lease)=local.acquire(&trigger.candidate,std::time::Instant::now()) else {continue;};
+                    wallet_pins.insert(lease.key,lease);
+                }
                 let blockhash = blockhash_receiver.borrow().clone();
                 if !source_is_fresh(&health_receiver, config.source_freshness, &blockhash, config.blockhash_max_age) {
                     let mut payload = trigger_monitor_payload(&trigger, MonitorStage::TriggerExpired);
@@ -1223,6 +1361,20 @@ async fn run_material_burst_loop(
                     send_index,
                     elapsed_ms,
                 } => {
+                    if config.submission_mode==SubmissionMode::Send && wallet.as_ref().is_some_and(|local|!local.permits_blockhash(blockhash.last_valid_block_height)) {
+                        let mut payload=trigger_monitor_payload(&trigger,MonitorStage::BurstTickSkipped);
+                        payload.normalized_error=Some("wallet-protection-bound".to_owned());
+                        let _=monitor.try_emit(payload);
+                        break;
+                    }
+                    let wallet_send_lease=if let Some(local)=&wallet {
+                        let Some(lease)=local.acquire(&trigger.candidate,std::time::Instant::now()) else {
+                            let mut payload=trigger_monitor_payload(&trigger,MonitorStage::BurstTickSkipped);
+                            payload.normalized_error=Some("wallet-account-not-ready".to_owned());
+                            let _=monitor.try_emit(payload);
+                            break;
+                        };Some(lease)
+                    }else{None};
                     if !fresh {
                         let mut payload =
                             trigger_monitor_payload(&trigger, MonitorStage::BurstTickSkipped);
@@ -1385,6 +1537,8 @@ async fn run_material_burst_loop(
                             let monitor = monitor.clone();
                             let request = async move {
                                 let permit = permit;
+                                let wallet_lease=wallet_send_lease;
+                                if let Some(lease)=&wallet_lease {lease.record_submission(prepared.last_valid_block_height);}
                                 let broadcast_started = Instant::now();
                                 monitor_context.emit_prepared(
                                     &monitor,
@@ -1465,6 +1619,8 @@ async fn run_material_burst_loop(
     }
     Ok(())
     }.await;
+    drop(wallet_shutdown);
+    drop(wallet_tasks);
     shutdown.failure = scheduling_result.err();
     if let Some(trigger) = controller.active_trigger() {
         let mut payload = trigger_monitor_payload(trigger, MonitorStage::BurstEnded);
@@ -2925,7 +3081,14 @@ mod tests {
     async fn buffered_trigger_cannot_start_work_at_deadline() {
         let (sender, mut receiver) = mpsc::channel(1);
         let trigger = trigger(unix_ms().unwrap(), 100);
-        sender.send(trigger).await.unwrap();
+        sender
+            .send(ReceivedTrigger {
+                trigger,
+                received: std::time::Instant::now(),
+                wallet_lease: None,
+            })
+            .await
+            .unwrap();
         let deadline = Instant::now();
         assert!(receive_material_ready(&mut receiver, Some(deadline))
             .await

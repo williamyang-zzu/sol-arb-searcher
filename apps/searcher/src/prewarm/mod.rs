@@ -160,6 +160,85 @@ pub struct PrewarmHandle {
     max_age: Duration,
 }
 impl PrewarmHandle {
+    /// Public wallet requirements can be known before complete route coverage.
+    /// No wallet, RPC or signing work is performed here.
+    ///
+    /// # Panics
+    /// A poisoned state lock fails closed.
+    #[must_use]
+    pub fn account_preparation_hints(
+        &self,
+    ) -> Option<(
+        Vec<Address>,
+        Vec<Address>,
+        Vec<arb_contracts::account_preparation::AccountPreparationHint>,
+    )> {
+        use arb_contracts::{account_preparation::AccountPreparationHint, CandidateKey};
+        use arb_protocol_adapters::{pump, token};
+        let s = self.state.read().expect("prewarm lock");
+        if !self.transport_current(&s)
+            || s.cache
+                .progress_at
+                .is_none_or(|t| t.elapsed() > self.max_age)
+        {
+            return None;
+        }
+        let scope_key = |scope: &MaterializationScope| match scope {
+            MaterializationScope::Exact(key) => *key,
+            MaterializationScope::PumpAnchored {
+                target_mint,
+                pump_pool,
+            } => CandidateKey {
+                target_mint: *target_mint,
+                pump_pool: *pump_pool,
+                meteora_pool: Address::default(),
+            },
+        };
+        let ids = s
+            .recipes
+            .keys()
+            .map(|scope| Address::new(scope_key(scope).id().0))
+            .collect();
+        let hints = s
+            .recipes
+            .keys()
+            .filter_map(|scope| {
+                let mint = scope.target_mint();
+                let pool = scope.pump_pool();
+                let keys = [mint, pool].into_iter().collect();
+                let view = s.cache.view(
+                    &keys,
+                    s.cache.completed,
+                    self.max_lag,
+                    self.max_age,
+                    Instant::now(),
+                )?;
+                let mint_account = view.accounts.get(&mint)?.as_ref()?;
+                token::classify_owner(mint_account.owner).ok()?;
+                let pump = pump::parse_pool(view.accounts.get(&pool)?.as_ref()?).ok()?;
+                if pump.base_mint != mint || pump.quote_mint != crate::universe::wsol_address() {
+                    return None;
+                }
+                let key = match scope {
+                    MaterializationScope::Exact(key) => *key,
+                    MaterializationScope::PumpAnchored { .. } => CandidateKey {
+                        target_mint: mint,
+                        pump_pool: pool,
+                        meteora_pool: Address::default(),
+                    },
+                };
+                Some(AccountPreparationHint {
+                    scope_id: Address::new(key.id().0),
+                    target_mint: mint,
+                    token_program: mint_account.owner,
+                    needs_cashback: pump.is_cashback_coin,
+                })
+            })
+            .collect();
+        let mints = s.recipes.keys().map(|scope| scope.target_mint()).collect();
+        Some((ids, mints, hints))
+    }
+
     fn transport_current(&self, state: &State) -> bool {
         self.transport_healthy
             .borrow()

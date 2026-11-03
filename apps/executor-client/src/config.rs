@@ -96,6 +96,7 @@ pub struct BurstPolicy {
 
 #[derive(Clone, Debug)]
 pub struct ExecutorConfig {
+    pub wallet_preparer: Option<crate::wallet_preparer::config::WalletConfig>,
     pub source_freshness: arb_contracts::SourceFreshnessPolicy,
     pub rpc_url: String,
     pub sender: Option<SenderConfig>,
@@ -132,7 +133,9 @@ impl ExecutorConfig {
     ///
     /// Returns an error when a required value is missing, malformed, unsafe,
     /// or inconsistent with another timing/sending setting.
+    #[allow(clippy::too_many_lines)] // Runtime cross-field validation stays at one explicit boundary.
     pub fn from_env() -> Result<Self> {
+        let wallet_preparer = crate::wallet_preparer::config::WalletConfig::from_env()?;
         let source_freshness = source_freshness_policy()?;
         let submission_mode = submission_mode()?;
         let ata_preparer = ata_preparer_config(submission_mode)?;
@@ -160,6 +163,9 @@ impl ExecutorConfig {
         let scheduling_mode = SchedulingMode::from_str(
             &env::var("EXECUTOR_SCHEDULING_MODE").unwrap_or_else(|_| "material-event".to_owned()),
         )?;
+        if wallet_preparer.is_some() && scheduling_mode != SchedulingMode::MaterialEvent {
+            bail!("wallet prewarm requires material-event scheduling");
+        }
         let mode = execution_mode(&required("EXECUTION_MODE")?)?;
         if scheduling_mode == SchedulingMode::MaterialEvent && mode != ExecutionMode::BestDirection
         {
@@ -205,6 +211,7 @@ impl ExecutorConfig {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| candidate_feed_url.clone());
         Ok(Self {
+            wallet_preparer,
             source_freshness,
             rpc_url: required("EXECUTOR_RPC_URL")?,
             sender,

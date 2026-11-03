@@ -56,6 +56,38 @@ mod tests {
     }
 
     #[test]
+    fn wallet_prerequisite_derivation_matches_full_route_for_both_token_programs() {
+        let ids = ProgramIds::default();
+        let trader = Pubkey::new_from_array([21; 32]);
+        for program in [
+            ids.token_program,
+            "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+                .parse()
+                .unwrap(),
+        ] {
+            for cashback in [false, true] {
+                let mut route = update();
+                route.market.target_token_program = Address::new(program.to_bytes());
+                route.market.pump_is_cashback_coin = cashback;
+                let full = ExecutorAccounts::derive(trader, &route, &ids);
+                let wallet = crate::accounts::TraderAccounts::derive(
+                    trader,
+                    full.target_mint,
+                    program,
+                    &ids,
+                );
+                assert_eq!(wallet.user_wsol, full.user_wsol);
+                assert_eq!(wallet.user_target, full.user_target);
+                assert_eq!(wallet.volume, full.pump_user_volume_accumulator);
+                assert_eq!(
+                    wallet.cashback_wsol,
+                    full.pump_user_volume_accumulator_wsol_ata
+                );
+            }
+        }
+    }
+
+    #[test]
     fn best_direction_matches_pinned_discriminator_and_account_shape() {
         let program_ids = ProgramIds::default();
         let accounts =

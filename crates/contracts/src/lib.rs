@@ -1,5 +1,6 @@
 //! Versioned, transport-neutral contracts shared across processes.
 
+pub mod account_preparation;
 pub mod execution;
 pub mod freshness;
 pub mod market;

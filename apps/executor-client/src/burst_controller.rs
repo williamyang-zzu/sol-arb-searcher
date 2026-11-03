@@ -352,6 +352,16 @@ impl BurstController {
         self.active.as_ref().map(|active| &active.trigger)
     }
 
+    /// Wallet references are independent of whether this tick is sendable.
+    #[must_use]
+    pub fn wallet_references(&self) -> Vec<&arb_contracts::CandidateUpdate> {
+        self.active
+            .iter()
+            .map(|a| &a.trigger.candidate)
+            .chain(self.pending.iter().map(|p| &p.candidate))
+            .collect()
+    }
+
     #[must_use]
     pub fn next_wake_at(&self) -> Option<Instant> {
         self.active

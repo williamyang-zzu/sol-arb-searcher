@@ -852,6 +852,23 @@ async fn main() -> Result<()> {
     let epoch = unix_ms()?.max(1);
     let (mut publisher, receiver) = CandidatePublisher::new(epoch);
     let feed_service = CandidateFeedService::new(receiver, config.profile_id);
+    let mut preparation_directory =
+        arb_contracts::account_preparation::AccountPreparationDirectory {
+            schema_version: arb_contracts::account_preparation::ACCOUNT_PREPARATION_SCHEMA,
+            profile_id: config.profile_id,
+            stream_epoch: epoch,
+            sequence: 1,
+            authoritative: false,
+            scopes: Vec::new(),
+            retained_scope_ids: Vec::new(),
+            retained_target_mints: Vec::new(),
+        };
+    let (preparation_sender, preparation_receiver) = watch::channel(preparation_directory.clone());
+    let preparation_service = arb_candidate_feed::preparation::PreparationFeedService::new(
+        preparation_receiver,
+        config.profile_id,
+    );
+    let mut preparation_published_at = Instant::now();
     let (trigger_sender, _) = broadcast::channel(config.trigger_feed_capacity);
     let trigger_service = TriggerFeedService::new(trigger_sender.clone(), config.profile_id);
     let feed_address = config.feed_bind;
@@ -859,6 +876,7 @@ async fn main() -> Result<()> {
         if let Err(error) = Server::builder()
             .add_service(CandidateFeedServer::new(feed_service))
             .add_service(TriggerFeedServer::new(trigger_service))
+            .add_service(arb_candidate_feed::pb::account_preparation_feed_server::AccountPreparationFeedServer::new(preparation_service))
             .serve(feed_address)
             .await
         {
@@ -2041,6 +2059,23 @@ async fn main() -> Result<()> {
             last_health_publish = Some(Instant::now());
         }
         last_health_ready = source_health.ready;
+        if preparation_published_at.elapsed() >= HEALTH_INTERVAL {
+            preparation_directory.sequence = preparation_directory
+                .sequence
+                .checked_add(1)
+                .context("preparation directory sequence exhausted")?;
+            let state = prewarm
+                .as_ref()
+                .filter(|_| source_health.ready)
+                .and_then(PrewarmHandle::account_preparation_hints);
+            preparation_directory.authoritative = state.is_some();
+            let (ids, mints, hints) = state.unwrap_or_default();
+            preparation_directory.retained_scope_ids = ids;
+            preparation_directory.retained_target_mints = mints;
+            preparation_directory.scopes = hints;
+            preparation_sender.send_replace(preparation_directory.clone());
+            preparation_published_at = Instant::now();
+        }
         if emit_diagnostics {
             if let Some(warm) = &prewarm {
                 warm.diagnostics();

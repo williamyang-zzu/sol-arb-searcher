@@ -30,6 +30,11 @@ selection belong to the searcher process.
   same instant. Early worker/feed errors remain non-zero exits, but retain
   submitted identities and finalize reports first. Bound ACK draining, classify
   missing ACKs as unknown (not failed/unlanded), and never resend during cleanup.
+- Opt-in wallet prewarm follows ADR-086 and wallet_preparer/AGENTS.md. Strict
+  Trigger admission uses only finite local proofs and original ingress time;
+  background repair cannot rescue a cold event. Preserve queue/Active/Pending/
+  submission references and expiry watermarks. Account create/close permissions
+  and durable fund budgets are independent from arbitrage send/simulate flags.
 
 ## Deferred choices
 

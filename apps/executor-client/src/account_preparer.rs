@@ -674,7 +674,7 @@ fn validate_token_account(snapshot: TokenAccountSnapshot, spec: AtaSpec) -> Resu
     Ok(())
 }
 
-fn create_idempotent_instruction(payer: Pubkey, spec: AtaSpec) -> Instruction {
+pub(crate) fn create_idempotent_instruction(payer: Pubkey, spec: AtaSpec) -> Instruction {
     let ids = ProgramIds::default();
     Instruction {
         program_id: ids.associated_token_program,
@@ -690,7 +690,7 @@ fn create_idempotent_instruction(payer: Pubkey, spec: AtaSpec) -> Instruction {
     }
 }
 
-fn close_account_instruction(spec: AtaSpec, destination: Pubkey) -> Instruction {
+pub(crate) fn close_account_instruction(spec: AtaSpec, destination: Pubkey) -> Instruction {
     Instruction {
         program_id: spec.token_program,
         accounts: vec![

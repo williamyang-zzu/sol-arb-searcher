@@ -2,8 +2,21 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
+use crate::wallet_preparer::{WalletLease, WalletReadiness};
 use arb_contracts::{ExecutionTrigger, TriggerId};
 use tokio::sync::{Mutex, Notify};
+
+pub struct ReceivedTrigger {
+    pub trigger: ExecutionTrigger,
+    pub received: std::time::Instant,
+    pub wallet_lease: Option<WalletLease>,
+}
+impl std::ops::Deref for ReceivedTrigger {
+    type Target = ExecutionTrigger;
+    fn deref(&self) -> &Self::Target {
+        &self.trigger
+    }
+}
 
 #[derive(Clone)]
 pub struct TriggerQueue {
@@ -12,7 +25,8 @@ pub struct TriggerQueue {
 
 struct Inner {
     capacity: usize,
-    values: Mutex<VecDeque<ExecutionTrigger>>,
+    values: Mutex<VecDeque<ReceivedTrigger>>,
+    wallet: std::sync::RwLock<Option<WalletReadiness>>,
     revoked: Mutex<VecDeque<TriggerId>>,
     notify: Notify,
 }
@@ -31,14 +45,40 @@ impl TriggerQueue {
             inner: Arc::new(Inner {
                 capacity,
                 values: Mutex::new(VecDeque::with_capacity(capacity)),
+                wallet: std::sync::RwLock::new(None),
                 revoked: Mutex::new(VecDeque::new()),
                 notify: Notify::new(),
             }),
         }
     }
 
+    /// # Panics
+    /// A poisoned local attachment lock fails closed.
+    pub fn set_wallet(&self, wallet: WalletReadiness) {
+        *self
+            .inner
+            .wallet
+            .write()
+            .expect("trigger wallet attachment") = Some(wallet);
+    }
+
     /// Inserts the newest event and returns whether the oldest event was evicted.
     pub async fn push(&self, trigger: ExecutionTrigger) -> bool {
+        self.push_at(trigger, std::time::Instant::now()).await
+    }
+
+    /// # Panics
+    /// A poisoned local attachment lock fails closed.
+    pub async fn push_at(&self, trigger: ExecutionTrigger, received: std::time::Instant) -> bool {
+        let wallet = self
+            .inner
+            .wallet
+            .read()
+            .expect("trigger wallet attachment")
+            .clone();
+        let wallet_lease = wallet
+            .as_ref()
+            .and_then(|wallet| wallet.acquire(&trigger.candidate, received));
         if self.is_revoked(trigger.trigger_id).await {
             return false;
         }
@@ -49,13 +89,21 @@ impl TriggerQueue {
         } else {
             false
         };
-        values.push_back(trigger);
+        values.push_back(ReceivedTrigger {
+            trigger,
+            received,
+            wallet_lease,
+        });
         drop(values);
         self.inner.notify.notify_one();
         evicted
     }
 
     pub async fn pop(&self) -> ExecutionTrigger {
+        self.pop_with_receipt().await.trigger
+    }
+
+    pub async fn pop_with_receipt(&self) -> ReceivedTrigger {
         loop {
             let notified = self.inner.notify.notified();
             if let Some(value) = self.inner.values.lock().await.pop_front() {
@@ -104,7 +152,7 @@ impl TriggerQueue {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use arb_contracts::{
         Address, CandidateKey, CandidateUpdate, ExecutionProfileId, MarketExecutionContext,
         SnapshotRef, TriggerId, TriggerVenue,
@@ -112,7 +160,7 @@ mod tests {
 
     use super::*;
 
-    fn trigger(byte: u8) -> ExecutionTrigger {
+    pub(crate) fn trigger(byte: u8) -> ExecutionTrigger {
         let key = CandidateKey {
             target_mint: Address::new([byte; 32]),
             pump_pool: Address::new([2; 32]),

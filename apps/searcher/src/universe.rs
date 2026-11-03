@@ -256,7 +256,7 @@ fn target_mint_for_pair(pair: &MeteoraPairDirectorySnapshot, wsol: Address) -> O
     }
 }
 
-fn wsol_address() -> Address {
+pub(crate) fn wsol_address() -> Address {
     "So11111111111111111111111111111111111111112"
         .parse()
         .expect("hard-coded WSOL mint must be valid")

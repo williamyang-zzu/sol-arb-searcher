@@ -6,6 +6,34 @@ service CandidateFeed {
   rpc Subscribe(SubscribeRequest) returns (stream CandidateEnvelope);
 }
 
+// Preparation is a separate full-state control plane, never a burst activation.
+service AccountPreparationFeed {
+  rpc Subscribe(PreparationSubscribeRequest) returns (stream PreparationDirectory);
+}
+
+message PreparationSubscribeRequest {
+  uint32 supported_schema_version = 1;
+  uint64 execution_profile_id = 2;
+}
+
+message PreparationDirectory {
+  uint32 schema_version = 1;
+  uint64 execution_profile_id = 2;
+  uint64 stream_epoch = 3;
+  uint64 sequence = 4;
+  bool authoritative = 5;
+  repeated PreparationHint scopes = 6;
+  repeated bytes retained_scope_ids = 7;
+  repeated bytes retained_target_mints = 8;
+}
+
+message PreparationHint {
+  bytes scope_id = 1;
+  bytes target_mint = 2;
+  bytes token_program = 3;
+  bool needs_cashback = 4;
+}
+
 message SubscribeRequest {
   uint32 supported_schema_version = 1;
   uint64 execution_profile_id = 2;

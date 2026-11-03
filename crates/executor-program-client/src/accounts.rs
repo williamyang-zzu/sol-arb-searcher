@@ -8,6 +8,31 @@ use solana_pubkey::Pubkey;
 
 pub const FIXED_ACCOUNT_COUNT: usize = 36;
 
+/// Wallet-side prerequisites, independent of a fully materialized market route.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TraderAccounts {
+    pub user_wsol: Pubkey,
+    pub user_target: Pubkey,
+    pub volume: Pubkey,
+    pub cashback_wsol: Pubkey,
+}
+
+impl TraderAccounts {
+    #[must_use]
+    pub fn derive(trader: Pubkey, mint: Pubkey, token_program: Pubkey, ids: &ProgramIds) -> Self {
+        let volume = pda(
+            &[b"user_volume_accumulator", trader.as_ref()],
+            ids.pump_program,
+        );
+        Self {
+            user_wsol: associated_token_address(trader, ids.wsol_mint, ids.token_program, ids),
+            user_target: associated_token_address(trader, mint, token_program, ids),
+            volume,
+            cashback_wsol: associated_token_address(volume, ids.wsol_mint, ids.token_program, ids),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProgramIds {
     pub executor: Pubkey,

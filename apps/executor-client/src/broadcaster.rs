@@ -393,7 +393,7 @@ impl RpcTransport {
         Ok(signature.to_owned())
     }
 
-    async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
+    pub(crate) async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
         let id = self.request_id.fetch_add(1, Ordering::Relaxed);
         let response = self
             .client
