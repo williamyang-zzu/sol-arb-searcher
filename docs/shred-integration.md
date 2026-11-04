@@ -84,6 +84,12 @@ CPU/RAM and same-host Entry-to-first-send timing. No minimum lead time or profit
 claim follows from synthetic fixtures. First real observation is send-disabled
 shadow; subsequent simulation and real smoke require separate authorization.
 
+For later latency comparisons,use the frozen Yellowstone/prewarm transaction
+pair in [latency-baselines.md](latency-baselines.md). Its72ms detection→submission
+and12ms Sender ACK are local intervals,not target→execution latency or a measured
+Shred lead. Real Entry acceptance must add matched same-run receipt timestamps
+and coverage;this historical pair has no Entry observation.
+
 ## Configuration and operation
 
 All new variables are documented beside their defaults in `.env.example`.

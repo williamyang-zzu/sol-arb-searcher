@@ -1,5 +1,18 @@
 # Current work status
 
+## Latency comparison sample archived — 2026-11-04 (documentation only)
+
+Entry main HEAD `24b57e28d63c616d323d473d3a211fdbfa64007f`,clean worktree.
+At the operator's request,[latency-baselines.md](latency-baselines.md) now retains
+the2026-11-03 first-Burst pair's complete public signatures,slots/indexes,local
+timestamps,72ms detection→submission,12ms submission→ACK and1524ms detection→
+terminal observation. Values were rechecked against the unchanged private
+SQLite and saved reports;source artifact hashes and measurement limits are
+included. ACK is local response-processing time,not chain execution. Raw receipt,
+per-stage slot boundaries and exact chain execution times remain unknown.
+No business code/configuration change,new RPC query,service start,fund operation,
+Rust build/test,commit or push. Documentation/evidence checks only.
+
 ## Executor wallet-prewarm live Smoke — 2026-11-03 (finished; one positive local-wallet path)
 
 Operator now explicitly authorizes a new bounded600s mainnet Smoke,using the
@@ -96,7 +109,8 @@ recorded resolution,submit→ACK12ms. First transaction landed slot464830849,
 index16;first local terminal observation16:25:36.983,or1524ms after detection.
 That1524ms includes collection and is not exact chain execution latency. Raw
 transport receipt/exact chain execution timestamp remain unknown. Full public
-signatures and stage times are retained privately in `latency-report.json`.
+signatures and stage times are retained privately in `latency-report.json` and
+archived as a durable comparison sample in [latency-baselines.md](latency-baselines.md).
 Subsequent two-block read-only lookup via internally loaded MONITOR_RPC_URL
 confirms target index125 and first-Burst index16 (both zero-based);evidence:
 `first-burst-block-index-lookup.json`. No wallet loading/signing/broadcast.

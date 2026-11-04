@@ -198,6 +198,15 @@ operator can investigate a specific attempt. It never stores raw RPC responses,
 transaction bytes, credentials, wallet paths, key material or private ranking
 inputs.
 
+## Latency comparison samples
+
+[Transaction latency baselines](latency-baselines.md) retains the2026-11-03
+Yellowstone/prewarm first-Burst pair,public signatures,slots/indexes and exact
+local stages. Use its measurement definitions for later comparisons. ACK records
+local successful Sender-response processing,not execution;producer timestamps
+survive delayed persistence. Keep terminal-observation delay separate from exact
+chain execution time,and missing raw receipt/boundary measurements unknown.
+
 ## Backup, retention and recovery
 
 `MONITOR_RETENTION_DAYS` defaults to 14. Startup removes expired event detail

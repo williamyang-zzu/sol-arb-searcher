@@ -100,7 +100,8 @@ the **recovered** durable bound. Releasing that hold does not release current
 queue/Active/Pending/use permits or newer in-flight expiry guards. Records with
 no historical bound cannot acquire one retroactively from a new blockhash;
 they remain protected. LegacyUnverified/external ownership still cannot auto-close.
-Real fund-enabled restart/reclamation acceptance remains unrun pending budgets.
+Real fund-enabled restart/reclamation acceptance remains unrun and requires
+separate bounded authorization.
 
 A same-host lock is named from public genesis/signer identity under `/tmp`.
 An unclean process exit can leave it behind. This lock requires the same shared
@@ -129,13 +130,17 @@ acceptance, and unchanged historical reports are not retroactively completed.
 ## Latest acceptance boundary
 
 2026-11-03:final461 native tests pass,3 external Surfpool scenarios remain
-ignored. A fixed10-minute Yellowstone local-build observation completed with
-stable wallet proofs and no wallet batch errors,but all10 Triggers were skipped.
-Post-run the4 target mints have no canonical target ATA. No positive build or
-simulation sample was obtained. No creation/closing/broadcast was authorized.
-See work-status and the private exact-run report;do not treat this as full
-hot-path or funded lifecycle acceptance. The subsequent expiry-recovery guards
-have offline evidence only.
+ignored. The earlier send-disabled observation skipped all10 Triggers and did
+not establish positive construction/simulation;its4 target ATAs were absent.
+A subsequent separately authorized600s live Smoke obtained1 positive local
+wallet-ready Trigger/Burst,930 broadcasts with complete known revert results,
+16 confirmed ATA creations and0 closes. The first pair's signatures,chain
+positions,72ms detection→submission and12ms submission→ACK are archived in
+[latency-baselines.md](latency-baselines.md),with unknown execution-time limits.
+See work-status for exact budgets/costs,reconnect and skipped-tick evidence.
+This is one positive path,not broad coverage,profitability,automatic-close or
+fund-enabled crash/reclamation acceptance. It does not retroactively pass the
+earlier missing-account simulation gate or authorize further sending.
 
 The query-only diagnostic also supports `--check-mints /private/public-mints.json`
 for up to16 public mint strings in an input bounded to8192 bytes. Its query
