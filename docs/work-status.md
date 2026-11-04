@@ -1,5 +1,116 @@
 # Current work status
 
+## Executor wallet-prewarm live Smoke — 2026-11-03 (finished; one positive local-wallet path)
+
+Operator now explicitly authorizes a new bounded600s mainnet Smoke,using the
+previous10-minute envelope with Burst duration changed from60s to20s. Separately
+approved target-ATA rent cap0.2SOL,rolling24h creation cap100,maintenance-fee
+cap0.2SOL;the per-Smoke cap remains20 new targets. Automatic closing is disabled.
+Real Executor launch remains operator-manual;no broadcast/account operation has
+been performed during preparation. This supersedes the earlier budgets-pending
+authorization statement for this run only,not its failed positive-path evidence.
+
+Entry main HEAD `2c1c05e52d4f675578af2daadf861efdd3e60b43`,clean worktree.
+Actual Rust/Cargo1.88.0;all three native Release binaries rebuilt
+`--release --locked --offline --jobs 1`. Business implementation hashes match
+the previous final461-pass matrix;that full matrix was not rerun this round.
+All three pinned IDL hashes match. Formatting and whitespace checks passed.
+No business-code,ABI,Program,dependency,endpoint,fee/amount/concurrency changes.
+Only .env presence checked;public persistent catalog matches the previously
+confirmed signer and preserves15 entries. No conflicting process/service;
+Feed port available;host reports NTP synchronized. No install/deploy/systemd.
+
+Run:`/root/mev/arb-runtime/runs/ys-wallet-live-10m-20261103T081020Z-62c460`.
+Monitor database/socket ready,Searcher Yellowstone selected and Synced,source
+freshness and route readiness stable107.6s at2026-11-03 16:14:09 Shanghai;
+21 route scopes READY at that sample. Exactly one full-account stream opened,
+no explicit429/frame-error observation during preparation. Executor wallet
+readiness/fund lifecycle is still untested for this run until manual launch.
+
+Envelope:Yellowstone/material-event,strict local route and wallet prewarm,
+helius-swqos,best-direction/dynamic0.005–0.25WSOL,CU350000/price300/tip5000,
+20ms spacing,Burst20000ms/max3000 attempts,Smoke600s/max30000 broadcasts/max20
+new targetATAs. Max3000 is unchanged;shorter duration limits actual attempts.
+Shared persistent checkpoint/legacy catalog and a separate persistent v2 wallet
+journal are explicit;no cache deletion or run-local fund journal reset.
+
+Private public-only wrappers use latest Release binaries,show live tee output,
+retain independent Executor/tee/report exit codes,recheck HEAD/source/binary
+hashes and readiness,reject duplicate launches,and export against the exact
+manifest/database with300s collection deadline. Eight isolated fake-process
+wrapper cases passed,including missing budget/readiness/manifest,duplicate
+launch,Executor/tee failure and incomplete report;no real binary/network used.
+Resource sampling and per-Burst timing export prepared. Times are local event
+emission/terminal-observation times;raw transport receipt and exact chain
+execution timestamps are not persisted and must remain unknown. Missing
+observations are not zero. Preparation scripts contain no process-stop action;
+Monitor/Searcher remain running for the operator's launch.
+
+Actual effective window (Asia/Shanghai):16:18:03.542–16:28:03.542,exact600s
+after15.113s wallet startup. Executor exited0 at duration-limit;the Release
+Monitor exact-manifest export and completeness checks exited0. All owned
+processes stopped afterward (Searcher then Monitor at16:30:18);files preserved.
+
+Results and limits:
+-113 detected material events:104 target-not-in-universe rejections,6 strict
+ local-state skips,2 local empty-reserve rejections,1 published/received Trigger,
+ 1 actually started Burst and1 target token. Do not count non-started rows in
+ the bursts table as Burst activations.
+-930 unique broadcasts/all ACK,930 known landed reverts,0 success/expired/unknown.
+ All930 return instruction-2-no-profitable-direction;QuoteIncomplete/other
+ terminal errors0. Terminal/details/financial/index coverage complete,each
+ missing count0. Final authority is `smoke-report.monitor.json`,not Executor's
+ monitor-pending placeholders. Average CU69773 (integer report),range69770–69777.
+ Arbitrage fee0.00474765SOL,actual paid tip0 (reverted),gross WSOL delta0,
+ net after all arbitrage fees-0.00474765SOL. No profitable execution sample.
+-16 confirmed ATA creations,0 closes,no pending control operation. Immutable
+ receipts show rent paid0.02419604SOL and maintenance fees0.00008SOL,separate
+ from arbitrage cost. The conservative per-run creation-start counter reached20;
+ it is not20 confirmed creations. Existing catalog/ownership was retained.
+ No receipt-count or budget reset. Actual fund-enabled creation/reconciliation
+ now has evidence;automatic closing/crash reclamation remains untested.
+-Wallet samples24–40 READY,50 catalog slots,last sample24 batches/501 query
+ admissions,0 RPC errors and0 batch-unavailable logs. Those are samples,not
+ exact whole-run/per-event wire counts. A positive Trigger passed original-
+ ingress local wallet admission;readiness and ingress-to-check both0ms at
+ millisecond resolution.1 later tick was skipped wallet-account-not-ready;
+ no source/capacity skip event was recorded. Cold/expired proofs still fail
+ closed. Raw throughput930/20s≈46.5TPS for the only Burst,not sustained50TPS.
+-One full-account stream transport disconnect at16:23:02.067,reopened
+ 16:23:04.281 (~2.213s);main Yellowstone stream disconnect0. No explicit429 or
+ frame-error logs. The positive Burst occurred after recovery;this is not proof
+ of uninterrupted readiness or all failure modes. Sampled route READY33–60;
+ short invalidation intervals can occur between samples. Background baseline
+ minimum-slot failures persist;executed-event RPC fallback remains0.
+-Monitor ingestion briefly lagged producer timestamps by~76s under Burst load.
+ It drained before final collection;Executor sequence1..3724 andMonitor1..930
+ have no internal gaps,all930 exact manifest entries have complete records.
+ Searcher sampled drop counters0. This is not raw-input losslessness proof.
+ Peak sampled RSS MiB:Monitor17.21,Searcher287.41,Executor16.16.
+
+Only Burst first transaction timing (local process/Monitor observations):
+event detection16:25:35.459,target slot464830847;Trigger publish/receive,
+Burst start,build and first submission16:25:35.531;ACK16:25:35.543.
+Detection→publish72ms,publish→receive/receive→Burst/Burst→submit each0ms at
+recorded resolution,submit→ACK12ms. First transaction landed slot464830849,
+index16;first local terminal observation16:25:36.983,or1524ms after detection.
+That1524ms includes collection and is not exact chain execution latency. Raw
+transport receipt/exact chain execution timestamp remain unknown. Full public
+signatures and stage times are retained privately in `latency-report.json`.
+Subsequent two-block read-only lookup via internally loaded MONITOR_RPC_URL
+confirms target index125 and first-Burst index16 (both zero-based);evidence:
+`first-burst-block-index-lookup.json`. No wallet loading/signing/broadcast.
+
+Evidence:`final-analysis.json`,`latency-report.json`,`smoke-report.monitor.json`,
+exact `smoke-report.broadcasts.json`,logs,`monitor.sqlite3`,resources and
+`stopped.json` in this run. Shared immutable control receipts reside at
+`/root/mev/arb-runtime/state/ata-cache-state.wallet-v2.wallet-operations/`.
+Analysis helpers are run-local;Trigger Debug identity is normalized to the
+SQLite canonical base58 identity. No business-source or runtime-secret change.
+Next:any additional real Smoke or create/close/recovery experiment requires its
+own bounded authorization. One positive path does not establish broad token,
+long-run lifecycle,profitability,or real Shred acceptance.
+
 ## Executor account prewarm — 2026-11-03 (development complete; real positive path NOT accepted)
 
 Operator approved development and explicitly chose read-only acceptance first;
