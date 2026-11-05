@@ -187,3 +187,124 @@ endpoint. For future Shred acceptance, measure matched Entry and Yellowstone
 **local receipt** times within the same run; this historical capture lacks an
 Entry counterpart. Separate predicted/shadow/executed paths and preserve
 Unknown/fallback. This baseline does not authorize another live run or fee change.
+
+## Yellowstone with one-second Bursts — 2026-11-05, Bursts 1–3
+
+Sample IDs: `ys-wallet-prewarm-20261105-burst-1` through `-3`.
+Tested HEAD `ddf831282355bfc447941b12de0e1f8a1056db2c`;same verified business
+implementation as the previous sample,three Release binaries rebuilt with the
+pinned Rust/Cargo1.88.0 andlocked dependencies. Signal/prewarm/SWQoS-only,
+amounts,CU,price,tip andwallet directory capacity remain as above.
+
+Changed envelope:Smoke1200s/max30000 broadcasts;Burst1000ms/max50 attempts;
+shared Searcher/Executor activation max age1000ms;max40 new target ATAs.
+The first manual attempt failed configuration validation before signer/transport
+initialization because activation age exceeded the shorter Burst. It had no
+broadcast/account operation and is excluded. After an explicit age override,
+native parser preflight andowned Searcher restart,the corrected operator launch
+completed the effective12:24:52.002–12:44:52.002 window (Asia/Shanghai).
+No automatic retry orwindow extension occurred.
+
+### Confirmed pairs
+
+Burst1 triggering target:
+
+```text
+5dYim34tpmu9oLtFifPdS17E5y1wXgFnyDD1g7SFquQZfWaCNmw5DUpbL2bg31iAnzma6x9W6AQ3qduqhD2tcYQp
+```
+
+Burst1 first actual submission:
+
+```text
+5Q4bG5BHJ4u8dBFzZDVWcvytgf4mvExQPjM8nYoWdY7G3nJHERQHYwF5FVokKkFQ5xW9fpc7aqMp4ejBVByM9uy8
+```
+
+Burst2 triggering target:
+
+```text
+3dTbXPc2fo3mYAMRF3wv5rSgd67ssAbN1tsHn5vhEha7BCFNbMBjbiA2pDaZRzdDwT2R9RnbrNF4BCvDcr6mXJwK
+```
+
+Burst2 first actual submission:
+
+```text
+33wxRmDhKjsSpupBd3qq5tcenGtRabffPrX3896eXQ7eFvkaDiRLmHGh6ghDcCkHMvkXJpXvNeM2ynpap4N7A84o
+```
+
+Burst3 triggering target:
+
+```text
+NxzFWbRWdXEa9mjMPAoLY5fbeKfcJG8M6dUCY4GUPoufKkGGEQpx1NY5UThXEjRKCLEWhui9owhShLX3KR3hZ8G
+```
+
+Burst3 first actual submission:
+
+```text
+3G2KYMy8uKDB6g2hCtaKeckUtByVLUbBPYYe6SrGCU9AgYzjAJknc49LoNFZFdSwqKhzppz1asTgPby8QjR68Jre
+```
+
+All indexes below are zero-based. All six signature positions were matched by
+subsequent bounded read-only `getBlock/signatures` queries through configured
+`MONITOR_RPC_URL`;no wallet loading/signing orsubmission in that supplement.
+
+| Burst | Target slot / index | First transaction slot / index | Slot gap | Actual broadcasts | Recorded Burst lifetime |
+| --- | --- | --- | ---: | ---: | ---: |
+| 1 | 465569891 / 94 | 465569892 / 236 | 1 | 46 | 973ms |
+| 2 | 465570851 / 400 | 465570853 / 91 | 2 | 46 | 963ms |
+| 3 | 465571830 / 91 | 465571831 / 144 | 1 | 32 | 957ms |
+
+### Local timeline and intervals
+
+All times are on2026-11-05 inAsia/Shanghai. They retain the original event-emission
+and terminal-observation definitions above;0ms is recorded resolution.
+
+| Burst | Detection | Trigger published | Received / Burst started / first build | First submission | ACK | First local terminal observation |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 12:26:26.202 | 12:26:26.231 | 12:26:26.231 | 12:26:26.232 | 12:26:26.238 | 12:26:27.796 |
+| 2 | 12:29:50.443 | 12:29:50.480 | 12:29:50.481 | 12:29:50.481 | 12:29:50.487 | 12:29:51.925 |
+| 3 | 12:33:19.839 | 12:33:19.881 | 12:33:19.882 | 12:33:19.882 | 12:33:19.909 | 12:33:21.674 |
+
+| Burst | Detect → publish | Publish → receive | Receive → Burst | Burst → submit | Detect → submit | Submit → ACK | Detect → local terminal observation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 29ms | 0ms | 0ms | 1ms | 30ms | 6ms | 1594ms |
+| 2 | 37ms | 1ms | 0ms | 0ms | 38ms | 6ms | 1482ms |
+| 3 | 42ms | 1ms | 0ms | 0ms | 43ms | 27ms | 1835ms |
+
+### Scope, completeness and comparison limits
+
+281 Material Events,16 published/received Triggers,3 started Bursts/2 Tokens.
+12 Triggers failed local wallet readiness;1 only refreshed same-target context
+without starting/extending a Burst.124 unique broadcasts/all ACK/all landed
+reverts:92 NoProfitableDirection(Bursts1–2),32 QuoteIncomplete(Burst3),0 other
+terminal errors/success/expired/unknown.14 unsent ticks waited for refreshed
+execution context. Terminal/details/financial/index completeness is100% for the
+exact manifest. Arbitrage fees633020lamports,actual paid tip0,net WSOL delta
+after fees-633020lamports.12 new ATA creates,0 closes;new rent18140680lamports
+andmaintenance fees60000lamports are separate,andprior run receipts are excluded.
+
+Wallet READY samples39–50,0 batch errors;full-account andprimary stream
+disconnects0,explicit429/frame errors0,event RPC fallback0. Background minimum-
+slot errors persisted. Capacity deferrals andcold skips remain relevant;these
+results are not universal token coverage orproof of lossless raw transport.
+
+Do not attribute lower local times orslot gaps solely to a software optimization:
+these are different market events/times,andthe Burst/activation-age envelope
+changed. There isno matched Entry observation. Exact raw receipt,leader receipt
+andchain execution timestamps are still unknown;neither ACK norterminal
+observation is an execution timestamp. Inparticular,the1/2/1 slot gaps do not
+establish a fixed one-slot detection lag plusone-slot sending lag.
+
+Server-only evidence directory:
+
+```text
+/root/mev/arb-runtime/runs/ys-wallet-live-20m-20261105T040823Z-f43958
+```
+
+Canonical pair data:`burst-pair-comparison.json`,SHA-256
+`b90955c98b8fe8c443825c8a81541a1148bc469ba7bebb4eb989f0837837bd50`.
+Also retain `burst-pair-block-index-lookup.json`,`latency-report.json`,exact
+`smoke-report.broadcasts.json`,final `smoke-report.monitor.json`,SQLite/logs,
+resource samples,new control receipts and`stopped.json`. The failed pre-window
+launch remains in `attempts/launch-1-config-rejected/`. All own processes stopped
+at12:46:19 after collection. No Shred acceptance ornew trading authorization
+follows from this record.

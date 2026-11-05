@@ -1,5 +1,141 @@
 # Current work status
 
+## One-second Burst live Smoke — 2026-11-05 (finished; exact results complete)
+
+Final effective window:12:24:52.002–12:44:52.002 Asia/Shanghai,1200s.
+Executor stopped normally with duration-limit/exit0;tee,Release exact-manifest
+export,completeness and latency export all exit0. Own Searcher then Monitor
+stopped at12:46:19 after collection;all artifacts retained in the run below.
+Initial failed configuration launch is archived separately and spent nothing.
+
+Final results:
+-281 Material Events,16 published/received Triggers,3 actually started Bursts,
+ 2 participating Tokens.12 Triggers skipped wallet-prewarm-not-ready;1 updated
+ same-target context without restarting/extending a Burst. Burst broadcasts:
+ 46/46/32;recorded lifetimes973/963/957ms,end reason timeout.14 ticks waited for
+ refreshed execution context (log-classified ContextUnavailable;not broadcasts).
+ No source-freshness orSender-capacity skip event recorded.
+-124 unique broadcasts/all ACK,124 landed reverts,0 success/expired/unknown.
+ NoProfitableDirection92,QuoteIncomplete32,other terminal errors0. Terminal,
+ details,financial andblock-index coverage complete;missing counts all0.
+ AverageCU75274(integer report),range60928–110646. Arbitrage fees633020lamports
+ (0.00063302SOL),actual paid tip0,gross WSOL delta0,net-0.00063302SOL.
+-12 newly confirmed ATA creations,0 closes,0 pending operation. New receipts
+ only:rent18140680lamports(0.01814068SOL),maintenance60000lamports(0.00006SOL).
+ Earlier16 receipts excluded. Session creation-start count12;prior cumulative
+ fee80000 plusnew60000=140000lamports,not reset. Max40 remained an upper bound;
+ wallet directory remained50 total slots. Sampled wallet READY39–50,0 query
+ errors/0 batch-unavailable logs;last42 batches/717 local query admissions.
+ Capacity-deferred66907 is a repeated internal admission counter,not unique
+ Tokens,transactions orRPC calls. Not every cold-ingress cause was reconstructed.
+-One full-account stream opened after the configuration fix,no full-account or
+ primary disconnect/explicit429/frame-error observation through shutdown.
+ Route READY samples43–56. Background minimum-slot failures persist;event RPC
+ fallback0. Monitor sequence groups have0 internal gaps andall124 exact
+ signatures complete;this is not proof of lossless raw ingestion.
+ Peak sampled RSS MiB:Monitor13.85,Searcher123.05,Executor15.27;CPU one-core
+ means1.25%/7.68%/0.31% over1195.5s sampledspan.
+
+Per-Burst first-submission timings: detection→publish29/37/42ms,
+publish→receive0/1/1ms,receive→Burst0/0/0ms,Burst→submit1/0/0ms;
+detection→submit30/38/43ms,submit→ACK6/6/27ms. First local terminal observations
+1594/1482/1835ms after detection;not exact chain execution latency. Target→first
+landed slot gaps1/2/1,confirmed bysix read-only getBlock/signatures matches.
+Full signatures,slot/index pairs andtimestamps are archived in
+[latency-baselines.md](latency-baselines.md). This is3 samples,not proof that
+shortening a Burst caused earlier landing. Raw receipt/exact execution times
+remain unknown;Shred was not enabled or accepted by this run.
+
+Evidence:`final-analysis.json`,`smoke-report.monitor.json`,exact
+`smoke-report.broadcasts.json`,`latency-report.json`,`burst-pair-comparison.json`,
+`burst-pair-block-index-lookup.json`,logs,`monitor.sqlite3`,resources,
+new `account-control-receipts/`,`stopped.json` andthe preservedfailed attempt.
+No business source/ABI/SDK/fee/amount/profit orconcurrency change,secret-file
+inspection,install,deploy,commit orpush. All fresh test/build claims are listed
+below;thefull461-test matrix wasnot rerun. Further live/fund/closure/Shred work
+requires itsown bounded authorization.
+
+Corrected operator launch succeeded at12:24:36 Shanghai;wallet startup took
+15.107s and the effective1200s trading window began12:24:52.002,scheduled to end
+12:44:52.002 or30000 broadcasts,whichever first. Monitor604718,Searcher605605,
+Executor606019. Startup39 ready targets;native config boundary confirmed all
+limits. The earlier configuration rejection below is a failed pre-window
+attempt,not part of the trading window. No automatic restart/window extension.
+
+Initial manual launch at12:14:46 Shanghai failed in ExecutorConfig::from_env:
+activation max age exceeded the new1000ms Burst. The wrapper's prior8 fake-
+process cases did not exercise native cross-field parsing;preparation missed
+this coupled setting. Failure occurred before Monitor client/signer/transport
+initialization:0 Executor events/submissions,no manifest,no wallet journal or
+control-receipt change,no fund operation. Trading window never started.
+Preserved all failed launch logs/statuses/marker and previous configuration at
+`attempts/launch-1-config-rejected/` inside the same run;no report was overwritten
+or failure counted as a successful empty Smoke.
+
+Fix:explicit shared EXECUTOR_MATERIAL_ACTIVATION_MAX_AGE_MS=1000 in public run
+overrides,applied to both Searcher and Executor as required by the handoff.
+Validation remains unchanged;no fee/amount/profit gate relaxation. Only the
+owned Searcher was restarted for this setting;Monitor remains running and
+source/route stability is re-established before the operator retries. Real
+Executor is not automatically restarted. The failed single-launch marker was
+archived only after proving no send/fund work;the same manual path can be used
+once readiness passes again.
+
+Added a run-local config-only Rust helper linked against the current locked
+Release libraries with Rust1.88.0. It invokes both real from_env parsers and
+checks the exact authorized envelope before a launch marker or real process.
+Application-internal dotenv loading only;no signer/wallet read,RPC,account
+worker or scheduler. Old10000ms age is rejected,new1000ms configuration passes.
+9 isolated wrapper cases now pass,including native-preflight failure blocking
+startup. This does not replace native parser evidence or claim a live retry.
+No repository business source,dependency or binary changes were needed.
+At12:21:11 Shanghai,the restarted Searcher is Synced/source-ready with20 warm
+scopes and83.4s stability;native config preflight and frozen source/binary hashes
+pass. `startup-fix-result.json` records the checks. Real Executor remains
+unstarted after the fix;operator may retry the same absolute script path.
+
+Operator authorizes1200s mainnet Smoke using the previous Yellowstone/route+
+wallet-prewarm envelope,changing Burst to1000ms/max50 attempts,and subsequently
+raising the per-Smoke new-target-ATA cap to40. Global broadcast cap remains30000;
+rent0.2SOL/rolling24h starts100/cumulative maintenance-fee cap0.2SOL unchanged.
+Automatic closing remains disabled;the50-slot wallet catalog limit is unchanged.
+No guarantee of40 actual creations or50 sends per Burst;all finite account,
+event/source/blockhash,budget/capacity/deadline protections remain active.
+
+Entry main HEAD `ddf831282355bfc447941b12de0e1f8a1056db2c`,clean worktree.
+Actual Rust/Cargo1.88.0;three Release binaries rebuilt --locked --offline --jobs1.
+Business source hashes match the prior verified real-Smoke implementation;the
+full461-pass matrix was not rerun. All3 pinned IDLs match. No process/service/
+port conflict;NTP synchronized;.env existence only. Public legacy/v2 state
+signer matches,no pending account operation or owner lock. Preserved50 catalog
+records and cumulative80000-lamport maintenance accounting. Only a new monotonic
+authorized session epoch is selected;no journal/cache deletion or cumulative
+budget reset. No business-source/ABI/dependency/fee/amount/concurrency change.
+
+Unique run:`/root/mev/arb-runtime/runs/ys-wallet-live-20m-20261105T040823Z-f43958`.
+User interruptions resumed this same directory;no extra run was created.
+Monitor→Searcher started manually,not systemd/deploy. At12:11:52 Shanghai,
+Synced/source freshness/route readiness stable89.3s,25 scopes READY,one full-account
+stream opened,no disconnect/explicit429/frame-error observation in preparation.
+Real Executor has NOT been started and remains operator-manual.
+
+Public wrappers show live tee output,preserve independent exit statuses,recheck
+HEAD/business/binary hashes and current readiness,reject duplicate launch,and
+export with Release Monitor against this exact database/manifest (300s bound).
+Runtime and reporting use this same run directory;checkpoint and wallet journals
+remain shared. Baseline receipt filenames/public budget counters were saved so
+later reports count only this run's new control receipts,not the prior16.
+Snapshot/resource/per-Burst first-submission timing tools are prepared. Existing
+raw-receipt/exact-execution timestamp limitations remain;do not infer ACK landing.
+
+Validation:all8 isolated fake-process wrapper cases pass,including new1200s/
+1000ms/50-attempt/40-ATA values;no real binary/network used in those tests.
+Shell/Python syntax,formatting and documentation whitespace checks pass. This
+preparation changes only public run scripts and work-status;no wallet/config
+secret read,ATA operation,broadcast,install,commit or push. Next:operator invokes
+this run's `run-executor.sh` once;observe1200s or30000 broadcasts,whichever first,
+then bounded collection,first-pair timing comparison and own-process shutdown.
+
 ## Latency comparison sample archived — 2026-11-04 (documentation only)
 
 Entry main HEAD `24b57e28d63c616d323d473d3a211fdbfa64007f`,clean worktree.

@@ -34,6 +34,12 @@ Cold events are skipped; no account RPC or account operation runs on that path.
 Background blockhash/outcome RPC and an explicitly requested simulation still
 use RPC. Pure local builds do not prove successful on-chain simulation.
 
+Short-Burst configuration must keep `EXECUTOR_MATERIAL_ACTIVATION_MAX_AGE_MS`
+positive and no greater than `EXECUTOR_BURST_DURATION_MS`. Apply it to both
+Searcher and Executor; a 1000ms Burst needs an age at most1000ms rather than the
+10000ms default. Validate the real native parsers before starting fund-capable
+workers; fake-process wrapper tests alone do not cover this cross-field rule.
+
 ## No-fund acceptance settings
 
 Override these independently; do not infer them from signal mode:
@@ -141,6 +147,14 @@ See work-status for exact budgets/costs,reconnect and skipped-tick evidence.
 This is one positive path,not broad coverage,profitability,automatic-close or
 fund-enabled crash/reclamation acceptance. It does not retroactively pass the
 earlier missing-account simulation gate or authorize further sending.
+
+2026-11-05:separately authorized1200s Smoke with1000ms/max50-attempt Bursts and
+max40 new ATAs completed:3 Bursts/2 Tokens,124 ACKed landed reverts,all outcome/
+detail/financial/index records complete,12 new ATA creations,0 closes. First
+detection→submission30/38/43ms,ACK6/6/27ms,target→first landed slot gaps1/2/1.
+See the same baseline document and work-status for failed-start correction,
+costs,cold skips and limits. This broadens samples without establishing successful
+simulation,profitability,automatic closing or crash-reclamation acceptance.
 
 The query-only diagnostic also supports `--check-mints /private/public-mints.json`
 for up to16 public mint strings in an input bounded to8192 bytes. Its query
