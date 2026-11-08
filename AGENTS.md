@@ -124,6 +124,23 @@ creating it.
 
 ## Documentation discipline
 
+- Every new variable in `.env.example` must have its own adjacent, precise
+  comments added in the same change. Group headings or links alone are not
+  sufficient. Describe:
+  - Which process consumes it, its purpose and the behavior it controls.
+  - Its type, units and accepted values or operational bounds, as applicable.
+  - The actual code default and unset/empty behavior. Distinguish illustrative
+    example values from runtime defaults; explicitly say when no default exists.
+  - Whether it is required, optional or required only under named conditions,
+    including modes or feature flags that enable it or cause it to be ignored.
+  - Related variable names and exact coordination requirements: matching
+    addresses/paths across processes, prerequisites, mutual exclusions, fallback
+    precedence and cross-field constraints, as applicable.
+  - Any direct sending, account-operation or spending effect, and which separate
+    permissions/acknowledgements are required, where applicable.
+  Verify comments against current configuration parsing and use sites. Update
+  existing comments whenever those semantics change; never infer a default or
+  requirement solely from an older document. Use placeholders for secrets.
 - Update `executor-version.lock` and the vendored IDL together.
 - Update `protocol-versions.lock` and the vendored protocol IDLs together.
 - Record durable architectural decisions in `docs/architecture-decisions.md`,
