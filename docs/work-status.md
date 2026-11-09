@@ -1,5 +1,124 @@
 # Current work status
 
+## Native LocalShred proxy preparation — 2026-11-09 (build passed; manual startup pending)
+
+Operator authorizes the staged native build preparation; no Docker, live
+Executor, account operation or transaction. Searcher HEAD remains f66d2e6 with
+the eight known uncommitted diagnostic/documentation files from the entry below.
+Proxy checkout remains at 40a789cc0dbcf27a22b29f8cb5fcf873a0e29c9b.
+
+Installed the nine missing native build packages and their dependencies: 26 new
+packages, zero upgrades/removals. Existing packages were not reinstalled and
+service restarts were deferred. Installed the proxy-selected Rust/Cargo 1.97.1
+and its declared components. Rustup also self-updated 1.29.2→1.29.3 and implicitly
+set a global default where none existed; restored `rustup default none` immediately.
+Actual project selections rechecked: Searcher Rust/Cargo 1.88.0, proxy 1.97.1;
+global default is again absent. No repository toolchain or lockfile change.
+
+Upstream checksum-pinned solana-ledger 4.3.0 fetch/patch completed. Single-job
+`cargo build --release --locked --bin localshred-lite-proxy` passed in 26m41s.
+Native Linux x86_64 binary reports `localshred-lite-proxy 0.3.0`; actual help
+includes `--grpc-service-port`, `--src-bind-port` and `--dest-ip-ports`, and
+documents API_KEY environment support. Version/help ran with proxy-specific
+environment removed; they did not start a listener or heartbeat. Dynamic library
+resolution passes. Proxy source tree stays clean and its initial lock/toolchain/
+fetch-script/patch hashes match. Binary SHA-256:
+`04db84b4bbac65ae6206c25f10b4efaf24976bb3d1cd279b112e9085acab2f86`.
+This is a native build pass, not live provider acceptance. Evidence directory:
+`/tmp/localshred-native-build-20261109/` (package plan/install, rustup, ledger and
+build logs; initial public source hashes).
+
+Also reran all three application Release builds with the project-selected
+Rust/Cargo 1.88.0 using `--locked --offline --jobs 1`; all pass (cached build,
+not a fresh dependency compilation). Log: `apps-release-build.log`. No new Rust
+business change or repeated full test matrix in this native setup stage.
+
+Read-only host checks: NTP synchronized, no matching app/proxy process or listener
+on candidate TCP 50052 / UDP 20000 / Feed 50171. UFW inactive; nftables ruleset
+empty and iptables INPUT/OUTPUT policies ACCEPT. Original Entry service binds
+all IPv4 interfaces. Operator separately authorized the dedicated port rules:
+runtime-only nftables table `inet localshred_lite_guard` now drops non-loopback
+TCP 50052 and permits UDP 20000 only from loopback or the documented provider
+IPv4 senders 45.154.33.229/45.154.33.129. Syntax check and rule readback pass;
+no SSH/default-policy/unrelated-port/persistence change. Evidence includes
+`localshred-guard.nft` and `firewall-applied.json`. External ingress has not been
+probed, so rule installation is not proof of provider UDP delivery. Rules must
+be checked again after reboot or another firewall manager changes them.
+
+Operator confirms the API key can be obtained and will be entered privately
+later; no secret file or process environment read. Proxy is not started. Real
+wire, prediction parity, lead time, disconnect/resource gates remain open; build
+preparation is not a Shred Smoke pass.
+
+Installed the private-input native launch wrapper in the unique directory
+`/root/mev/arb-runtime/localshred/native-20261109T091327Z-twnck1yx/`.
+Operator command: `bash` followed by that directory's `run-proxy.sh`. It verifies
+the pinned source and frozen binary/lock hashes, exact guard rules and port
+availability before hidden key input. Clears inherited proxy/discovery/metrics
+settings without reading their values; uses the documented AMS upstream,
+IPv4 UDP 20000, Entry TCP 50052 and compatibility UDP destination
+127.0.0.1:8001. API_KEY is only supplied privately in the child environment;
+no secret file, argument, history entry or key supplied to Codex. Logs append
+to the private run's `proxy.log`; manual foreground output remains visible.
+There is no automatic proxy, Searcher or Executor startup.
+
+Bash syntax passes. Six isolated network-preflight
+cases pass: ready, each of the three port conflicts, altered guard rules, and
+counter-only changes. These tests use fake socket listings and read the real
+dedicated nft table; they do not start the proxy or request a key. Evidence:
+`proxy-preflight-tests.json`. Two additional full-launcher preflight cases run
+against the actual frozen artifact: EOF and empty key both reject before proxy
+execution, with explicit messages (`launcher-no-key-tests.json`). Native
+provenance/CLI/dependencies are checked; no actual key was entered and no
+upstream authentication, UDP or Entry observation has run. `.env.example` now
+uses illustrative local port 50052 and precise existing-variable comments, to
+avoid confusing it with upstream control port 9999; no configuration semantics
+or actual .env change.
+
+Next: operator manually starts the native wrapper and privately enters the key;
+then verify heartbeat, UDP counters and actual Entry batches before bounded
+Monitor→Searcher `shred-shadow` observation. Keep Executor absent. Real wire/
+coverage, prediction parity, matched local receipt lead, reconnect and resource
+acceptance remain open. No account operation, mainnet send, deploy, commit/push.
+
+## Shred prediction queue diagnostics — 2026-11-08 (offline verified)
+
+Entry main HEADf66d2e6,clean worktree. Operator authorized filling the audited
+prediction-command admission diagnostic gap;no proxy startup orfund action.
+Searcher now uses a nonblocking `ShredHandle::try_predict` entry point. Full and
+closed command lanes increment existing Monitor v5 `queue_dropped` once per
+rejected command,andlog only `queue_stage=prediction-command` plus
+`queue_failure=full/closed`. No raw intent/signature/pool orprovider error is
+logged. No waiting,retry,replay,authoritative reset orcache invalidation is
+introduced. Healthy admission preserves the original event;later independent
+events may enter after capacity recovers.
+
+Three new Rust regressions cover full/recovered,closed andhealthy admission,
+including exact counter/log labels andidentity redaction. The existing real
+Entry→RPC-cohort→prediction loopback now uses this same nonblocking entry point.
+Documented aggregate counter scope:decoded intent,prediction-command andsignal
+delivery;raw Entry loss still requires transport logs andcannot be inferred
+from a zero aggregate. No new variable,dependency,wire schema,RPC query,strategy,
+source-freshness,account readiness,fee orProgram change. `.env.example` only
+clarifies the existing queue capacity comment;ADR-077 has a dated clarification.
+
+Actual Rust/Cargo1.88.0;fmt andstrict workspace/all-target Clippy pass. Locked
+offline Searcher regression247 passed (205 library,18 binary,24 integration),
+shared contracts19 passed. Full workspace/Monitor pressure/Executor suites and
+external Surfpool scenarios were not rerun for this diagnostic-only change.
+Fresh locked offline Release builds of Searcher,Executor Client andMonitor pass.
+Evidence:`/tmp/shred-command-diagnostics-20261108/` contains fmt/Clippy/test/build
+logs andverification hashes.
+
+Read-only proxy check:`/root/mev/shredstream-proxy` isclean at the reviewed pin
+40a789cc0dbcf27a22b29f8cb5fcf873a0e29c9b;its own toolchain specifies1.97.1.
+Proxy checkout/configuration was not modified;no toolchain/packages installed,
+secret configuration inspected,proxy/production process started,firewall changed,
+account operation,broadcast,commit orpush. Real Entry wire/coverage,prediction
+parity,lead time,reconnect andresource acceptance remain open. Next:separately
+authorize missing native build prerequisites andproxy startup,then bounded
+send-disabled shadow observation before any simulation/live-send gate.
+
 ## One-second Burst live Smoke — 2026-11-05 (finished; exact results complete)
 
 Final effective window:12:24:52.002–12:44:52.002 Asia/Shanghai,1200s.

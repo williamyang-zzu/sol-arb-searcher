@@ -1058,7 +1058,7 @@ async fn main() -> Result<()> {
                     && registry.universe().target_for_pool(intent.intent.pool()).is_some_and(|mint| registry.universe().entry(mint).is_some_and(|e| !e.meteora_pairs.is_empty()))
                 {
                     intent.source_epoch = source_connection_id;
-                    let _ = shred.commands.try_send(sol_arb_searcher::shred::runtime::StateCommand::Predict(intent));
+                    shred.try_predict(intent);
                 }
             }
             Some((signal_epoch, signal)) = shred.signals.recv(), if shred_enabled => {

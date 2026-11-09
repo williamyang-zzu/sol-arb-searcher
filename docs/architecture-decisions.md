@@ -2050,6 +2050,13 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 - Acceptance distinguishes local generated-wire/loopback regressions from
   actual proxy compatibility, full-protocol replay, real lead time, coverage and
   resource profiling on the server. No local fixture establishes those claims.
+- Diagnostic clarification (2026-11-08): prediction-command queue admission must
+  count rejected full/closed sends in existing Monitor v5 `queue_dropped` and
+  emit a sanitized stage/failure label. Never wait, retry or replay that event,
+  expose its identity in diagnostics, or reset authoritative state for this
+  failure. Aggregate counts cover decoded intents, prediction commands and
+  predicted signals; raw Entry transport loss remains separately logged. No
+  wire, strategy, freshness, dependency or proxy change follows from this fix.
 
 ## ADR-078: Explicit extended Smoke submission-count ceiling
 

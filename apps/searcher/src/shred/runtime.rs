@@ -79,6 +79,22 @@ pub struct ShredHandle {
 }
 
 impl ShredHandle {
+    /// Admit prediction work without waiting on the authoritative ingestion lane.
+    /// A rejected command is counted once and never retried for this event.
+    pub fn try_predict(&self, event: IntentEvent) {
+        let reason = match self.commands.try_send(StateCommand::Predict(event)) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(_)) => "full",
+            Err(mpsc::error::TrySendError::Closed(_)) => "closed",
+        };
+        self.stats.queue_dropped.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            queue_stage = "prediction-command",
+            queue_failure = reason,
+            "shred prediction command dropped; executed-event path remains available"
+        );
+    }
+
     /// No awaited delivery on the account lane. Lost invalidation discards the
     /// prediction cache rather than silently retaining known outdated state.
     pub fn invalidate_if_tracked(&self, address: Address) {
@@ -563,6 +579,121 @@ pub fn predict_signal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prediction_handle() -> (ShredHandle, mpsc::Receiver<StateCommand>) {
+        let (_, tracked) = watch::channel(BTreeSet::new());
+        let (commands, receiver) = mpsc::channel(1);
+        let (_, intents) = mpsc::channel(1);
+        let (_, signals) = mpsc::channel(1);
+        (
+            ShredHandle {
+                tracked,
+                invalidate_all: Arc::new(AtomicBool::new(false)),
+                stats: Arc::new(ShredStats::default()),
+                intents,
+                commands,
+                signals,
+            },
+            receiver,
+        )
+    }
+
+    fn prediction_event(signature: &str) -> IntentEvent {
+        use arb_protocol_adapters::{impact::PUMP_SELL, pump};
+        let mut data = PUMP_SELL.to_vec();
+        data.extend_from_slice(&100_u64.to_le_bytes());
+        data.extend_from_slice(&1_u64.to_le_bytes());
+        IntentEvent {
+            source_epoch: 1,
+            slot: 100,
+            signature: signature.to_owned(),
+            instruction_index: 0,
+            received_at: Instant::now(),
+            received_at_unix_ms: 1,
+            intent: SwapIntent::decode(
+                pump::program_id(),
+                (1..=21).map(|byte| Address::new([byte; 32])).collect(),
+                &data,
+            )
+            .unwrap(),
+        }
+    }
+
+    struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_logs(operation: impl FnOnce()) -> String {
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = Arc::clone(&buffer);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || LogWriter(Arc::clone(&output)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, operation);
+        let bytes = buffer.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn full_prediction_lane_counts_and_logs_drop_without_replaying_it_after_recovery() {
+        let (handle, mut receiver) = prediction_handle();
+        handle.commands.try_send(StateCommand::Reset).unwrap();
+        let logs =
+            capture_logs(|| handle.try_predict(prediction_event("dropped-private-identity")));
+        assert_eq!(handle.stats.snapshot().queue_dropped, 1);
+        assert!(logs.contains("queue_stage=\"prediction-command\""));
+        assert!(logs.contains("queue_failure=\"full\""));
+        assert!(!logs.contains("dropped-private-identity"));
+        assert!(matches!(receiver.try_recv(), Ok(StateCommand::Reset)));
+        assert!(receiver.try_recv().is_err());
+        assert!(!handle.invalidate_all.load(Ordering::Acquire));
+
+        // Only a later independent event enters the recovered lane.
+        handle.try_predict(prediction_event("later-event"));
+        let StateCommand::Predict(event) = receiver.try_recv().unwrap() else {
+            panic!("expected the later prediction event");
+        };
+        assert_eq!(event.signature, "later-event");
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(handle.stats.snapshot().queue_dropped, 1);
+    }
+
+    #[test]
+    fn closed_prediction_lane_counts_each_rejection_and_logs_only_the_failure_class() {
+        let (handle, receiver) = prediction_handle();
+        drop(receiver);
+        let logs = capture_logs(|| {
+            handle.try_predict(prediction_event("first-private-identity"));
+            handle.try_predict(prediction_event("second-private-identity"));
+        });
+        assert_eq!(handle.stats.snapshot().queue_dropped, 2);
+        assert_eq!(logs.matches("queue_failure=\"closed\"").count(), 2);
+        assert!(!logs.contains("private-identity"));
+        assert!(!handle.invalidate_all.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn available_prediction_lane_preserves_event_and_emits_no_drop_diagnostic() {
+        let (handle, mut receiver) = prediction_handle();
+        let logs = capture_logs(|| handle.try_predict(prediction_event("ready-event")));
+        let StateCommand::Predict(event) = receiver.try_recv().unwrap() else {
+            panic!("expected a prediction command");
+        };
+        assert_eq!(event.signature, "ready-event");
+        assert_eq!(event.source_epoch, 1);
+        assert_eq!(event.slot, 100);
+        assert_eq!(handle.stats.snapshot().queue_dropped, 0);
+        assert!(logs.is_empty());
+    }
 
     #[test]
     fn full_invalidation_lane_discards_cache_without_blocking_authoritative_events() {

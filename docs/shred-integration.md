@@ -98,7 +98,7 @@ No operator `.env` is needed for the offline commands below.
 | Variable | Meaning / usage |
 | --- | --- |
 | `SEARCHER_SIGNAL_MODE` | One of `yellowstone`, `shred-shadow`, `shred-early`. Default remains `yellowstone`. Restart Searcher to switch. Requires `material-event` for shred modes. |
-| `SEARCHER_SHRED_ENTRY_URL` | Existing private proxy Entry gRPC, e.g. `http://127.0.0.1:9999`; **9999 is an example**, use the proxy's configured service port. No API key/query/userinfo here. HTTP for trusted loopback/private networking, HTTPS uses native certificate roots. |
+| `SEARCHER_SHRED_ENTRY_URL` | Existing private proxy Entry gRPC, e.g. `http://127.0.0.1:50052`; **50052 is an example**, match the proxy's explicit service port, not the provider's upstream control port. No runtime default; unset/empty is absent and rejected in shred modes. No API key/query/userinfo here. HTTP for trusted loopback/private networking, HTTPS uses native certificate roots. |
 | `SEARCHER_SHRED_MAX_EVENT_AGE_MS` | Default 1000ms; prediction must reach publication before this age, including Entry queue, ALT/RPC preparation. Does not extend normal activation age or a Burst. |
 | `SEARCHER_SHRED_STATE_MAX_AGE_MS` | Default 2000ms from coherent RPC fetch; baseline must also be strictly before target slot and within shared `SOURCE_FRESHNESS_MAX_LAG_SLOTS`. This is not last-swap age. |
 | `SEARCHER_SHRED_QUEUE_CAPACITY` | Default 32 per bounded lane; not Top-10/Warm Set. Entry size caps at 2 MiB, so raw-lane worst-case buffers scale with this value. Drops do not block Yellowstone. |
@@ -174,7 +174,15 @@ not target block time and not a guaranteed trading lead. Absent matches remain
 unknown. `executed_price_move_bps` preserves the executed counterpart separately
 from the predicted movement. Counters distinguish decoded intents, missing state, unsupported impact,
 non-material estimates and predicted signals. All are advisory, no wallet data.
-The V1 `queue_dropped` counter covers decoded intent/signal delivery. Raw Entry
+The V1 `queue_dropped` counter covers rejected decoded-intent delivery,
+prediction-command admission and predicted-signal delivery (full or closed).
+Prediction-command rejection logs `queue_stage="prediction-command"` and
+`queue_failure="full"` or `"closed"`, without transaction/pool identity or raw
+errors. It increments the aggregate once per rejected command, does not wait,
+retry or replay that event, and does not invalidate authoritative state. A
+later independent event may enter after capacity recovers. Health/universe
+gating is not a queue drop. These are lane-item counts, not a whole-stream
+transaction-loss count. Raw Entry
 queue overflow, idle timeout and reconnect stages are sanitized Searcher logs;
 retain those logs during remote acceptance. A zero counter alone is not proof
 that no upstream/raw Entry message was lost.
@@ -201,6 +209,70 @@ binary and keep its service private; the upstream implementation binds the Entry
 server on all interfaces. Proxy API keys belong in operator-managed secret
 configuration, never command-line examples, this repository, reports or Codex
 context. No automatic provider/network fallback or public endpoint exposure.
+
+## Native proxy preparation (reviewed 2026-11-09)
+
+Build the original proxy in its own checkout, not in this workspace and not
+with this workspace's Rust 1.88.0 override. At the wire pin above, the proxy's
+`rust-toolchain.toml` selects Rust/Cargo 1.97.1 with rustfmt, Clippy and rustc-dev.
+This is the upstream build selection, not an experimentally established minimum
+compiler version. Record the actual versions and preserve the original global
+rustup default. If none was configured, rustup installation can select a default
+implicitly; restore the prior absence and verify both repository selections.
+
+After separately authorized installation of missing native build prerequisites,
+the pinned upstream source build is:
+
+```bash
+cd /root/mev/shredstream-proxy
+git rev-parse HEAD
+git status --short
+rustup show active-toolchain
+rustc --version
+cargo --version
+# Inspect existing vendor state first: this upstream script replaces its target.
+# It fetches solana-ledger 4.3.0, checks its pinned SHA-256 and applies the
+# checkout's recover patch. Do not substitute an unpinned ledger checkout.
+bash scripts/fetch-solana-ledger.sh
+cargo build --release --locked --bin localshred-lite-proxy --jobs 1
+```
+
+The native prerequisites include protobuf-compiler, a C/C++ toolchain, Clang/
+libclang, LLVM, CMake, pkg-config, OpenSSL/udev/zlib/protobuf development headers,
+Perl, curl, patch and Git. Check before installing; the proxy's Dockerfile is a
+dependency reference, not a requirement to use Docker. Do not import its ledger/
+RocksDB build tree into Searcher or update either checkout's lockfile to bypass
+a build failure. Building and running `--version`/`--help` do not establish live
+provider acceptance.
+
+Keep these addresses distinct:
+
+| Proxy option / variable | Role |
+| --- | --- |
+| `--localshred-url` / `LOCALSHRED_URL` | Provider control endpoint shown on the operator dashboard; not the Searcher Entry endpoint. |
+| `--src-bind-port` / `SRC_BIND_PORT` | Inbound UDP shreds; upstream default 20000. `--src-bind-addr` changes this UDP listener only. |
+| `--grpc-service-port` / `GRPC_SERVICE_PORT` | Optional decoded Entry TCP service; no default, so it must be explicitly enabled. Example port 50052 is not an assigned port until checked. |
+| `--dest-ip-ports` / `DEST_IP_PORTS` | UDP forwarding destinations, not Entry subscribers. The original proxy requires a static destination or both dynamic-discovery options, even when Entry service is enabled. |
+
+An illustrative local UDP destination `127.0.0.1:8001` does not make Searcher a
+UDP consumer. Check that it does not point at an unrelated local service before
+using it. Searcher instead connects with `SEARCHER_SHRED_ENTRY_URL` to the chosen
+local Entry TCP port.
+
+The original Entry listener binds `0.0.0.0:<port>` and has no separate bind-address
+or authentication option at this pin. Restrict that TCP port to loopback/trusted
+network **before** starting the original binary; setting Searcher's URL to
+127.0.0.1 or changing `--src-bind-addr` does not restrict the Entry listener.
+Network changes require their own authorization. Inbound UDP restrictions should
+use the provider's current sender list, independently from the control endpoint's
+DNS address. Neither a successful build nor a working heartbeat proves inbound
+UDP delivery or Entry decoding.
+
+Supply `API_KEY` privately in the proxy process environment. This upstream
+program accepts that environment variable but does not load a local dotenv file
+on its own. Never put the value in `--api-key`, shell history, scripts, logs or
+this repository, and never ask the operator to send it to Codex. Native process
+startup and shadow observation remain separate from key preparation and build.
 
 ## References
 

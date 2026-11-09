@@ -387,7 +387,7 @@ async fn entry_to_coherent_rpc_prediction_uses_real_workers_and_deduplicates_rec
         rpc::RpcReconciler,
         shred::{
             config::{ShredConfig, SignalMode},
-            runtime::{spawn, StateCommand},
+            runtime::spawn,
         },
     };
     use tokio::io::AsyncWriteExt;
@@ -453,11 +453,8 @@ async fn entry_to_coherent_rpc_prediction_uses_real_workers_and_deduplicates_rec
         .unwrap()
         .unwrap();
     event.source_epoch = 7;
-    handle
-        .commands
-        .send(StateCommand::Predict(event))
-        .await
-        .unwrap();
+    handle.try_predict(event);
+    assert_eq!(handle.stats.snapshot().queue_dropped, 0);
     let (epoch, signal) = tokio::time::timeout(Duration::from_secs(2), handle.signals.recv())
         .await
         .unwrap()
