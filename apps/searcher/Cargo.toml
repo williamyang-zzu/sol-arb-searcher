@@ -29,6 +29,10 @@ solana-hash.workspace = true
 solana-message.workspace = true
 solana-signature.workspace = true
 solana-transaction.workspace = true
+# Entry wire types only: keep modern SDK objects inside shred::wire.
+entry-wire-transaction = { package = "solana-transaction", version = "=4.3.0", default-features = false, features = ["std", "wincode"] }
+entry-wire-message = { package = "solana-message", version = "=4.6.0", default-features = false, features = ["std", "wincode"] }
+wincode = { version = "=0.6.2", default-features = false, features = ["std"] }
 solana-address-lookup-table-interface.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

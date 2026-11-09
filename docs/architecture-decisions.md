@@ -2366,6 +2366,35 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   dependency pin, strategy, amount, fee, TPS or concurrency change. Real Shred,
   account fund lifecycles and crash-hold release require their own evidence.
 
+## ADR-087: Isolated official Entry wire decoding and native Rust 1.89 baseline
+
+- Status: accepted, 2026-11-09; operator authorizes necessary native toolchain
+  adjustment and staged development/read-only acceptance, not trading.
+- Updates ADR-077's decoder/build portion only. First native shadow observation
+  demonstrated mixed legacy/v0/v1 batches and zero-padded payloads at the pinned
+  proxy. Rejecting these entire batches loses supported legacy/v0 transactions.
+- Use exact official transaction4.3.0/message4.6.0/wincode0.6.2 codecs inside the
+  wire adapter, without ledger/runtime/RocksDB. Decode known v1 completely and
+  skip it. Convert only consumed legacy/v0 bytes to unchanged 2.x business types.
+  Unknown formats, malformed content and budget exhaustion reject atomically;
+  do not guess version lengths, scan for boundaries or emit partial results.
+- Validate all declared content before allowing all-zero trailing padding within
+  the raw limit. Preserve raw2MiB, Entry4096 and transaction4096 caps; retain
+  legacy/v0 1232 bytes, apply official v1 4096 bytes and64KiB sequence allocation
+  limits. One cumulative reader covers each complete transaction.
+- Official dependencies require Rust1.89.0. An isolated dual-SDK probe compiled
+  on that version before updating the project pin and manifest minimum1.89.
+  Preserve the prior global default, the proxy's independent1.97.1 selection,
+  existing business dependency versions, Program ABI and protocol IDLs.
+- Monitor v5 gains optional `shred_counters.wire` JSON counters. Old records
+  without it remain Unknown; existing readers ignore the additive field. No DB
+  rewrite, schema bump or Trigger change. Upgrade all three binaries together.
+  Version counts describe complete accepted batches, before business age/dedup/
+  intent filtering; old `transactions` remains traversed supported transactions.
+- No change to prior-slot baseline proof, authoritative Yellowstone state,
+  business eligibility, fees, amount, rate or Executor behavior. Wire acceptance
+  does not establish prediction parity, real lead or permission for early sends.
+
 ## Decision update rule
 
 When a decision changes, do not silently rewrite its history. Mark the old ADR

@@ -83,11 +83,11 @@ systemctl --version
 Expected repository requirements:
 
 - Git worktree is clean before deployment testing.
-- Use native Rust/Cargo 1.88.0 selected by the checked-in `rust-toolchain.toml`,
+- Use native Rust/Cargo 1.89.0 selected by the checked-in `rust-toolchain.toml`,
   with rustfmt and Clippy. See `docs/build-environment.md`; install missing
   tooling only after authorization.
-- `rust-version = 1.85` remains the manifest's minimum declaration, not the
-  selected toolchain or proof that every locked dependency was tested on 1.85.
+- `rust-version = 1.89` is the manifest's minimum declaration (ADR-087), not the
+  selected toolchain or a substitute for checking actual rustc/Cargo versions.
 - If actual versions differ, resolve rustup/PATH overrides or explicitly review
   the alternative toolchain before treating that build as the pinned baseline.
 - The server uses systemd and provides `timeout`, `install`, `sudo`, `useradd`,

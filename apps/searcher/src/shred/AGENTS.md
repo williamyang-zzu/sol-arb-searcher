@@ -4,6 +4,10 @@ Read `docs/shred-integration.md` and `docs/work-status.md` before changing this
 module. The default signal source remains Yellowstone. Shadow is a comparison
 mode, not permission to send; prediction cannot become an executed observation.
 
+- Modern official wire SDK types stay inside `wire.rs`; only validated original
+  legacy/v0 bytes cross into the existing business SDK. Known v1 is decoded and
+  skipped; no v1 business support. Validate all declared content before accepting
+  bounded zero padding; never trim zeros or publish partial rejected batches.
 - Pin the proxy protobuf and Entry serialization together. Unknown versions,
   missing ALT entries and truncated accounts are Unknown, never guessed.
 - Keep UDP/FEC, wallet/signing and cross-pool profit search out of this module.
@@ -18,3 +22,8 @@ mode, not permission to send; prediction cannot become an executed observation.
   reset the authoritative Replay cursor or block executed fallback.
 - Test via loopback/generated fixtures without reading operator configuration.
 - Real proxy compatibility and latency remain explicit remote acceptance gates.
+
+- Monitor v5 wire diagnostics are an optional extension. Missing historical wire
+  counters are Unknown, not zero. Count versions only for wholly accepted batches
+  before business filtering; preserve the old traversed-transactions semantics.
+  Real wire acceptance does not close prediction, queue-loss or lead-time gates.

@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -111,6 +111,7 @@ impl ShredHandle {
 
 #[derive(Default)]
 pub struct ShredStats {
+    wire: Mutex<arb_contracts::monitor::ShredWireCounters>,
     entry_batches: AtomicU64,
     decode_rejected: AtomicU64,
     transactions: AtomicU64,
@@ -125,6 +126,7 @@ impl ShredStats {
     #[must_use]
     pub fn snapshot(&self) -> arb_contracts::monitor::ShredCounters {
         arb_contracts::monitor::ShredCounters {
+            wire: self.wire.lock().ok().map(|wire| wire.clone()),
             entry_batches: self.entry_batches.load(Ordering::Relaxed),
             decode_rejected: self.decode_rejected.load(Ordering::Relaxed),
             transactions: self.transactions.load(Ordering::Relaxed),
@@ -198,10 +200,42 @@ async fn parse_loop(
         if batch.received_at.elapsed() > max_age {
             continue;
         }
-        let transactions = match wire::decode_entries(&batch.bytes) {
-            Ok(v) => v,
+        let transactions = match wire::decode_batch(&batch.bytes) {
+            Ok(decoded) => {
+                if let Ok(mut totals) = stats.wire.lock() {
+                    let counts = decoded.counters;
+                    totals.decoded_batches = totals
+                        .decoded_batches
+                        .saturating_add(counts.decoded_batches);
+                    totals.legacy_transactions = totals
+                        .legacy_transactions
+                        .saturating_add(counts.legacy_transactions);
+                    totals.v0_transactions = totals
+                        .v0_transactions
+                        .saturating_add(counts.v0_transactions);
+                    totals.v1_transactions = totals
+                        .v1_transactions
+                        .saturating_add(counts.v1_transactions);
+                    totals.skipped_v1_transactions = totals
+                        .skipped_v1_transactions
+                        .saturating_add(counts.skipped_v1_transactions);
+                    totals.padded_batches =
+                        totals.padded_batches.saturating_add(counts.padded_batches);
+                    totals.padding_bytes =
+                        totals.padding_bytes.saturating_add(counts.padding_bytes);
+                }
+                decoded.transactions
+            }
             Err(reason) => {
                 stats.decode_rejected.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut totals) = stats.wire.lock() {
+                    let counter = match reason {
+                        wire::WireError::Budget => &mut totals.rejected_budget,
+                        wire::WireError::Unsupported => &mut totals.rejected_unsupported,
+                        wire::WireError::Malformed => &mut totals.rejected_malformed,
+                    };
+                    *counter = counter.saturating_add(1);
+                }
                 tracing::warn!(?reason, "shred batch rejected");
                 continue;
             }
@@ -693,6 +727,83 @@ mod tests {
         assert_eq!(event.slot, 100);
         assert_eq!(handle.stats.snapshot().queue_dropped, 0);
         assert!(logs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn parsing_commits_wire_counts_before_business_filtering_and_classifies_rejections() {
+        let old = solana_transaction::versioned::VersionedTransaction {
+            signatures: vec![],
+            message: solana_message::VersionedMessage::Legacy(solana_message::Message::default()),
+        };
+        let v1 = wincode::serialize(&entry_wire_transaction::versioned::VersionedTransaction {
+            signatures: vec![],
+            message: entry_wire_message::VersionedMessage::V1(
+                entry_wire_message::v1::Message::default(),
+            ),
+        })
+        .unwrap();
+        let mut mixed = wire::fixture_batch(&[old]);
+        mixed[48..56].copy_from_slice(&2_u64.to_le_bytes());
+        mixed.extend(v1);
+        mixed.extend_from_slice(&[0; 155]);
+        let (sender, entries) = mpsc::channel(4);
+        for bytes in [
+            mixed,
+            vec![0; 8],
+            vec![],
+            vec![0; wire::MAX_ENTRY_BYTES + 1],
+        ] {
+            sender
+                .send(EntryBatch {
+                    slot: 100,
+                    received_at: Instant::now(),
+                    received_at_unix_ms: 10,
+                    bytes,
+                })
+                .await
+                .unwrap();
+        }
+        drop(sender);
+        // Non-target transactions cannot perform account/ALT RPC.
+        let rpc = RpcReconciler::new(
+            "http://127.0.0.1:1".to_owned(),
+            "http://127.0.0.1:1".to_owned(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            crate::config::SnapshotRpcMode::Standard,
+            100,
+        )
+        .unwrap();
+        let (intents, mut receiver) = mpsc::channel(1);
+        let stats = Arc::new(ShredStats::default());
+        parse_loop(
+            entries,
+            intents,
+            rpc,
+            Duration::from_secs(60),
+            Arc::clone(&stats),
+        )
+        .await;
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.entry_batches, 4);
+        assert_eq!(snapshot.decode_rejected, 3);
+        assert_eq!(snapshot.transactions, 1);
+        assert_eq!(snapshot.intents, 0);
+        assert!(receiver.recv().await.is_none());
+        let wire = snapshot.wire.unwrap();
+        assert_eq!(wire.decoded_batches, 1);
+        assert_eq!(wire.legacy_transactions, 1);
+        assert_eq!(wire.v1_transactions, 1);
+        assert_eq!(wire.skipped_v1_transactions, 1);
+        assert_eq!(wire.padding_bytes, 155);
+        assert_eq!(
+            (
+                wire.rejected_budget,
+                wire.rejected_unsupported,
+                wire.rejected_malformed
+            ),
+            (1, 1, 1)
+        );
     }
 
     #[test]

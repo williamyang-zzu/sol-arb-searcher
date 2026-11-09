@@ -7,8 +7,8 @@
 
 | 项目 | 本仓库要求或基线 | 来源及含义 |
 | --- | --- | --- |
-| 宿主 Rust / Cargo | **1.88.0** | 根目录 `rust-toolchain.toml` 固定；包含 rustfmt、Clippy，使用 minimal profile |
-| Rust 最低版本声明 | 1.85 | `Cargo.toml` 的 `rust-version`；不是推荐安装版本，也不表示锁文件已在 1.85 下验收 |
+| 宿主 Rust / Cargo | **1.89.0** | 根目录 `rust-toolchain.toml` 固定；包含 rustfmt、Clippy，使用 minimal profile |
+| Rust 最低版本声明 | 1.89 | `Cargo.toml` 的 `rust-version`；官方 Entry wire 依赖要求至少此版本，实际工具链选择仍由项目 pin 决定 |
 | Rust 依赖 | 提交的锁定版本 | `Cargo.lock`；构建使用 `--locked`，不执行未经审查的 `cargo update` |
 | Node.js / npm | 22.x / 10.x | `package.json` 的 engines 范围；仅 TS/parity/Surfpool 辅助工具需要，未锁定精确补丁版本 |
 | TypeScript / ts-node | 5.9.2 / 10.9.2 | `package.json` 与 `package-lock.json`；使用 `npm ci` 安装锁定依赖 |
@@ -30,19 +30,22 @@ Surfpool。`sqlite3` 命令行只是人工查询的可选工具，Monitor 不依
 
 ```bash
 # 安装指定工具链及检查工具，不修改全局默认 Rust。
-rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
+rustup toolchain install 1.89.0 --profile minimal --component rustfmt --component clippy --no-self-update
 ```
+
+如果原来没有全局默认工具链，rustup 首次安装可能自动设置它；安装后用
+`rustup default none` 恢复原状。已有全局默认时保留原值。
 
 进入本仓库后检查：
 
 ```bash
-# 应显示 1.88.0 工具链；如不一致，先排查覆盖设置。
+# 应显示 1.89.0 工具链；如不一致，先排查覆盖设置。
 rustup show active-toolchain
 rustc --version
 cargo --version
 ```
 
-正常通过 rustup 使用 `cargo`/`rustc` 时，仓库文件会选择 1.88.0；未安装的工具链
+正常通过 rustup 使用 `cargo`/`rustc` 时，仓库文件会选择 1.89.0；未安装的工具链
 或组件可能触发下载。`cargo +版本`、`RUSTUP_TOOLCHAIN` 和 rustup 目录覆盖可以
 优先于此文件，不要只见文件存在便认为实际编译器一定正确。不要打印整个环境；
 依据上述版本输出排查。选择规则见 [rustup 官方文档](https://rust-lang.github.io/rustup/overrides.html)。
@@ -90,7 +93,7 @@ cargo build --release --locked \
 - 此 pin 只控制本仓库的 native Rust 编译，不编译链上 Program。
 - `sol-arb-executor` 自己的宿主 Rust、Anchor、Agave 与 SBF platform-tools 由它的
   `rust-toolchain.toml`、`Anchor.toml` 和 `docs/protocol-versions.md` 说明；SBF 内置
-  rustc 可能不同于宿主 1.88.0。不要把 SBF 工具链设置成 Searcher 的默认编译器。
+  rustc 可能不同于各仓库宿主版本。不要把 SBF 工具链设置成 Searcher 的默认编译器。
 - 普通运行不要求服务器存在 sibling 仓库；受控 Surfpool 场景才需要与
   `executor-version.lock` 匹配的 `.so`。不得因构建 Searcher 顺手升级 Program。
 - LocalShred Lite 代理单独 checkout、单独按其固定提交和工具链构建。本仓库记录
@@ -101,6 +104,8 @@ cargo build --release --locked \
 
 ## 验收证据边界
 
-历史 Mac 验证使用 Rust/Cargo 1.88.0；本次把已有基线固定为仓库配置，不升级编译器。
+历史 Mac 验证使用 Rust/Cargo 1.88.0。ADR-087 为隔离的官方 Entry v1 解码依赖
+将当前 native 构建基线及 manifest 最低声明调整为 1.89.0 / 1.89；这不升级原有
+交易构建 SDK，不改变链上 ABI，也不替代代理独立的 1.97.1 工具链。
 最新实际运行的检查和结果记录于 [工作状态](work-status.md)。Linux 安装、原生
 依赖、Release 构建、systemd 和真实 LocalShred 仍须在目标服务器分别验收。

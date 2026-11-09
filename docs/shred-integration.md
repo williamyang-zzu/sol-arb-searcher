@@ -1,6 +1,7 @@
 # Optional Entry-derived signals
 
-Status: local implementation/acceptance complete; real provider gates OPEN.
+Status: local regressions and pinned native wire repair accepted (2026-11-09);
+full real-provider prediction/lead/recovery gates remain OPEN.
 See `work-status.md` for the exact checkpoint and remaining gates.
 
 ## Decision and boundaries
@@ -23,12 +24,27 @@ RPC: `/shredstream.ShredstreamProxy/SubscribeEntries`; empty request; response
 `uint64 slot = 1`, `bytes entries = 2`. Only this service subset is vendored.
 
 The proxy uses Agave `solana-entry = 4.3.0` and wincode BlockComponent decoding.
-Its nonempty EntryBatch is wire-compatible with the legacy fixed-width-u64 entry
-count followed by Entry records; each has num_hashes, 32-byte hash and transaction
-vector. This project deliberately decodes supported legacy/v0 transactions with
-the pinned SDK, bounded entry/transaction counts and total message bytes. Future
-transaction versions and marker/unknown encodings fail closed, never guessed.
-Do not import the proxy's ledger/RocksDB/UDP/FEC implementation into Searcher.
+Its nonempty EntryBatch uses a fixed-width-u64 Entry count, then records containing
+num_hashes, a 32-byte hash and a fixed-width-u64 transaction count. ADR-087 uses
+isolated official `solana-transaction=4.3.0`, `solana-message=4.6.0` and
+`wincode=0.6.2` types to decode known legacy/v0/v1 transaction boundaries. Only
+legacy/v0 original consumed bytes are strictly deserialized into the unchanged
+2.x business SDK. V1 is structurally decoded, counted and skipped; no v1 Swap
+recognition, prediction or execution is supported. Unknown future formats,
+markers and corrupt transactions reject the whole batch, without partial results.
+
+Limits: raw batch including padding 2 MiB; at most 4096 Entries and 4096 total
+transactions; legacy/v0 1232 bytes, v1 4096 bytes per transaction; each codec
+sequence preallocation at most 64 KiB. A single outer bounded reader is reused
+through each transaction's nested fields. Count limits precede iteration and
+allocation. No ledger/RocksDB/validator/UDP/FEC dependency is imported.
+After every declared record is parsed, only an all-zero remainder within the
+raw batch budget is accepted as padding. Zeros inside fields are never stripped;
+nonzero tails or truncated declared content fail closed.
+
+Native Searcher/Executor/Monitor builds now select Rust 1.89.0, the minimum
+required by these official wire dependencies. The global default and existing
+2.x workspace SDK pins are preserved. The proxy retains its independent build.
 
 ## Signal modes
 
@@ -88,23 +104,37 @@ First native shadow evidence (2026-11-09):transport works at the pinned proxy,
 but real acceptance is **not passed**. Saved bounded Entry samples compared
 offline with the proxy's locked Agave4.3.0/wincode0.6.2 decoder demonstrate:
 
-- Mixed legacy/v0/v1 batches are real. This Searcher's SDK2.2.3 decoder accepts
-  legacy/v0 only;one unsupported transaction currently rejects the whole batch,
+- Mixed legacy/v0/v1 batches are real. The pre-ADR-087 SDK2.2.3 decoder accepted
+  legacy/v0 only;one unsupported transaction rejected the whole batch,
   losing otherwise supported transactions in that batch as well. The manifest's
   wincode0.6.1 requirement is not the resolved proxy dependency version.
 - Valid Entry content can be followed by zero padding in the original deshredded
   payload. Three saved Malformed samples contain155 or28712 trailing zero bytes,
   and the pinned upstream decoder accepts/re-encodes their exact meaningful
-  prefix. Current strict Searcher trailing-byte rejection rejects these too.
+  prefix. The pre-ADR-087 strict trailing-byte check rejected these too.
 
 These are observed compatibility/coverage limits,not proof that every rejected
 batch has the same cause. No production decoder/SDK change was made in this
 observation. Do not infer V1 Swap support,skip unknown boundaries,ignore arbitrary
-tails or raise transaction limits on this evidence alone. A safe repair needs
-bounded regression vectors and an explicit unsupported-transaction policy.
+tails or raise transaction limits on this evidence alone. The repair policy and bounds are specified above; current verification evidence
+belongs in `work-status.md`, separately from this historical observation.
 No material predictions were matched;lead and parity remain Unknown. Exact
 counter boundaries,resources,queue/RPC limits and evidence paths are recorded in
 `work-status.md`;healthy UDP/Entry counts do not close those remaining gates.
+
+Post-repair native observation (ADR-087,2026-11-09):10 effective read-only minutes
+at the same proxy pin, after source synchronization/freshness. The600.02s counter
+sample reports45,536 accepted batches,0 decoder rejection,227,504 legacy+
+399,918v0 preserved,758,340v1 skipped and4,363 padded batches. Nine saved real
+fixtures also match the original official decoder's version/padding counts.
+These are acceptance of the two demonstrated wire defects, not a zero-loss or
+whole-business pass:exact-window raw Entry queue-full137 and intent rejection179
+remain. No material prediction/executed match, so parity/lead remain Unknown;
+controlled recovery, exact ALT/cohort/RPC metrics and early simulation are open.
+The effective window and counter sample differ by0.897s; see `work-status.md`
+for exact evidence boundaries, sources, performance and remaining limitations.
+No Executor, wallet read, ATA operation or send occurred. Native binaries select
+1.89.0; existing2.x business SDK and all Program/protocol pins remain unchanged.
 
 For later latency comparisons,use the frozen Yellowstone/prewarm transaction
 pair in [latency-baselines.md](latency-baselines.md). Its72ms detection→submission
@@ -235,7 +265,7 @@ context. No automatic provider/network fallback or public endpoint exposure.
 ## Native proxy preparation (reviewed 2026-11-09)
 
 Build the original proxy in its own checkout, not in this workspace and not
-with this workspace's Rust 1.88.0 override. At the wire pin above, the proxy's
+with this workspace's Rust 1.89.0 override. At the wire pin above, the proxy's
 `rust-toolchain.toml` selects Rust/Cargo 1.97.1 with rustfmt, Clippy and rustc-dev.
 This is the upstream build selection, not an experimentally established minimum
 compiler version. Record the actual versions and preserve the original global

@@ -1,5 +1,100 @@
 # Current work status
 
+## Entry mixed-version/zero-padding repair — 2026-11-09 (wire PASS; business gates OPEN)
+
+Base HEAD37a3740f69613adb362aca43ef33af33a347106f(main), clean before edits.
+Operator approved the minimal repair, four compatibility/budget additions and
+necessary native Rust adjustment. Changes remain uncommitted; no push.
+
+Implementation and verification:
+-Project selects actual rustc1.89.0(29483883e)/cargo1.89.0(c24e10642), with
+ rustfmt/Clippy. Official wire dependencies require1.89; an isolated dual-SDK
+ probe compiled before changing the pin. Global default restored/preserved as
+ unset; native proxy retains its independent1.97.1 selection.
+-Exact isolated transaction4.3.0/message4.6.0/wincode0.6.2 decode known versions;
+ only original consumed legacy/v0 bytes cross to unchanged2.x business types.
+ V1 is fully structurally decoded, counted and skipped. Unknown formats and
+ malformed content reject atomically. Parse all declared content before bounded
+ all-zero padding; never trim fields or ignore arbitrary tails. Keep raw2MiB,
+ Entry4096/transaction4096, legacy/v0 1232B, v1 4096B and64KiB sequence allocation
+ bounds. All original lock package versions retained,26 additions, no ledger/
+ validator/runtime/RocksDB added. Program/protocol locks and three IDLs unchanged.
+-Optional Monitor v5 `shred_counters.wire` preserves old missing metrics as
+ Unknown; JSON/SQLite tests and live persistence pass. No schema bump or DB
+ rewrite. Existing transactions counter still counts traversed supported txs;
+ new version counts cover complete accepted batches before business filtering.
+-Format and strict workspace Clippy PASS. Full workspace serial regression:
+ **470 passed,0 failed,3 external Surfpool scenarios ignored/not run**. Initial
+ parallel command had one existing Monitor500ms wall-time assertion failure
+ while its4000-attempt stress test ran. Stress itself passed; isolated deadline
+ test passed120ms and unmodified complete serial rerun passed. Initial failure
+ log retained; no threshold changed. All other workspace tests also passed in
+ a separate run. Fresh locked/offline three-binary Release build PASS(5m45s).
+-Nine saved real fixtures all match pinned proxy official version/padding counts:
+ retain137 legacy/v0,skip52v1;155/28712-byte padding cases accepted. New bounded
+ cold-start Release probe128 batches/1.248s:all accepted,607 legacy+930v0,
+2022v1 decoded/skipped. Source/three Release hashes unchanged through observation.
+
+Unique readonly run:
+`/root/mev/arb-runtime/runs/shred-wire-shadow-10m-20261109T152124Z-99218a`.
+Release Monitor826517→Searcher826522; observer826529; manually restarted original
+proxy765228 pin/hash and dedicated firewall guard verified. Explicit shred-shadow/
+Yellowstone/material-event, same64 scopes/512 accounts/64MiB prewarm overrides
+and never-expire READY retention. No Executor/Feed subscriber, wallet read,
+send or ATA creation/closing. Applications load config internally; actual .env
+contents never inspected. No deploy.sh/systemd or live parameter/strategy change.
+
+Effective window **23:24:50.746–23:34:50.948 Asia/Shanghai**,600.2s after Synced/
+source freshness stable>60s. Cold startup excluded; no extension/restart to obtain
+samples. All121 sampled source states Synced/Ready, parser backlog0.
+
+-Counters cover23:24:49.849–23:34:49.869(600.02s),0.897s earlier than effective
+ start, not exact per-event boundaries:45,536 processed/decoded batches,
+ **0 decode rejected** (Budget/Unsupported/Malformed all0);227,504 legacy+
+399,918v0 retained;758,340v1 identified/skipped;4,363 padded batches and
+20,440,740 accepted padding bytes.121,813 supported intents before later gating;
+ Unknown state26,Unknown impact78,non-material1117,material predictions0,
+ queue_dropped179. Different gating stages do not sum to all intents.
+-Exact window logs:raw Entry queue-full137,intent queue rejection179,
+ prediction-command rejection0. No observed main/Entry/prewarm disconnect,
+ visibleHTTP429 or frame/compression error. This is NOT zero-loss acceptance;
+ silent Shred ALT/cohort RPC failures and exact RPC totals remain Unknown.
+-Exact SQLite:114 executed Material Events,101 route-rejected,12 Searcher
+ readiness failures,10 Shred status rows;0 material prediction/confirmation
+ matches. No published Trigger/Burst/submission without a Feed subscriber is
+ not evidence of IPC failure. Lead P50/P95, numerical parity and complete
+ matching coverage remain Unknown, never0.
+-Execution prewarm READY0–44;2 Versions repairs. Sampled preparation attempts987,
+ failures34 all minimum-slot,rate-limited0;local hits0/misses8,event RPC fallback0,
+ scope evictions630,dependency expansions622. These are Yellowstone execution
+ prewarm counts, not Shred historical-cohort hit rates or HTTP call counts.
+ Stable execution prewarm hits were not validated here; no capacity tuning.
+-Proxy40 interval logs:received3,907,081,forward3,907,021,duplicates55,forward
+ failures0,Entry records1,337,466,tx1,391,821,deserialize/FEC errors0. Different
+ record/batch units and boundaries preclude exact transaction coverage/loss
+ claims. UDP forwarding is not transaction broadcast.
+-Peak RSS MiB Monitor9.38/Searcher313.02/proxy1007.71;mean single-core CPU
+1.24%/18.99%/22.46%. Monitor271 whole-run events have0 internal sequence gaps;
+ journal continuity does not prove raw Entry losslessness.
+
+Result: the demonstrated mixed-version/zero-padding compatibility defects are
+accepted at this exact proxy pin and observed bounded load. Full Shred business
+acceptance remains OPEN: no matched material predictions/parity/lead sample,
+queue drops remain, full ALT/cohort cache/RPC metrics and segmented latency are
+unmeasured, controlled recovery and real failure cancellation are untested.
+V1 business recognition/prediction/execution is deliberately outside scope.
+Next:readonly diagnosis of queue waits, supported-intent/cohort coverage; then
+separately authorize shred-early client simulation with ATA creation independently
+disabled. No current authorization for real Executor/ATA/fund actions.
+
+Evidence:run-local `report.md`,`analysis.json`,`monitor.sqlite3`,`monitor-summary.txt`,
+`searcher.log`,`monitor.log`,`resources.jsonl`,`preparation.json`,`window-start.json`,
+`observation-ended.json`,`stopped.json`,`wire-probe/wire-probe.json`, and
+`verification/` logs,fixture hashes/replay,source patch,three Release hashes and
+`verification.json`. Release Monitor summary against the exact DB exited0.
+Own Searcher/Monitor stopped in reverse order at23:34:51.350 Asia/Shanghai;
+user-started original proxy765228 left running. No commit/push or fund action.
+
 ## First native Entry shadow observation — 2026-11-09 (finished; NOT accepted)
 
 Operator manually started the original proxy, then authorized continuation of
@@ -73,10 +168,10 @@ Prediction value parity, P50/P95 lead, complete supported-event matching, exact
 ALT/cohort hit rates and RPC totals, segmented receipt→readiness latency,
 dedup/failure cancellation and controlled recovery remain UNVERIFIED/Unknown,
 not zero. Transport is operational but real Shred acceptance is NOT PASSED.
-Next work:address demonstrated zero-padding compatibility with bounded strict
-regressions;separately review handling of known mixed-v1 batches while preserving
-Unknown for unsupported transactions, the1.88.0 build baseline and ABI. Do not
-upgrade SDK,ignore arbitrary tails or enable early/live sending to pass a test.
+Historical next step was to review padding and mixed-v1 compatibility while
+preserving the1.88.0 baseline. ADR-087 and the newer repair checkpoint above
+supersede that build/decoder restriction with operator-approved isolated official
+wire types and1.89.0. Preserve Unknown, ABI and strict tails; no early/live sends.
 
 Artifacts:run-local `report.md`,`analysis.json`,`monitor-summary.txt`,`resources.jsonl`,
 `monitor.sqlite3`,`searcher.log`,`monitor.log`,`window-start.json`,

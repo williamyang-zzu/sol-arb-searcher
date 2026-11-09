@@ -14,7 +14,7 @@ not replace the ADR history.
 
 For native compiler versions, optional test tools and target-host prerequisites,
 read `build-environment.md` and `rust-toolchain.toml`. The selected Rust/Cargo
-baseline is 1.88.0; the manifest minimum 1.85 is not a toolchain selection.
+baseline is 1.89.0 (ADR-087); the manifest minimum 1.89 is not a toolchain selection.
 
 ## Current production-oriented path
 

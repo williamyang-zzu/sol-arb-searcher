@@ -22,7 +22,7 @@ SQLite database, reports, or socket into the Git checkout.
 ## Build and install
 
 ```bash
-cargo build --release \
+cargo build --release --locked \
   -p sol-arb-monitor \
   -p sol-arb-searcher \
   -p sol-arb-executor-client
@@ -234,3 +234,17 @@ sudo -u solarb sol-arb-monitor summary --since 1h
 Monitor failures must be investigated, but the Monitor is deliberately outside
 the latency-sensitive execution path. A queue saturation alarm is more useful
 than blocking a transaction while waiting for storage.
+
+## Entry wire diagnostics (ADR-087)
+
+Monitor schema v5 status events optionally contain `shred_counters.wire`.
+The existing SQLite `events.shred_counters` JSON column persists it without a
+migration. Missing `wire` in historical records means Unknown, never zero.
+Counters cover accepted batches, legacy/v0/v1 transaction counts, skipped v1,
+padded batches/bytes, and budget/unsupported/malformed batch rejections. Version
+counts are committed only after a whole batch validates, before age/dedup/intent
+filtering; existing `transactions` counts traversed supported transactions and
+is not their coverage denominator. `entry_batches` also includes age-expired
+batches skipped before decoding. Read exact-run rows and compare recorded sample
+boundaries; periodic counters are not exact-window totals. Combine transport and
+queue logs: `queue_dropped=0` cannot prove lossless upstream/raw Entry ingestion.

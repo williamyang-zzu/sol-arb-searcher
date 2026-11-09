@@ -77,9 +77,18 @@ impl ShredstreamProxy for Proxy {
 #[tokio::test]
 async fn actual_grpc_service_path_carries_pinned_entry_bytes() {
     let tx = transaction();
-    let proxy = Proxy {
-        bytes: wire::fixture_batch(std::slice::from_ref(&tx)),
-    };
+    let mut bytes = wire::fixture_batch(std::slice::from_ref(&tx));
+    let v1 = wincode::serialize(&entry_wire_transaction::versioned::VersionedTransaction {
+        signatures: vec![],
+        message: entry_wire_message::VersionedMessage::V1(
+            entry_wire_message::v1::Message::default(),
+        ),
+    })
+    .unwrap();
+    bytes[48..56].copy_from_slice(&2_u64.to_le_bytes());
+    bytes.splice(56..56, v1);
+    bytes.extend_from_slice(&[0; 155]);
+    let proxy = Proxy { bytes };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(
@@ -95,7 +104,10 @@ async fn actual_grpc_service_path_carries_pinned_entry_bytes() {
         .unwrap();
     assert_eq!(batch.slot, 100);
     assert!(batch.received_at_unix_ms > 0);
-    let decoded = wire::decode_entries(&batch.bytes).unwrap();
+    let decoded_batch = wire::decode_batch(&batch.bytes).unwrap();
+    assert_eq!(decoded_batch.counters.skipped_v1_transactions, 1);
+    assert_eq!(decoded_batch.counters.padding_bytes, 155);
+    let decoded = decoded_batch.transactions;
     assert_eq!(decoded, vec![tx]);
     let keys = transaction::resolve_keys(&decoded[0], 100, &[]).unwrap();
     let (index, intent) = transaction::extract(&decoded[0], &keys).unwrap();

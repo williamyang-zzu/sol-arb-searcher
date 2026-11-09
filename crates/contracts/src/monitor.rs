@@ -275,7 +275,24 @@ impl MonitorErrorClass {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShredWireCounters {
+    pub decoded_batches: u64,
+    pub legacy_transactions: u64,
+    pub v0_transactions: u64,
+    pub v1_transactions: u64,
+    pub skipped_v1_transactions: u64,
+    pub padded_batches: u64,
+    pub padding_bytes: u64,
+    pub rejected_budget: u64,
+    pub rejected_unsupported: u64,
+    pub rejected_malformed: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ShredCounters {
+    /// Additive Monitor v5 extension; absence in older records means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<ShredWireCounters>,
     pub entry_batches: u64,
     pub decode_rejected: u64,
     pub transactions: u64,
@@ -565,6 +582,34 @@ pub enum MonitorContractError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_wire_metrics_preserve_old_monitor_v5_unknowns() {
+        let old = serde_json::json!({
+            "entry_batches": 10, "decode_rejected": 2, "transactions": 3,
+            "intents": 1, "unknown_state": 0, "unknown_impact": 0,
+            "non_material": 0, "predicted_material": 0, "queue_dropped": 1
+        });
+        let mut counters: ShredCounters = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(counters.wire, None);
+        assert_eq!(serde_json::to_value(&counters).unwrap(), old);
+        counters.wire = Some(ShredWireCounters {
+            decoded_batches: 8,
+            legacy_transactions: 3,
+            v1_transactions: 7,
+            skipped_v1_transactions: 7,
+            ..Default::default()
+        });
+        let encoded = serde_json::to_vec(&counters).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ShredCounters>(&encoded).unwrap(),
+            counters
+        );
+        // Existing serde consumers ignore additive fields; all original values survive.
+        let mut value = serde_json::from_slice::<serde_json::Value>(&encoded).unwrap();
+        value.as_object_mut().unwrap().remove("wire");
+        assert_eq!(value, old);
+    }
 
     fn event() -> MonitorEvent {
         let mut payload = MonitorEventPayload::new(MonitorStage::SimulationSucceeded);

@@ -971,6 +971,18 @@ mod tests {
         });
         item.payload.shred_lead_ms = Some(-20);
         item.payload.executed_price_move_bps = Some(800);
+        let counters = arb_contracts::monitor::ShredCounters {
+            entry_batches: 12,
+            wire: Some(arb_contracts::monitor::ShredWireCounters {
+                decoded_batches: 10,
+                v1_transactions: 3,
+                skipped_v1_transactions: 3,
+                padding_bytes: 155,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        item.payload.shred_counters = Some(counters.clone());
         assert!(item.validate().is_ok());
         write_batch(
             &mut connection,
@@ -997,6 +1009,13 @@ mod tests {
         );
         assert_eq!(lead, -20);
         assert_eq!(movement, 800);
+        let stored: String = connection
+            .query_row("SELECT shred_counters FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<arb_contracts::monitor::ShredCounters>(&stored).unwrap(),
+            counters
+        );
         let attempts: u64 = connection
             .query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get(0))
             .unwrap();
