@@ -84,6 +84,28 @@ CPU/RAM and same-host Entry-to-first-send timing. No minimum lead time or profit
 claim follows from synthetic fixtures. First real observation is send-disabled
 shadow; subsequent simulation and real smoke require separate authorization.
 
+First native shadow evidence (2026-11-09):transport works at the pinned proxy,
+but real acceptance is **not passed**. Saved bounded Entry samples compared
+offline with the proxy's locked Agave4.3.0/wincode0.6.2 decoder demonstrate:
+
+- Mixed legacy/v0/v1 batches are real. This Searcher's SDK2.2.3 decoder accepts
+  legacy/v0 only;one unsupported transaction currently rejects the whole batch,
+  losing otherwise supported transactions in that batch as well. The manifest's
+  wincode0.6.1 requirement is not the resolved proxy dependency version.
+- Valid Entry content can be followed by zero padding in the original deshredded
+  payload. Three saved Malformed samples contain155 or28712 trailing zero bytes,
+  and the pinned upstream decoder accepts/re-encodes their exact meaningful
+  prefix. Current strict Searcher trailing-byte rejection rejects these too.
+
+These are observed compatibility/coverage limits,not proof that every rejected
+batch has the same cause. No production decoder/SDK change was made in this
+observation. Do not infer V1 Swap support,skip unknown boundaries,ignore arbitrary
+tails or raise transaction limits on this evidence alone. A safe repair needs
+bounded regression vectors and an explicit unsupported-transaction policy.
+No material predictions were matched;lead and parity remain Unknown. Exact
+counter boundaries,resources,queue/RPC limits and evidence paths are recorded in
+`work-status.md`;healthy UDP/Entry counts do not close those remaining gates.
+
 For later latency comparisons,use the frozen Yellowstone/prewarm transaction
 pair in [latency-baselines.md](latency-baselines.md). Its72ms detection→submission
 and12ms Sender ACK are local intervals,not target→execution latency or a measured

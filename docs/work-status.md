@@ -1,5 +1,91 @@
 # Current work status
 
+## First native Entry shadow observation — 2026-11-09 (finished; NOT accepted)
+
+Operator manually started the original proxy, then authorized continuation of
+read-only acceptance. Entry main HEAD d726fba36c7e6ff33275ff9e2dafbc1b22683591,
+clean worktree; all eight earlier diagnostic/documentation files are committed.
+Critical source/lock/three Release hashes match the previously verified artifacts.
+Actual Rust/Cargo1.88.0; reran all three locked offline Release builds (cached,
+pass). Running native proxy PID740332 matches its frozen hash and reviewed pin.
+UDP reception and Entry production advance; dedicated Entry guard remains active.
+
+Unique run: `/root/mev/arb-runtime/runs/shred-shadow-10m-20261109T132845Z-hz1gty55`.
+Monitor741194→Searcher741199 started; observer741457 completed bounded collection
+and reverse shutdown of these two processes at21:41:43.4 Asia/Shanghai. No Executor, Feed subscriber, wallet
+read or fund action. Public overrides select shred-shadow/Yellowstone/material-
+event, local Entry50052/Feed50171, private socket/SQLite and shared checkpoint.
+Retained previous prewarm overrides64 scopes/512 accounts/64MiB, never-expire
+READY scopes; no budget/strategy/fee change. Effective observation:
+21:31:42.811–21:41:43.170 Asia/Shanghai (600.4s, sampling-loop overshoot0.4s),
+after Synced/source-ready stable60s and decoded Entry evidence. Cold start
+excluded. No window restart/extension to obtain prediction samples.
+
+Results and limits:
+-Periodic Shred counter difference covers600.010s,21:31:23.631–21:41:23.641;
+ it is shifted19.180s earlier than the effective window, not exact per-event
+ window counts.29,962 processed batches,27,066 decode rejected(90.33%),8,667
+ traversed transactions,5,199 extracted supported intents; unknown_state0,
+ unknown_impact26,non_material5,predicted_material0,queue_dropped105. Intents
+ are counted before registry/WSOL-intersection gating; these categories do not
+ sum to all intents, and zero unknown_state is not complete cache coverage.
+-Exact effective-window logs:Unsupported26,588,Malformed411,decoded-intent queue
+ rejection105. No raw Entry queue-full or prediction-command rejection log
+ observed. No primary/Entry/prewarm disconnect or visible429/frame-protocol
+ error observed. This does not prove zero raw/upstream loss or exclude unlogged
+ Shred ALT/cohort RPC errors. No controlled outage was injected.
+-Exact SQLite window:169 executed Material Events,38 route-selected,106 route-
+ rejected,12 Searcher account-readiness-failed records,10 Shred status records.
+ No material prediction/confirmation/target-failed pair. No published Trigger,
+ Burst or submission:Executor/Feed subscriber absent, so publication absence is
+ not evidence of IPC failure. Quote/profit/send/ATA tests were not performed.
+-Forty proxy15s interval reports overlapping the window:2,495,663 received,
+2,495,645 successful UDP forwards,17 duplicates,0 forwarding failures;952,794
+ Entry records/983,396 transactions,0 deserialize/FEC-recovery errors reported.
+ These interval boundary samples and concurrently read counters are not an
+ exact loss/transaction-coverage denominator. UDP forwarding is not a trading
+ broadcast; Entry-record counts differ from Searcher's batch count.
+-All121 sampled source states Synced/source-ready. Route READY3–42; sampled
+ prewarm differences:34 local hits,6 misses,0 event RPC fallbacks,1,056 background
+ baseline preparation attempts,77 failures all classified minimum-slot,0 rate-
+ limited. Preparation attempts are not exact HTTP request counts; these are
+ Yellowstone route counters, not Shred ALT/cohort cache metrics.
+-Peak sampled RSS MiB:Monitor9.39,Searcher294.45,proxy881.74;mean one-core CPU
+0.99%/10.04%/13.88%. Log-parser backlog0. Monitor's346 whole-run records have0
+ internal sequence gaps;this does not prove lossless raw ingestion.
+
+Initial findings: high Unsupported rejection and some Malformed rejection.
+Bounded local Entry probe128 messages/5s, at most3 files per observed class;
+offline helper using the proxy's actual Agave4.3.0/wincode0.6.2 accepts all9 saved
+samples. Three Unsupported samples mix legacy/v0 with v1; Searcher2.2.3 SDK
+supports legacy/v0 only and rejects the whole batch. Three Malformed samples
+contain otherwise valid Entry data followed by all-zero padding (155 or28712
+bytes). Current strict decoder rejects that trailing data. No live decoder,
+SDK, queue or protection change; these findings are not a compatibility pass.
+Evidence: `wire-probe/wire-probe.json`, `upstream-wire-check.json`, bounded raw
+public-chain samples; helpers are forensic only, not a second production decoder.
+The proxy's resolved lock uses wincode0.6.2;manifest0.6.1 is a compatible version
+requirement, not the resolved version. Large-limit forensic decoding still fails
+on mixed-v1 samples; simply increasing a packet budget is not a solution.
+No new SDK or production V1 decoder was added.
+
+Prediction value parity, P50/P95 lead, complete supported-event matching, exact
+ALT/cohort hit rates and RPC totals, segmented receipt→readiness latency,
+dedup/failure cancellation and controlled recovery remain UNVERIFIED/Unknown,
+not zero. Transport is operational but real Shred acceptance is NOT PASSED.
+Next work:address demonstrated zero-padding compatibility with bounded strict
+regressions;separately review handling of known mixed-v1 batches while preserving
+Unknown for unsupported transactions, the1.88.0 build baseline and ABI. Do not
+upgrade SDK,ignore arbitrary tails or enable early/live sending to pass a test.
+
+Artifacts:run-local `report.md`,`analysis.json`,`monitor-summary.txt`,`resources.jsonl`,
+`monitor.sqlite3`,`searcher.log`,`monitor.log`,`window-start.json`,
+`observation-ended.json`,`stopped.json`,`public-overrides.json` and `wire-probe/`
+samples/results/helper sources. Release Monitor summary against this exact DB
+exited0. Own Searcher/Monitor stopped;the user-started proxy740332 remains running
+in its separate native run directory. No actual .env/wallet/secret inspection,
+business-code/SDK/strategy change,account operation,send,deploy,commit orpush.
+
 ## Native LocalShred proxy preparation — 2026-11-09 (build passed; manual startup pending)
 
 Operator authorizes the staged native build preparation; no Docker, live
