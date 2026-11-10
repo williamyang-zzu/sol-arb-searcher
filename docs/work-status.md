@@ -1,5 +1,70 @@
 # Current work status
 
+## Shred queue and same-signature diagnosis — 2026-11-10 (diagnosis complete; business gates OPEN)
+
+Base HEAD33896530e28e861463d1c41f2d4c7f6b578e6fe1, clean before work. Bounded
+Searcher-only diagnostics default off; no shared schema/dependency, ABI, strategy,
+queue/cache budget or Executor change. See [diagnostic semantics and evidence](shred-diagnostics.md).
+Changes remain uncommitted; no push. Actual .env/wallet never inspected.
+
+Verification:259 Searcher tests passed,0 failed/ignored; format and strict
+workspace all-target Clippy passed. Three locked offline Release binaries rebuilt
+in42.93s. Full workspace tests NOT rerun this round; prior470 is historical only.
+Critical source/lock and all3 binary hashes unchanged across the observation.
+
+Unique run `/root/mev/arb-runtime/runs/shred-pipeline-shadow-10m-20261110T133935Z-df5b60`.
+Original proxy848851 pinned/hash/firewall verified, manually restarted by user.
+Monitor854724→Searcher854729, no Executor. Explicit shred-shadow/Yellowstone/
+material-event; diagnostic enabled. Runtime confirms queue32/cache512/event1000ms/
+state2000ms, existing64-scope execution prewarm retained. No sends/ATA operations.
+Effective **21:43:02.722–21:53:02.940 Asia/Shanghai**,600.2s;121/121 sampled
+source states Synced/Ready. Cold start excluded; no extension for samples.
+Searcher→Monitor stopped at end; manual proxy left running.
+
+- Periodic counter window21:42:56.865–21:52:56.865 (600s,5.857s earlier than
+  effective start):34433 decoded batches,0 rejected;255636legacy+388857v0,
+  506228v1 decoded/skipped,2905 padded.136918 intents before later gates;
+  Unknown state14/impact4656,non-material930,material predictions1,queue_dropped43.
+- Exact-window logs:raw queue full0,intent queue rejection43,no observed
+  main/Entry/prewarm disconnect,visible429 or frame/compression errors.
+  The former137 raw drops were NOT reproduced; no causal fix/zero-loss claim.
+- SQLite86 executed Material Events/85 signature+slot keys. All85 have Entry
+  ingress witnesses:47v1-skipped,24not-direct-target,7extract-unsupported,
+  5outside-intersection,1incomplete/Unknown,1prediction-observed.
+  Receipt matching85/85 does not mean prediction coverage85/85. Raw Entry local
+  lead P50=14.304ms/P95=37.066ms includes skipped/unsupported transactions.
+- One real prediction+executed match, legacy slot467743083, baseline467743082.
+  Entry→executed ingress9.997ms, cohort refresh0.709→13.695ms,
+  prediction reaches main13.790ms: **usable prediction3.793ms later**, despite
+  Monitor receipt-based shred_lead_ms=9. Predicted movement1819bps vs executed
+  2000bps; identity match is NOT numerical parity. Only1 sample, tolerance and
+  baseline/intervening-state attribution remain unvalidated.
+- Best-effort diagnostic histograms:ALT520 observations mean16.129ms,
+  cohort4111 mean17.821ms; raw wait P95 bucket≤50µs, parser≤5ms,
+  prediction queue≤50ms. New counters lose68275 try-lock attempts; exported
+  traces dropped0,evicted229690/expired932318,timing witnesses missing3620.
+  They are NOT exact RPC totals/conservation equations; loss is diagnostic,
+  not proof of lost Entries. Existing counters/logs are reported separately.
+- Execution prewarm READY8–49,local hits2/misses7,event RPC fallback0;
+  background reads986/failures37(all minimum-slot),rate-limit0. This is distinct
+  from Shred historical cohorts. Proxy40 interval logs:received2874580,
+  forwarded2874555,duplicates25,forward/decode/FEC errors0; boundaries approximate.
+- Peak RSS Monitor9.31/Searcher342.98/proxy911.39MiB; mean CPU as percent of one
+  core1.23/16.87/17.43. Diagnostics recording mean118.75µs per observed batch;
+  no disabled/enabled A/B, incremental overhead Unknown.
+
+Evidence:run/report.md,pipeline-analysis.json,signature-traces.json,
+monitor.sqlite3,searcher.log,monitor.log,resources.jsonl,verification/.
+Next work:reduce diagnostic contention before exact census claims; prioritize
+support-scope coverage assessment and removing event-time cohort waits with
+provable pre-target immutable state. No same-slot/freshness relaxation. Trace
+shows supported-path latency loss, not proof all missing predictions share it.
+Raw burst overflow attribution, numeric parity, reconnect/failure revocation,
+Entry→materialization→Trigger→client readiness and shred-early remain OPEN.
+No Feed subscriber means no published Trigger is not an IPC failure. No live
+Smoke authorized by this diagnostic result; further work must preserve boundaries.
+
+
 ## Entry mixed-version/zero-padding repair — 2026-11-09 (wire PASS; business gates OPEN)
 
 Base HEAD37a3740f69613adb362aca43ef33af33a347106f(main), clean before edits.

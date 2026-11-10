@@ -442,6 +442,7 @@ async fn entry_to_coherent_rpc_prediction_uses_real_workers_and_deduplicates_rec
     )
     .unwrap();
     let config = ShredConfig {
+        diagnostics_enabled: true,
         mode: SignalMode::Early,
         entry_url: Some(entry_url),
         max_age: Duration::from_secs(2),
@@ -486,4 +487,127 @@ async fn entry_to_coherent_rpc_prediction_uses_real_workers_and_deduplicates_rec
     assert_eq!(handle.stats.snapshot().predicted_material, 1);
     server.abort();
     rpc_task.abort();
+}
+
+#[tokio::test]
+async fn slow_alt_rpc_is_measured_once_and_does_not_add_retries_or_legacy_queries() {
+    use sol_arb_searcher::{
+        config::SnapshotRpcMode, rpc::RpcReconciler, shred::diagnostics::Diagnostics,
+    };
+    use tokio::io::AsyncWriteExt;
+    let tx = transaction();
+    let VersionedMessage::Legacy(message) = tx.message.clone() else {
+        unreachable!()
+    };
+    let table = Pubkey::new_from_array([75; 32]);
+    let mut v0 = tx.clone();
+    v0.message = VersionedMessage::V0(v0::Message {
+        header: message.header,
+        account_keys: message.account_keys,
+        recent_blockhash: message.recent_blockhash,
+        instructions: message.instructions,
+        address_table_lookups: vec![v0::MessageAddressTableLookup {
+            account_key: table,
+            writable_indexes: vec![],
+            readonly_indexes: vec![0],
+        }],
+    });
+    for rpc_error in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let input = request(&mut socket).await;
+            assert_eq!(input["method"], "getMultipleAccounts");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let body=if rpc_error {serde_json::json!({"jsonrpc":"2.0","id":input["id"],"error":{"code":-32016,"message":"controlled test error"}})} else {serde_json::json!({"jsonrpc":"2.0","id":input["id"],"result":{"context":{"slot":99},"value":[null]}})}.to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        });
+        let rpc = RpcReconciler::new(
+            url.clone(),
+            url,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            SnapshotRpcMode::Standard,
+            100,
+        )
+        .unwrap();
+        let diagnostic = Diagnostics::new(true);
+        let mut cache = transaction::LookupCache::diagnosed(diagnostic.clone());
+        assert!(cache.resolve(&v0, 100, &rpc).await.is_err());
+        server.await.unwrap();
+        assert!(cache.resolve(&tx, 100, &rpc).await.is_ok());
+        let stats = diagnostic.snapshot().unwrap();
+        assert_eq!(stats["counters"]["alt-rpc-started"], 1);
+        assert_eq!(
+            stats["counters"][if rpc_error {
+                "alt-rpc-error"
+            } else {
+                "alt-rpc-ok"
+            }],
+            1
+        );
+        if !rpc_error {
+            assert_eq!(stats["counters"]["alt-cache-cleared-invalid-resolution"], 1);
+        }
+        assert_eq!(stats["counters"]["alt-table-miss"], 1);
+        assert_eq!(stats["latencies"]["lookup-total"]["count"], 2);
+        assert!(stats["latencies"]["alt-rpc"]["max_us"].as_u64().unwrap() >= 20_000);
+    }
+}
+
+#[derive(Clone)]
+struct BurstProxy;
+#[tonic::async_trait]
+impl ShredstreamProxy for BurstProxy {
+    type SubscribeEntriesStream = ReceiverStream<Result<Entry, Status>>;
+    async fn subscribe_entries(
+        &self,
+        _: Request<SubscribeEntriesRequest>,
+    ) -> Result<Response<Self::SubscribeEntriesStream>, Status> {
+        let (tx, rx) = mpsc::channel(4);
+        for slot in 100..103 {
+            tx.send(Ok(Entry {
+                slot,
+                entries: wire::fixture_batch(&[]),
+            }))
+            .await
+            .unwrap();
+        }
+        tokio::spawn(async move {
+            tx.closed().await;
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+#[tokio::test]
+async fn raw_queue_full_is_counted_without_waiting_or_decoding_dropped_batches() {
+    use sol_arb_searcher::shred::diagnostics::Diagnostics;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(ShredstreamProxyServer::new(BurstProxy))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let (sender, mut receiver) = mpsc::channel(1);
+    let diagnostics = Diagnostics::new(true);
+    let client = tokio::spawn(transport::run_observed(url, sender, diagnostics.clone()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if diagnostics.snapshot().unwrap()["counters"]["raw-queue-full"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.abort();
+    assert_eq!(receiver.try_recv().unwrap().slot, 100);
+    assert!(receiver.try_recv().is_err());
+    let stats = diagnostics.snapshot().unwrap();
+    assert_eq!(stats["counters"]["raw-batch-received"], 3);
+    assert_eq!(stats["counters"]["raw-batch-enqueued"], 1);
+    server.abort();
 }

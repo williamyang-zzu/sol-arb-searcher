@@ -33,6 +33,7 @@ impl SignalMode {
 #[derive(Clone)]
 pub struct ShredConfig {
     pub mode: SignalMode,
+    pub diagnostics_enabled: bool,
     pub entry_url: Option<String>,
     pub max_age: Duration,
     pub state_max_age: Duration,

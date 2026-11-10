@@ -175,6 +175,7 @@ impl SearcherConfig {
             mode: env::var("SEARCHER_SIGNAL_MODE")
                 .unwrap_or_else(|_| "yellowstone".to_owned())
                 .parse()?,
+            diagnostics_enabled: parse("SEARCHER_SHRED_DIAGNOSTICS_ENABLED", "false")?,
             entry_url: optional("SEARCHER_SHRED_ENTRY_URL"),
             max_age: Duration::from_millis(parse("SEARCHER_SHRED_MAX_EVENT_AGE_MS", "1000")?),
             state_max_age: Duration::from_millis(parse("SEARCHER_SHRED_STATE_MAX_AGE_MS", "2000")?),

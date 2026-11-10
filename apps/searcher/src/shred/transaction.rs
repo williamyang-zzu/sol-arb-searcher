@@ -1,4 +1,5 @@
 //! Versioned-message resolution and conservative direct-swap extraction.
+use super::diagnostics::Diagnostics;
 use crate::rpc::RpcReconciler;
 use arb_contracts::Address;
 use arb_protocol_adapters::AccountSnapshot;
@@ -16,9 +17,17 @@ use std::{
 #[derive(Default)]
 pub struct LookupCache {
     tables: BTreeMap<Address, (Instant, AccountSnapshot)>,
+    diagnostics: Diagnostics,
 }
 
 impl LookupCache {
+    #[must_use]
+    pub fn diagnosed(diagnostics: Diagnostics) -> Self {
+        Self {
+            diagnostics,
+            ..Self::default()
+        }
+    }
     /// # Errors
     /// Missing, stale, unactivated or malformed lookup tables are Unknown.
     pub async fn resolve(
@@ -27,11 +36,40 @@ impl LookupCache {
         slot: u64,
         rpc: &RpcReconciler,
     ) -> Result<Vec<Address>, ImpactError> {
+        let _timer = self.diagnostics.timer("lookup-total");
+        let signature = if self.diagnostics.enabled() {
+            transaction.signatures.first().map(ToString::to_string)
+        } else {
+            None
+        };
+        let point = |stage| {
+            if let Some(signature) = &signature {
+                self.diagnostics.point(signature, slot, stage);
+            }
+        };
+        let before = self.tables.len();
         self.tables
             .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(30));
+        self.diagnostics.count_n(
+            "alt-cache-expired",
+            before.saturating_sub(self.tables.len()),
+        );
         if let VersionedMessage::V0(message) = &transaction.message {
             if message.address_table_lookups.len() > 8 {
+                point("lookup-table-budget");
                 return Err(ImpactError::Unsupported);
+            }
+            for lookup in &message.address_table_lookups {
+                self.diagnostics.count(
+                    if self
+                        .tables
+                        .contains_key(&Address::new(lookup.account_key.to_bytes()))
+                    {
+                        "alt-table-hit"
+                    } else {
+                        "alt-table-miss"
+                    },
+                );
             }
             let missing = message
                 .address_table_lookups
@@ -40,18 +78,28 @@ impl LookupCache {
                 .filter(|a| !self.tables.contains_key(a))
                 .collect::<Vec<_>>();
             if !missing.is_empty() {
-                let (_, accounts) = rpc
-                    .accounts(missing, None, None)
-                    .await
-                    .map_err(|_| ImpactError::State)?;
+                self.diagnostics.count("alt-rpc-started");
+                let timer = self.diagnostics.timer("alt-rpc");
+                let response = rpc.accounts(missing, None, None).await;
+                drop(timer);
+                let (_, accounts) = if let Ok(value) = response {
+                    self.diagnostics.count("alt-rpc-ok");
+                    value
+                } else {
+                    self.diagnostics.count("alt-rpc-error");
+                    point("lookup-rpc-error");
+                    return Err(ImpactError::State);
+                };
                 for account in accounts {
                     if account.data.len() > 8_248 {
+                        point("lookup-account-budget");
                         return Err(ImpactError::State);
                     }
                     while self.tables.len() >= 128 {
                         if let Some(key) =
                             self.tables.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| *k)
                         {
+                            self.diagnostics.count("alt-cache-evicted");
                             self.tables.remove(&key);
                         }
                     }
@@ -74,6 +122,9 @@ impl LookupCache {
         };
         let result = resolve_keys(transaction, slot, &tables);
         if result.is_err() {
+            point("lookup-state-invalid");
+            self.diagnostics
+                .count("alt-cache-cleared-invalid-resolution");
             self.tables.clear();
         } // Appended address miss may be retried on a later event.
         result

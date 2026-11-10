@@ -1,5 +1,6 @@
 //! Entry transport: bounded latest-data lane, independent of account ingestion.
 use super::{
+    diagnostics::Diagnostics,
     pb::{shredstream_proxy_client::ShredstreamProxyClient, SubscribeEntriesRequest},
     wire::MAX_ENTRY_BYTES,
 };
@@ -17,12 +18,17 @@ pub struct EntryBatch {
 
 /// Connect to the configured proxy only. Logs never include endpoints/status text.
 pub async fn run(url: String, sender: mpsc::Sender<EntryBatch>) {
+    run_observed(url, sender, Diagnostics::default()).await;
+}
+
+/// Same transport with optional counters, no additional subscription or awaited admission.
+pub async fn run_observed(url: String, sender: mpsc::Sender<EntryBatch>, diagnostics: Diagnostics) {
     let mut backoff = Duration::from_millis(250);
     loop {
         if sender.is_closed() {
             return;
         }
-        let result = receive(&url, &sender).await;
+        let result = receive(&url, &sender, &diagnostics).await;
         if sender.is_closed() {
             return;
         }
@@ -35,6 +41,7 @@ pub async fn run(url: String, sender: mpsc::Sender<EntryBatch>) {
 async fn receive(
     url: &str,
     sender: &mpsc::Sender<EntryBatch>,
+    diagnostics: &Diagnostics,
 ) -> (&'static str, Option<tonic::Code>) {
     let Ok(endpoint) = Endpoint::from_shared(url.to_owned()) else {
         return ("configuration", None);
@@ -73,7 +80,9 @@ async fn receive(
             Ok(Ok(None)) => return ("remote-eof", None),
             Ok(Ok(Some(entry))) => entry,
         };
+        diagnostics.count("raw-batch-received");
         if entry.slot == 0 || entry.entries.len() > MAX_ENTRY_BYTES {
+            diagnostics.count("raw-size-slot-rejected");
             tracing::warn!("shred Entry size/slot rejected");
             continue;
         }
@@ -90,8 +99,11 @@ async fn receive(
         };
         // No awaited send and no backpressure into Yellowstone; stale work is discarded.
         match sender.try_send(batch) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Ok(()) => {
+                diagnostics.count("raw-batch-enqueued");
+            }
+            Err(mpsc::error::TrySendError::Full(batch)) => {
+                diagnostics.raw_drop(batch.slot);
                 tracing::warn!("shred Entry queue full; batch dropped");
             }
             Err(mpsc::error::TrySendError::Closed(_)) => return ("shutdown", None),

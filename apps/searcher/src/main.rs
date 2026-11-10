@@ -1051,21 +1051,31 @@ async fn main() -> Result<()> {
         let mut evaluation_due = false;
         tokio::select! {
             Some(mut intent) = shred.intents.recv(), if shred_enabled => {
-                if registry.health() == RegistryHealth::Synced
-                    && *source_ready_receiver.borrow()
-                    && *connection_epoch_receiver.borrow() == source_connection_id
-                    && stream_freshness.evaluate(config.source_freshness, true, *head_receiver.borrow(), Instant::now()).0.ready
-                    && registry.universe().target_for_pool(intent.intent.pool()).is_some_and(|mint| registry.universe().entry(mint).is_some_and(|e| !e.meteora_pairs.is_empty()))
-                {
-                    intent.source_epoch = source_connection_id;
+                let diagnostic=&shred.stats.diagnostics;
+                diagnostic.since(&intent.signature,intent.slot,"intent-enqueue-attempt","intent-queue-wait");
+                let rejection = if registry.health()!=RegistryHealth::Synced {Some("gate-not-synced")}
+                    else if !*source_ready_receiver.borrow() {Some("gate-source-not-ready")}
+                    else if *connection_epoch_receiver.borrow()!=source_connection_id {Some("gate-epoch")}
+                    else if !stream_freshness.evaluate(config.source_freshness,true,*head_receiver.borrow(),Instant::now()).0.ready {Some("gate-source-stale")}
+                    else if registry.universe().target_for_pool(intent.intent.pool()).is_none_or(|mint| registry.universe().entry(mint).is_none_or(|e| e.meteora_pairs.is_empty())) {Some("gate-outside-intersection")}
+                    else {None};
+                if let Some(reason)=rejection {diagnostic.point(&intent.signature,intent.slot,reason);}
+                else {
+                    diagnostic.point(&intent.signature,intent.slot,"gate-admitted");
+                    intent.source_epoch=source_connection_id;
                     shred.try_predict(intent);
                 }
             }
             Some((signal_epoch, signal)) = shred.signals.recv(), if shred_enabled => {
+                shred.stats.diagnostics.since(&signal.trigger_signature,signal.trigger_slot,"signal-enqueue-attempt","signal-queue-wait");
                 let healthy = registry.health() == RegistryHealth::Synced && *source_ready_receiver.borrow()
                     && *connection_epoch_receiver.borrow() == source_connection_id
                     && stream_freshness.evaluate(config.source_freshness, true, *head_receiver.borrow(), Instant::now()).0.ready;
+                if !healthy {shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"signal-source-gated");}
+                else if signal_epoch!=source_connection_id {shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"signal-epoch-gated");}
+                else if signal.observed_at.elapsed()>config.shred.max_age {shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"signal-expired");}
                 if healthy && signal_epoch == source_connection_id && signal.observed_at.elapsed() <= config.shred.max_age {
+                    shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"prediction-observed");
                     material_runtime.record_prediction(signal.clone());
                     let _ = material_runtime.monitor.try_emit(material_event_monitor_payload(&signal, MonitorStage::ShredPredicted));
                     if config.shred.mode.publishes_predictions() {
@@ -1209,6 +1219,7 @@ async fn main() -> Result<()> {
                                         .saturating_add(1);
                                 }
                                 if let Some(signal) = evaluation.signal.filter(|_|!predicted_already_published) {
+                                    if shred_enabled { shred.stats.diagnostics.material(&signal.trigger_signature,signal.trigger_slot,signal.observed_at); }
                                     material_runtime.diagnostics.detected = material_runtime
                                         .diagnostics
                                         .detected
@@ -2081,6 +2092,7 @@ async fn main() -> Result<()> {
                 warm.diagnostics();
             }
             if shred_enabled {
+                shred.stats.diagnostics.report();
                 let counters = shred.stats.snapshot();
                 tracing::info!(?counters, "shred signal lane diagnostics");
                 let mut payload = MonitorEventPayload::new(MonitorStage::ShredStatus);

@@ -1,6 +1,7 @@
 //! Optional Entry ingestion; predicted evidence is never an executed Swap.
 
 pub mod config;
+pub mod diagnostics;
 pub mod runtime;
 pub mod transaction;
 pub mod transport;

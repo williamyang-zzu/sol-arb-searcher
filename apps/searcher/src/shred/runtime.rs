@@ -1,6 +1,7 @@
 //! Independent bounded parsing/state workers; never block Yellowstone consumption.
 use super::{
     config::ShredConfig,
+    diagnostics::Diagnostics,
     transaction,
     transport::{self, EntryBatch},
     wire,
@@ -82,11 +83,19 @@ impl ShredHandle {
     /// Admit prediction work without waiting on the authoritative ingestion lane.
     /// A rejected command is counted once and never retried for this event.
     pub fn try_predict(&self, event: IntentEvent) {
+        self.stats
+            .diagnostics
+            .point(&event.signature, event.slot, "prediction-enqueue-attempt");
+        let signature = event.signature.clone();
+        let slot = event.slot;
         let reason = match self.commands.try_send(StateCommand::Predict(event)) {
             Ok(()) => return,
             Err(mpsc::error::TrySendError::Full(_)) => "full",
             Err(mpsc::error::TrySendError::Closed(_)) => "closed",
         };
+        self.stats
+            .diagnostics
+            .point(&signature, slot, "prediction-queue-rejected");
         self.stats.queue_dropped.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(
             queue_stage = "prediction-command",
@@ -111,6 +120,7 @@ impl ShredHandle {
 
 #[derive(Default)]
 pub struct ShredStats {
+    pub diagnostics: Diagnostics,
     wire: Mutex<arb_contracts::monitor::ShredWireCounters>,
     entry_batches: AtomicU64,
     decode_rejected: AtomicU64,
@@ -146,7 +156,21 @@ pub fn spawn(config: ShredConfig, rpc: RpcReconciler, policy: MaterialEventPolic
     let (intent_sender, intents) = mpsc::channel(config.queue_capacity);
     let (commands, command_receiver) = mpsc::channel(config.queue_capacity);
     let (signal_sender, signals) = mpsc::channel(config.queue_capacity);
-    let stats = Arc::new(ShredStats::default());
+    let stats = Arc::new(ShredStats {
+        diagnostics: Diagnostics::new(
+            config.diagnostics_enabled && config.mode != super::config::SignalMode::Yellowstone,
+        ),
+        ..ShredStats::default()
+    });
+    if stats.diagnostics.enabled() {
+        tracing::info!(
+            queue_capacity = config.queue_capacity,
+            account_cache_capacity = config.cache_capacity,
+            max_event_age_ms = config.max_age.as_millis(),
+            state_max_age_ms = config.state_max_age.as_millis(),
+            "shred diagnostic runtime limits"
+        );
+    }
     let (tracked_sender, tracked) = watch::channel(BTreeSet::new());
     let invalidate_all = Arc::new(AtomicBool::new(false));
     if let Some(url) = config
@@ -154,7 +178,11 @@ pub fn spawn(config: ShredConfig, rpc: RpcReconciler, policy: MaterialEventPolic
         .clone()
         .filter(|_| config.mode != super::config::SignalMode::Yellowstone)
     {
-        tokio::spawn(transport::run(url, entry_sender));
+        tokio::spawn(transport::run_observed(
+            url,
+            entry_sender,
+            stats.diagnostics.clone(),
+        ));
         tokio::spawn(parse_loop(
             entry_receiver,
             intent_sender,
@@ -185,6 +213,7 @@ pub fn spawn(config: ShredConfig, rpc: RpcReconciler, policy: MaterialEventPolic
     }
 }
 
+#[allow(clippy::too_many_lines)] // Keep diagnostic exits adjacent to the original ordered parser guards.
 async fn parse_loop(
     mut entries: mpsc::Receiver<EntryBatch>,
     sender: mpsc::Sender<IntentEvent>,
@@ -194,14 +223,35 @@ async fn parse_loop(
 ) {
     let mut seen = std::collections::HashSet::new();
     let mut order = VecDeque::new();
-    let mut lookup_cache = transaction::LookupCache::default();
+    let diagnostics = &stats.diagnostics;
+    let mut lookup_cache = transaction::LookupCache::diagnosed(diagnostics.clone());
     while let Some(batch) = entries.recv().await {
+        let _batch_timer = diagnostics.timer("batch-parse-wall");
+        diagnostics.duration("raw-queue-wait", batch.received_at.elapsed());
         stats.entry_batches.fetch_add(1, Ordering::Relaxed);
         if batch.received_at.elapsed() > max_age {
+            diagnostics.count("batch-expired-before-decode");
             continue;
         }
-        let transactions = match wire::decode_batch(&batch.bytes) {
+        let decode_timer = diagnostics.timer("batch-decode");
+        let decoded = wire::decode_observed_batch(&batch.bytes, diagnostics.enabled());
+        drop(decode_timer);
+        let transactions = match decoded {
             Ok(decoded) => {
+                let trace_timer = diagnostics.timer("wire-trace-recording");
+                for observation in &decoded.observations {
+                    if let Some(signature) = observation.signature {
+                        diagnostics.wire(
+                            signature,
+                            batch.slot,
+                            batch.received_at,
+                            observation.version,
+                        );
+                    } else {
+                        diagnostics.count("wire-signature-missing");
+                    }
+                }
+                drop(trace_timer);
                 if let Ok(mut totals) = stats.wire.lock() {
                     let counts = decoded.counters;
                     totals.decoded_batches = totals
@@ -227,6 +277,7 @@ async fn parse_loop(
                 decoded.transactions
             }
             Err(reason) => {
+                diagnostics.count("batch-decode-rejected");
                 stats.decode_rejected.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut totals) = stats.wire.lock() {
                     let counter = match reason {
@@ -240,31 +291,54 @@ async fn parse_loop(
                 continue;
             }
         };
-        for tx in transactions {
+        let mut remaining = transactions.into_iter();
+        while let Some(tx) = remaining.next() {
             stats.transactions.fetch_add(1, Ordering::Relaxed);
             if !transaction::is_direct_target(&tx) {
+                tx_point(diagnostics, &tx, batch.slot, "not-direct-target");
                 continue;
             }
             if batch.received_at.elapsed() > max_age {
+                tx_point(diagnostics, &tx, batch.slot, "parse-expired");
+                if diagnostics.enabled() {
+                    for tx in remaining.by_ref() {
+                        tx_point(diagnostics, &tx, batch.slot, "batch-remainder-expired");
+                    }
+                }
                 break;
             }
             let Some(signature) = tx.signatures.first().map(ToString::to_string) else {
                 continue;
             };
             if seen.contains(&signature) {
+                diagnostics.point(&signature, batch.slot, "intent-duplicate");
                 continue;
             }
-            // Bound lookup latency. A slow lookup cannot strand the Entry lane.
-            let Ok(Ok(keys)) = tokio::time::timeout(
+            diagnostics.point(&signature, batch.slot, "lookup-start");
+            // Same finite wait and cache semantics; instrumentation never retries.
+            let lookup = tokio::time::timeout(
                 max_age.saturating_sub(batch.received_at.elapsed()),
                 lookup_cache.resolve(&tx, batch.slot, &rpc),
             )
-            .await
-            else {
-                continue;
+            .await;
+            let keys = match lookup {
+                Err(_) => {
+                    diagnostics.point(&signature, batch.slot, "lookup-timeout");
+                    continue;
+                }
+                Ok(Err(_)) => {
+                    diagnostics.count("lookup-failed");
+                    continue;
+                }
+                Ok(Ok(keys)) => keys,
             };
-            let Ok((instruction_index, intent)) = transaction::extract(&tx, &keys) else {
-                continue;
+            diagnostics.point(&signature, batch.slot, "lookup-ready");
+            let (instruction_index, intent) = match transaction::extract(&tx, &keys) {
+                Ok(result) => result,
+                Err(error) => {
+                    diagnostics.point(&signature, batch.slot, extract_error(error));
+                    continue;
+                }
             };
             stats.intents.fetch_add(1, Ordering::Relaxed);
             if !seen.insert(signature.clone()) {
@@ -279,17 +353,40 @@ async fn parse_loop(
             let event = IntentEvent {
                 source_epoch: 0,
                 slot: batch.slot,
-                signature,
+                signature: signature.clone(),
                 instruction_index,
                 received_at: batch.received_at,
                 received_at_unix_ms: batch.received_at_unix_ms,
                 intent,
             };
+            diagnostics.point(&signature, batch.slot, "intent-enqueue-attempt");
             if sender.try_send(event).is_err() {
+                diagnostics.point(&signature, batch.slot, "intent-queue-rejected");
                 stats.queue_dropped.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!("shred parsed intent queue full/closed");
             }
         }
+    }
+}
+
+fn tx_point(
+    diagnostics: &Diagnostics,
+    tx: &solana_transaction::versioned::VersionedTransaction,
+    slot: u64,
+    stage: &'static str,
+) {
+    if diagnostics.enabled() {
+        if let Some(signature) = tx.signatures.first() {
+            diagnostics.point(&signature.to_string(), slot, stage);
+        }
+    }
+}
+fn extract_error(error: arb_protocol_adapters::impact::ImpactError) -> &'static str {
+    match error {
+        arb_protocol_adapters::impact::ImpactError::Unsupported => "extract-unsupported",
+        arb_protocol_adapters::impact::ImpactError::State => "extract-state",
+        arb_protocol_adapters::impact::ImpactError::Arithmetic => "extract-arithmetic",
+        arb_protocol_adapters::impact::ImpactError::Coverage => "extract-coverage",
     }
 }
 
@@ -380,14 +477,25 @@ impl StateWorker {
         true
     }
 
+    #[allow(clippy::too_many_lines)] // Preserve state/age guard order while classifying each exit.
     async fn predict(&mut self, event: IntentEvent) {
+        let diagnostics = self.controls.stats.diagnostics.clone();
+        diagnostics.since(
+            &event.signature,
+            event.slot,
+            "prediction-enqueue-attempt",
+            "prediction-queue-wait",
+        );
+        diagnostics.point(&event.signature, event.slot, "prediction-start");
         if event.received_at.elapsed() > self.config.max_age {
+            diagnostics.point(&event.signature, event.slot, "prediction-expired");
             return;
         }
         if event
             .intent
             .quote_budget_below(self.policy.minimum_quote_lamports)
         {
+            diagnostics.point(&event.signature, event.slot, "policy-input-rejected");
             self.controls
                 .stats
                 .non_material
@@ -395,6 +503,7 @@ impl StateWorker {
             return;
         }
         if !self.admit_pool(&event) {
+            diagnostics.point(&event.signature, event.slot, "cohort-cache-budget");
             return;
         }
         let Some(cached) = self.cache.get_mut(&event.intent.pool()) else {
@@ -402,9 +511,19 @@ impl StateWorker {
         };
         cached.touched = Instant::now();
         if cached.dirty || cached.versions.is_empty() {
-            refresh(cached, &self.rpc, &mut self.version, self.config.max_age).await;
+            diagnostics.point(&event.signature, event.slot, "cohort-refresh-start");
+            let outcome = refresh(
+                cached,
+                &self.rpc,
+                &mut self.version,
+                self.config.max_age,
+                &diagnostics,
+            )
+            .await;
+            diagnostics.point(&event.signature, event.slot, outcome);
         }
         if cached.dirty {
+            diagnostics.point(&event.signature, event.slot, "cohort-unavailable");
             self.controls
                 .stats
                 .unknown_state
@@ -412,25 +531,53 @@ impl StateWorker {
             return;
         }
         if event.received_at.elapsed() > self.config.max_age {
+            diagnostics.point(
+                &event.signature,
+                event.slot,
+                "prediction-expired-after-refresh",
+            );
             return;
         }
+        diagnostics.cohorts(
+            &event.signature,
+            event.slot,
+            cached.versions.iter().map(|v| v.slot),
+        );
         let Some(baseline) = cached.versions.iter().rev().find(|cohort| {
             cohort.usable(&event, self.config.state_max_age)
                 && event.slot.saturating_sub(cohort.slot) <= self.config.state_max_lag_slots
         }) else {
+            let reason = if cached.versions.iter().all(|v| v.slot >= event.slot) {
+                "baseline-not-prior"
+            } else if cached
+                .versions
+                .iter()
+                .filter(|v| v.slot < event.slot)
+                .all(|v| v.fetched_at.elapsed() > self.config.state_max_age)
+            {
+                "baseline-fetch-stale"
+            } else {
+                "baseline-slot-lag-or-invalid"
+            };
+            diagnostics.point(&event.signature, event.slot, reason);
             self.controls
                 .stats
                 .unknown_state
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
+        diagnostics.point(&event.signature, event.slot, "estimate-start");
+        let _estimate_timer = diagnostics.timer("impact-estimate");
         match predict_signal(&event, baseline, self.policy, self.config.max_visited_bins) {
             Ok(Some(signal)) => {
+                diagnostics.point(&event.signature, event.slot, "predicted-material");
                 self.controls
                     .stats
                     .predicted_material
                     .fetch_add(1, Ordering::Relaxed);
+                diagnostics.point(&event.signature, event.slot, "signal-enqueue-attempt");
                 if self.output.try_send((event.source_epoch, signal)).is_err() {
+                    diagnostics.point(&event.signature, event.slot, "signal-queue-rejected");
                     self.controls
                         .stats
                         .queue_dropped
@@ -438,12 +585,20 @@ impl StateWorker {
                 }
             }
             Ok(None) => {
+                diagnostics.point(&event.signature, event.slot, "impact-non-material");
                 self.controls
                     .stats
                     .non_material
                     .fetch_add(1, Ordering::Relaxed);
             }
-            Err(_) => {
+            Err(error) => {
+                let reason = match error {
+                    arb_protocol_adapters::impact::ImpactError::Unsupported => "impact-unsupported",
+                    arb_protocol_adapters::impact::ImpactError::State => "impact-state",
+                    arb_protocol_adapters::impact::ImpactError::Arithmetic => "impact-arithmetic",
+                    arb_protocol_adapters::impact::ImpactError::Coverage => "impact-coverage",
+                };
+                diagnostics.point(&event.signature, event.slot, reason);
                 self.controls
                     .stats
                     .unknown_impact
@@ -469,7 +624,14 @@ impl StateWorker {
             .map(|(key, _)| *key);
         // Only one refresh per tick. Missed ticks do not cause catch-up RPC bursts.
         if let Some(cached) = pool.and_then(|key| self.cache.get_mut(&key)) {
-            refresh(cached, &self.rpc, &mut self.version, self.config.max_age).await;
+            refresh(
+                cached,
+                &self.rpc,
+                &mut self.version,
+                self.config.max_age,
+                &self.controls.stats.diagnostics,
+            )
+            .await;
         }
     }
 }
@@ -509,18 +671,35 @@ async fn state_loop(
     }
 }
 
-async fn refresh(c: &mut CachedPool, rpc: &RpcReconciler, version: &mut u64, timeout: Duration) {
-    let Ok(Ok((slot, accounts))) =
-        tokio::time::timeout(timeout, rpc.accounts(c.dependencies.clone(), None, None)).await
-    else {
-        return;
-    };
+async fn refresh(
+    c: &mut CachedPool,
+    rpc: &RpcReconciler,
+    version: &mut u64,
+    timeout: Duration,
+    diagnostics: &Diagnostics,
+) -> &'static str {
+    diagnostics.count("cohort-rpc-started");
+    let _timer = diagnostics.timer("cohort-rpc");
+    let (slot, accounts) =
+        match tokio::time::timeout(timeout, rpc.accounts(c.dependencies.clone(), None, None)).await
+        {
+            Err(_) => {
+                diagnostics.count("cohort-rpc-timeout");
+                return "cohort-rpc-timeout";
+            }
+            Ok(Err(_)) => {
+                diagnostics.count("cohort-rpc-error");
+                return "cohort-rpc-error";
+            }
+            Ok(Ok(value)) => value,
+        };
     if accounts.len() != c.dependencies.len()
         || accounts
             .iter()
             .any(|a| a.slot != slot || a.data.len() > 16_384)
     {
-        return;
+        diagnostics.count("cohort-rpc-incomplete");
+        return "cohort-rpc-incomplete";
     }
     *version = version.saturating_add(1);
     c.versions.push_back(StateVersion {
@@ -533,6 +712,8 @@ async fn refresh(c: &mut CachedPool, rpc: &RpcReconciler, version: &mut u64, tim
         c.versions.pop_front();
     }
     c.dirty = false;
+    diagnostics.count("cohort-rpc-ok");
+    "cohort-ready"
 }
 
 /// Converts prediction evidence, never a fabricated executed `SwapObservation`.

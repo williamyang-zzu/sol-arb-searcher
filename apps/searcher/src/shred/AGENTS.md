@@ -27,3 +27,9 @@ mode, not permission to send; prediction cannot become an executed observation.
   counters are Unknown, not zero. Count versions only for wholly accepted batches
   before business filtering; preserve the old traversed-transactions semantics.
   Real wire acceptance does not close prediction, queue-loss or lead-time gates.
+
+- Optional pipeline diagnostics must remain observational and bounded. Preserve
+  first ingress, signature+slot identity and atomic wire evidence. No per-all-tx
+  logs, receiver-side decoding of dropped batches, diagnostic RPC/retry, awaited
+  export/lock or inferred zero/missing-stage attribution. Join only public
+  Material Event identities; record diagnostic eviction/contention/export loss.

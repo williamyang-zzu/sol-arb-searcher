@@ -330,3 +330,11 @@ startup and shadow observation remain separate from key preparation and build.
 
 - https://github.com/dedicatednodes/shredstream-proxy/tree/40a789cc0dbcf27a22b29f8cb5fcf873a0e29c9b
 - https://github.com/anza-xyz/agave/blob/v4.3.0/entry/src/block_component.rs
+
+## Queue and per-signature diagnosis
+
+Optional `SEARCHER_SHRED_DIAGNOSTICS_ENABLED` adds bounded observational counters
+and same-signature stage traces. It does not change signal eligibility, queue
+budgets, subscriptions or RPC policy. See [shred-diagnostics.md](shred-diagnostics.md).
+Absence of a cached trace or a raw queue drop in the same slot cannot prove
+which transaction was lost. Monitor schema v5 and Trigger v3 stay unchanged.
