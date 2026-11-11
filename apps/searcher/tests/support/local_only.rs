@@ -51,6 +51,107 @@ async fn ready(warm: &PrewarmHandle, f: &Fixture) {
     .unwrap();
 }
 
+async fn prior_view(
+    warm: &PrewarmHandle,
+    target: u64,
+    exclude_epoch: Option<u64>,
+) -> sol_arb_searcher::prewarm::prediction::PredictionView {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(view) = warm.prediction_view(
+                &std::collections::BTreeSet::new(),
+                None,
+                target,
+                Instant::now(),
+                Duration::from_secs(2),
+                32,
+            ) {
+                if view.view.context_slot.checked_add(1) == Some(target)
+                    && exclude_epoch.is_none_or(|epoch| view.epoch != epoch)
+                {
+                    break view;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn predicted_route_uses_prior_history_and_reconnect_requires_new_proof() {
+    let f = fixture(true).await;
+    let (warm, peer, server) = start(&f).await;
+    warm.enable_prediction_history(256).unwrap();
+    warm.hint(f.request.clone(), false);
+    ready(&warm, &f).await;
+    peer.slot.store(101, Ordering::SeqCst);
+    let snapshot = prior_view(&warm, 102, None).await;
+    let received = Instant::now();
+    let before = f.total_reads.load(Ordering::SeqCst);
+    let result = warm
+        .prepare_prediction(
+            &f.request,
+            snapshot.version,
+            102,
+            received,
+            CoveragePolicy::default(),
+            true,
+        )
+        .await;
+    let outcome = result.result.unwrap();
+    assert_eq!(outcome.route.context_slot, 101);
+    assert_eq!(outcome.route.meteora_pair.address, address(4));
+    let proof = result.proof.unwrap();
+    assert!(warm.accepts_local_proof(proof));
+    assert_eq!(
+        f.total_reads.load(Ordering::SeqCst),
+        before,
+        "historical materialization must not query RPC"
+    );
+    let old_epoch = snapshot.epoch;
+    f.context_slot.store(101, Ordering::SeqCst);
+    peer.disconnect.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while warm.valid_epoch(old_epoch) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!warm.accepts_local_proof(proof));
+    let cold = warm
+        .prepare_prediction(
+            &f.request,
+            snapshot.version,
+            102,
+            received,
+            CoveragePolicy::default(),
+            true,
+        )
+        .await;
+    assert!(cold.proof.is_none());
+    assert!(cold.result.is_err());
+    let restored = prior_view(&warm, 102, Some(old_epoch)).await;
+    assert_ne!(restored.version, snapshot.version);
+    assert!(!warm.prediction_valid(snapshot.version, 102, received, Duration::from_secs(2), 32));
+    // Repair cannot rescue the original receipt, even with a new version.
+    assert!(!warm.prediction_valid(restored.version, 102, received, Duration::from_secs(2), 32));
+    let later = warm
+        .prepare_prediction(
+            &f.request,
+            restored.version,
+            102,
+            Instant::now(),
+            CoveragePolicy::default(),
+            true,
+        )
+        .await;
+    assert!(later.result.is_ok());
+    server.abort();
+}
+
 #[tokio::test]
 async fn cold_event_is_not_rescued_by_later_baseline_but_new_event_uses_it() {
     let f = fixture(true).await;

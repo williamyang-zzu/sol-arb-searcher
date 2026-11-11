@@ -34,6 +34,67 @@ pub enum ImpactError {
     Coverage,
 }
 
+/// Bounded protocol stages, without amounts, trader accounts or strategy metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub enum ImpactStage {
+    Evidence,
+    PumpPool,
+    PumpRelationships,
+    PumpMint,
+    PumpBaseVault,
+    PumpQuoteVault,
+    PumpGlobal,
+    PumpFeeConfig,
+    PumpLayout,
+    PumpQuote,
+    MeteoraPair,
+    MeteoraRelationships,
+    MeteoraMintX,
+    MeteoraMintY,
+    MeteoraLayout,
+    MeteoraBitmap,
+    MeteoraArray,
+    MeteoraBin,
+    MeteoraQuote,
+}
+impl ImpactStage {
+    pub const ALL: [Self; 19] = [
+        Self::Evidence,
+        Self::PumpPool,
+        Self::PumpRelationships,
+        Self::PumpMint,
+        Self::PumpBaseVault,
+        Self::PumpQuoteVault,
+        Self::PumpGlobal,
+        Self::PumpFeeConfig,
+        Self::PumpLayout,
+        Self::PumpQuote,
+        Self::MeteoraPair,
+        Self::MeteoraRelationships,
+        Self::MeteoraMintX,
+        Self::MeteoraMintY,
+        Self::MeteoraLayout,
+        Self::MeteoraBitmap,
+        Self::MeteoraArray,
+        Self::MeteoraBin,
+        Self::MeteoraQuote,
+    ];
+}
+#[derive(Clone, Copy, Debug)]
+pub struct ImpactFailure {
+    pub error: ImpactError,
+    pub stage: ImpactStage,
+}
+impl From<ImpactError> for ImpactFailure {
+    fn from(error: ImpactError) -> Self {
+        Self {
+            error,
+            stage: ImpactStage::Evidence,
+        }
+    }
+}
+
 impl From<math::QuoteError> for ImpactError {
     fn from(_: math::QuoteError) -> Self {
         Self::Arithmetic
@@ -207,28 +268,46 @@ impl SwapIntent {
         timestamp: i64,
         max_bins: usize,
     ) -> Result<PredictedImpact, ImpactError> {
+        self.predict_detailed(accounts, timestamp, max_bins)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Identical estimator and guards, with the protocol stage of a rejected estimate.
+    /// # Errors
+    /// Returns a bounded stage plus the original error classification.
+    pub fn predict_detailed(
+        &self,
+        accounts: &[AccountSnapshot],
+        timestamp: i64,
+        max_bins: usize,
+    ) -> Result<PredictedImpact, ImpactFailure> {
         let map = accounts
             .iter()
             .map(|a| (a.address, a))
             .collect::<BTreeMap<_, _>>();
-        if self.program == pump::program_id() {
-            self.predict_pump(&map)
+        let mut stage = ImpactStage::Evidence;
+        let result = if self.program == pump::program_id() {
+            self.predict_pump(&map, &mut stage)
         } else {
-            self.predict_meteora(&map, timestamp, max_bins)
-        }
+            self.predict_meteora(&map, timestamp, max_bins, &mut stage)
+        };
+        result.map_err(|error| ImpactFailure { error, stage })
     }
 
     #[allow(clippy::too_many_lines)] // Keep validation and all reserve-delta branches auditable together.
     fn predict_pump(
         &self,
         map: &BTreeMap<Address, &AccountSnapshot>,
+        phase: &mut ImpactStage,
     ) -> Result<PredictedImpact, ImpactError> {
         let get = |index: usize| {
             map.get(&self.accounts[index])
                 .copied()
                 .ok_or(ImpactError::State)
         };
+        *phase = ImpactStage::PumpPool;
         let pool = pump::parse_pool(get(0)?).map_err(|_| ImpactError::State)?;
+        *phase = ImpactStage::PumpRelationships;
         if pool.base_mint != self.accounts[3]
             || pool.quote_mint != wsol()
             || self.accounts[4] != wsol()
@@ -237,17 +316,23 @@ impl SwapIntent {
         {
             return Err(ImpactError::State);
         }
+        *phase = ImpactStage::PumpMint;
         let mint = get(3)?;
         validate_mint(mint)?;
+        *phase = ImpactStage::PumpRelationships;
         if get(7)?.owner != mint.owner || get(8)?.owner != token::legacy_program_id() {
             return Err(ImpactError::State);
         }
         if self.accounts[11] != mint.owner || self.accounts[12] != token::legacy_program_id() {
             return Err(ImpactError::State);
         }
+        *phase = ImpactStage::PumpBaseVault;
         let base = vault_amount(get(7)?, pool.base_mint, self.pool())?;
+        *phase = ImpactStage::PumpQuoteVault;
         let quote = vault_amount(get(8)?, wsol(), self.pool())?;
+        *phase = ImpactStage::PumpGlobal;
         let global = pump::parse_global_config(get(2)?).map_err(|_| ImpactError::State)?;
+        *phase = ImpactStage::PumpFeeConfig;
         let fee_index = if self.discriminator == PUMP_SELL {
             19
         } else {
@@ -276,6 +361,7 @@ impl SwapIntent {
         if fee_account.data.get(..8) != Some(&[143, 52, 146, 187, 219, 123, 76, 155]) {
             return Err(ImpactError::State);
         }
+        *phase = ImpactStage::PumpLayout;
         let state = layout::parse_pump_pool(&get(0)?.data)?;
         let canonical = Pubkey::find_program_address(
             &[b"pool-authority", &pool.base_mint.to_bytes()],
@@ -284,6 +370,7 @@ impl SwapIntent {
                 .map_err(|_| ImpactError::State)?,
         )
         .0;
+        *phase = ImpactStage::PumpFeeConfig;
         let mut fees = layout::select_pump_fees_from_data(
             &fee_account.data,
             layout::PumpFees {
@@ -304,6 +391,7 @@ impl SwapIntent {
         let lp = fees.lp_fee_bps;
         let protocol = fees.protocol_fee_bps;
         let creator = fees.creator_fee_bps;
+        *phase = ImpactStage::PumpQuote;
         let (kind, base_amount, quote_amount, delta) = match self.discriminator {
             PUMP_BUY_EXACT_QUOTE => {
                 let q = math::pump_buy_exact_quote_in(
@@ -414,10 +502,13 @@ impl SwapIntent {
         map: &BTreeMap<Address, &AccountSnapshot>,
         timestamp: i64,
         max_bins: usize,
+        phase: &mut ImpactStage,
     ) -> Result<PredictedImpact, ImpactError> {
         let get = |address: Address| map.get(&address).copied().ok_or(ImpactError::State);
+        *phase = ImpactStage::MeteoraPair;
         let account = get(self.pool())?;
         let pair = meteora::parse_pair(account).map_err(|_| ImpactError::State)?;
+        *phase = ImpactStage::MeteoraRelationships;
         if pair.reserve_x != self.accounts[2]
             || pair.reserve_y != self.accounts[3]
             || pair.token_x_mint != self.accounts[6]
@@ -425,10 +516,13 @@ impl SwapIntent {
         {
             return Err(ImpactError::State);
         }
+        *phase = ImpactStage::MeteoraMintX;
         let mint_x = get(pair.token_x_mint)?;
-        let mint_y = get(pair.token_y_mint)?;
         validate_mint(mint_x)?;
+        *phase = ImpactStage::MeteoraMintY;
+        let mint_y = get(pair.token_y_mint)?;
         validate_mint(mint_y)?;
+        *phase = ImpactStage::MeteoraRelationships;
         if mint_x.owner != self.accounts[11] || mint_y.owner != self.accounts[12] {
             return Err(ImpactError::State);
         }
@@ -440,6 +534,7 @@ impl SwapIntent {
         if account.data.get(82) != Some(&0) {
             return Err(ImpactError::Unsupported);
         }
+        *phase = ImpactStage::MeteoraLayout;
         let state = layout::parse_lb_pair(&account.data)?;
         let mut variable = state.variable_parameters;
         layout::update_reference(
@@ -455,6 +550,7 @@ impl SwapIntent {
         let mut active = state.active_id;
         for _ in 0..max_bins {
             let index = meteora::bin_array_index(active);
+            *phase = ImpactStage::MeteoraBitmap;
             let initialized = if (-512..=511).contains(&index) {
                 layout::default_bitmap_contains(&state.bitmap, index)
             } else {
@@ -463,12 +559,14 @@ impl SwapIntent {
                 layout::extension_bitmap_contains(&bitmap.data, index)?
             };
             if initialized {
+                *phase = ImpactStage::MeteoraArray;
                 let array = get(meteora::bin_array_address(self.pool(), index))
                     .map_err(|_| ImpactError::Coverage)?;
                 let parsed = meteora::parse_bin_array(array).map_err(|_| ImpactError::State)?;
                 if parsed.lb_pair != self.pool() || parsed.index != index {
                     return Err(ImpactError::State);
                 }
+                *phase = ImpactStage::MeteoraBin;
                 let mut bin = layout::parse_bin_for_id(&array.data, active, index)?;
                 if !limits {
                     bin.open_order_amount = 0;
@@ -479,6 +577,7 @@ impl SwapIntent {
                     &mut variable,
                     state.static_parameters,
                 );
+                *phase = ImpactStage::MeteoraQuote;
                 let q = math::dlmm_quote_exact_in_partial(
                     remaining,
                     &[bin],

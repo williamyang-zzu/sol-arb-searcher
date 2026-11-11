@@ -41,3 +41,4 @@ mode, not permission to send; prediction cannot become an executed observation.
   RPC helper tests are not evidence that production can issue event-time RPC.
 - Independent atomic state hit/miss-reason and ALT job totals remain authoritative
   when best-effort trace mutex contention drops diagnostic updates.
+- Supported-estimate parity diagnostics may include non-material swaps without altering admission. Keep counterpart identity, original receipt, signed estimate-ready lead and bounded loss counters separate from material/Trigger readiness; unknown numeric evidence is not zero.

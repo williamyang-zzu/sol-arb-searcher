@@ -6,6 +6,7 @@ use super::{
 use anyhow::{bail, Result};
 use arb_contracts::Address;
 use arb_protocol_adapters::AccountSnapshot;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -13,6 +14,7 @@ use std::{
 };
 
 const MAX_WRITES_PER_ACCOUNT: usize = 128;
+const MAX_WRITE_FINGERPRINTS: usize = 4096;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteFailure {
     ConflictingVersion,
@@ -37,8 +39,39 @@ struct Entry {
     active_since: Option<u64>,
     first_baseline_at: Option<Instant>,
     confirmed_floor: u64,
+    discarded_through: u64,
     baseline: Option<(u64, Option<AccountSnapshot>)>,
     writes: BTreeMap<(u64, u64), Option<AccountSnapshot>>,
+    fingerprints: BTreeMap<(u64, u64), [u8; 32]>,
+}
+impl Entry {
+    fn discard_unknown_writes(&mut self, incoming_slot: u64) {
+        debug_assert!(self.baseline.is_none());
+        self.discarded_through = self
+            .discarded_through
+            .max(incoming_slot)
+            .max(self.writes.last_key_value().map_or(0, |(key, _)| key.0));
+        self.writes.clear();
+        self.fingerprints.clear();
+    }
+    fn write_bytes(&self) -> usize {
+        self.writes
+            .values()
+            .filter_map(Option::as_ref)
+            .map(|a| a.data.len())
+            .sum::<usize>()
+            .saturating_add(self.fingerprints.len().saturating_mul(48))
+    }
+}
+
+fn write_fingerprint(account: &AccountSnapshot, deleted: bool) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update([u8::from(deleted)]);
+    if !deleted {
+        hash.update(account.owner.to_bytes());
+        hash.update(&account.data);
+    }
+    hash.finalize().into()
 }
 #[derive(Default)]
 pub struct Cache {
@@ -48,6 +81,8 @@ pub struct Cache {
     pub progress_at: Option<Instant>,
     entries: BTreeMap<Address, Entry>,
     pub(super) history: History,
+    pub(super) cold_write_repairs: u64,
+    pub(super) same_slot_coalesced: u64,
 }
 #[derive(Debug)]
 pub struct MissingDependencies(pub BTreeSet<Address>);
@@ -129,8 +164,10 @@ impl Cache {
             entry.active_since = None;
             entry.first_baseline_at = None;
             entry.confirmed_floor = 0;
+            entry.discarded_through = 0;
             entry.baseline = None;
             entry.writes.clear();
+            entry.fingerprints.clear();
         }
     }
     pub fn replace_plan(&mut self, plan: Plan) {
@@ -140,8 +177,10 @@ impl Cache {
                 active_since: None,
                 first_baseline_at: None,
                 confirmed_floor: 0,
+                discarded_through: 0,
                 baseline: None,
                 writes: BTreeMap::new(),
+                fingerprints: BTreeMap::new(),
             });
         }
         self.plan = plan;
@@ -166,7 +205,9 @@ impl Cache {
             return Ok(());
         };
         let key = (account.slot, account.local_sequence);
-        if account.slot <= entry.confirmed_floor {
+        if account.slot <= entry.confirmed_floor
+            || (entry.baseline.is_none() && account.slot <= entry.discarded_through)
+        {
             return Ok(());
         }
         if entry
@@ -177,8 +218,9 @@ impl Cache {
         {
             return Ok(());
         }
-        if let Some(prior) = entry.writes.get(&key) {
-            if prior.as_ref() == (!deleted).then_some(&account) {
+        let fingerprint = write_fingerprint(&account, deleted);
+        if let Some(prior) = entry.fingerprints.get(&key) {
+            if *prior == fingerprint {
                 return Ok(());
             }
             return Err(WriteFailure::ConflictingVersion);
@@ -188,8 +230,31 @@ impl Cache {
                 baseline_loaded: entry.baseline.is_some(),
             });
         }
-        if entry.writes.len() >= MAX_WRITES_PER_ACCOUNT {
+        let prior_slot = entry
+            .writes
+            .range((account.slot, 0)..=(account.slot, u64::MAX))
+            .next_back()
+            .map(|(key, _)| *key);
+        if (prior_slot.is_none() && entry.writes.len() >= MAX_WRITES_PER_ACCOUNT)
+            || entry.fingerprints.len() >= MAX_WRITE_FINGERPRINTS
+        {
+            if entry.baseline.is_none() {
+                // No view can use this key yet. Discard only its uncertified
+                // writes and force a baseline covering EVERYTHING discarded,
+                // including later slots than this out-of-order incoming write.
+                entry.discard_unknown_writes(account.slot);
+                self.cold_write_repairs = self.cold_write_repairs.saturating_add(1);
+                return Ok(());
+            }
             return Err(WriteFailure::VersionCapacity);
+        }
+        entry.fingerprints.insert(key, fingerprint);
+        if let Some(prior) = prior_slot {
+            self.same_slot_coalesced = self.same_slot_coalesced.saturating_add(1);
+            if prior.1 > key.1 {
+                return Ok(());
+            }
+            entry.writes.remove(&prior);
         }
         entry.writes.insert(key, (!deleted).then_some(account));
         Ok(())
@@ -200,7 +265,10 @@ impl Cache {
         // membership changes await acknowledgement. Added/re-added keys still
         // have no active_since until their generation's FIFO witness arrives.
         keys.iter()
-            .map(|a| self.entries.get(a)?.active_since)
+            .map(|a| {
+                let entry = self.entries.get(a)?;
+                Some(entry.active_since?.max(entry.discarded_through))
+            })
             .try_fold(0, |m, s| Some(m.max(s?)))
     }
     /// A loaded future baseline waits for execution progress, not another RPC snapshot.
@@ -243,7 +311,9 @@ impl Cache {
             }
             e.baseline = Some((slot, values.remove(address)));
             e.confirmed_floor = slot;
+            e.discarded_through = 0;
             e.writes.retain(|(s, _), _| *s > slot);
+            e.fingerprints.retain(|(s, _), _| *s > slot);
         }
         Ok(())
     }
@@ -402,6 +472,20 @@ impl Cache {
             self.history.views.pop_front();
             self.history.evictions = self.history.evictions.saturating_add(1);
         }
+        // Cold keys have never qualified a view. Repair only their baseline
+        // floor before considering an epoch reset of established cohorts.
+        let mut bytes = self.bytes();
+        for entry in self.entries.values_mut() {
+            if bytes <= max_bytes {
+                break;
+            }
+            if entry.baseline.is_none() && !entry.writes.is_empty() {
+                let freed = entry.write_bytes();
+                entry.discard_unknown_writes(0);
+                bytes = bytes.saturating_sub(freed);
+                self.cold_write_repairs = self.cold_write_repairs.saturating_add(1);
+            }
+        }
     }
     /// Retain the latest consumed write as a new certified baseline. Future writes stay separate.
     pub fn compact(&mut self) {
@@ -414,6 +498,7 @@ impl Cache {
                     }
                     *slot = self.completed;
                     e.writes.retain(|(s, _), _| *s > self.completed);
+                    e.fingerprints.retain(|(s, _), _| *s > self.completed);
                 }
             }
         }
@@ -428,11 +513,7 @@ impl Cache {
                         .as_ref()
                         .and_then(|(_, a)| a.as_ref())
                         .map_or(0, |a| a.data.len())
-                        + e.writes
-                            .values()
-                            .filter_map(Option::as_ref)
-                            .map(|a| a.data.len())
-                            .sum::<usize>()
+                        + e.write_bytes()
                 })
                 .sum::<usize>(),
         )

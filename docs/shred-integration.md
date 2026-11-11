@@ -1,7 +1,8 @@
 # Optional Entry-derived signals
 
 Status: local regressions and pinned native wire repair accepted (2026-11-09);
-full real-provider prediction/lead/recovery gates remain OPEN.
+ordinary supported estimate comparisons and a real full-account reconnect observed
+(2026-11-11). Major prediction→Trigger→client and useful material lead gates remain OPEN.
 See `work-status.md` for the exact checkpoint and remaining gates.
 
 ## Decision and boundaries
@@ -63,6 +64,13 @@ background repair serves later independent events. The latest executed view is
 not a historical baseline. See [historical state](shred-history-prewarm.md) for
 proofs, ALT preparation and exact resource limits. Real-provider acceptance
 remains tracked separately in work-status.md.
+
+ADR-089 refines full-account retention without expanding configured budgets:
+coalesce same-slot payloads with bounded conflict fingerprints and isolate cold-key
+pressure behind a fresh baseline floor. Fixed scope seeds cannot overwrite dynamic
+prediction hints or vice versa. Optional ordinary-estimate comparisons remain
+diagnostic only; a matched non-material swap does not close the major prediction
+or client simulation gates. V1 business support remains excluded by current scope.
 
 Use only complete, versioned known state, bounded in memory and by age. A target
 already included in a state must not be applied twice. A same-slot account write

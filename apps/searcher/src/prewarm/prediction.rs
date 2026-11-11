@@ -17,6 +17,35 @@ use std::{
 
 pub use super::history::HistoryMiss;
 
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum DependencyMiss {
+    Busy,
+    OutsideRetained,
+    ExecutionUnadmitted,
+    PredictionUnadmitted,
+    PredictionAccountBudget,
+    PlanPending,
+    Installation,
+    Baseline,
+    BaselineAhead,
+    HistoricalCoverage,
+}
+impl DependencyMiss {
+    pub const ALL: [Self; 10] = [
+        Self::Busy,
+        Self::OutsideRetained,
+        Self::ExecutionUnadmitted,
+        Self::PredictionUnadmitted,
+        Self::PredictionAccountBudget,
+        Self::PlanPending,
+        Self::Installation,
+        Self::Baseline,
+        Self::BaselineAhead,
+        Self::HistoricalCoverage,
+    ];
+}
+
 pub struct PredictionView {
     pub epoch: u64,
     pub version: u64,
@@ -24,6 +53,60 @@ pub struct PredictionView {
     pub view: LocalView,
 }
 impl PrewarmHandle {
+    /// Observational classification only. No account identities or repair work exported.
+    #[must_use]
+    pub fn dependency_miss(&self, pool: Address, keys: &BTreeSet<Address>) -> DependencyMiss {
+        let Ok(s) = self.state.try_read() else {
+            return DependencyMiss::Busy;
+        };
+        let retained = s
+            .recipes
+            .values()
+            .filter(|r| {
+                r.request.scope.pump_pool() == pool
+                    || r.request.meteora_pairs.iter().any(|p| p.address == pool)
+            })
+            .collect::<Vec<_>>();
+        if retained.is_empty() {
+            return DependencyMiss::OutsideRetained;
+        }
+        if retained.iter().all(|r| r.account_admitted_at.is_none()) {
+            return DependencyMiss::ExecutionUnadmitted;
+        }
+        match s.cache.readiness_gap(keys) {
+            Some(super::cache::ReadinessGap::Unsubscribed) => {
+                let covering = retained
+                    .iter()
+                    .filter(|r| {
+                        keys.iter()
+                            .all(|k| r.required.contains(k) || r.prediction_keys.contains(k))
+                    })
+                    .collect::<Vec<_>>();
+                if covering.is_empty() {
+                    DependencyMiss::PredictionUnadmitted
+                } else if covering.iter().all(|r| {
+                    s.cache
+                        .plan
+                        .accounts
+                        .iter()
+                        .chain(&r.required)
+                        .chain(&r.prediction_keys)
+                        .copied()
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        > self.config.max_accounts
+                }) {
+                    DependencyMiss::PredictionAccountBudget
+                } else {
+                    DependencyMiss::PlanPending
+                }
+            }
+            Some(super::cache::ReadinessGap::Installation) => DependencyMiss::Installation,
+            Some(super::cache::ReadinessGap::Baseline) => DependencyMiss::Baseline,
+            Some(super::cache::ReadinessGap::BaselineAhead) => DependencyMiss::BaselineAhead,
+            None => DependencyMiss::HistoricalCoverage,
+        }
+    }
     /// Hints only extend already retained routes. No cold event can await this repair.
     pub fn hint_prediction(&self, pool: Address, keys: &[Address]) {
         let Ok(mut s) = self.state.try_write() else {
@@ -43,6 +126,7 @@ impl PrewarmHandle {
                 .filter(|(owner, _)| **owner != pool)
                 .flat_map(|(_, keys)| keys.iter())
                 .chain(&replacement)
+                .chain(&recipe.prediction_base_keys)
                 .copied()
                 .collect::<BTreeSet<_>>();
             if recipe.required.union(&desired).count() > 100 {
@@ -97,12 +181,30 @@ impl PrewarmHandle {
                             }
                         }
                     }
-                    Some((pool.address, keys))
+                    Some((r.request.scope, keys.into_iter().collect::<BTreeSet<_>>()))
                 })
                 .collect::<Vec<_>>()
         };
-        for (pool, keys) in hints {
-            self.hint_prediction(pool, &keys);
+        let Ok(mut s) = self.state.try_write() else {
+            return;
+        };
+        for (scope, keys) in hints {
+            let Some(recipe) = s.recipes.get_mut(&scope) else {
+                continue;
+            };
+            let desired = recipe
+                .prediction_sets
+                .values()
+                .flatten()
+                .chain(&keys)
+                .copied()
+                .collect::<BTreeSet<_>>();
+            if recipe.required.union(&desired).count() <= 100 && recipe.prediction_base_keys != keys
+            {
+                recipe.prediction_base_keys = keys;
+                recipe.prediction_keys = desired;
+                recipe.retry_at = Instant::now();
+            }
         }
     }
     /// A view must have been sealed before original Entry ingress, not merely before parsing.

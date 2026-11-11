@@ -36,6 +36,7 @@ struct Recipe {
     request: MaterializationRequest,
     required: BTreeSet<Address>,
     prediction_keys: BTreeSet<Address>,
+    prediction_base_keys: BTreeSet<Address>,
     prediction_sets: BTreeMap<Address, BTreeSet<Address>>,
     touched: Instant,
     admitted: Instant,
@@ -426,6 +427,7 @@ impl PrewarmHandle {
             Recipe {
                 required: initial_keys(&request),
                 prediction_keys: BTreeSet::new(),
+                prediction_base_keys: BTreeSet::new(),
                 prediction_sets: BTreeMap::new(),
                 request,
                 touched: now,
@@ -765,6 +767,7 @@ impl PrewarmHandle {
         Self::readiness_diagnostics(&s);
         tracing::info!(counters=?s.counters, routes=s.recipes.len(), ready,
             account_admitted, account_blocked, oldest_ready_idle_ms,
+            cold_write_repairs=s.cache.cold_write_repairs, same_slot_coalesced=s.cache.same_slot_coalesced,
             accounts=s.cache.plan.accounts.len(), bytes=s.cache.bytes(), completed_slot=s.cache.completed,
             stream_healthy=self.transport_current(&s), "prewarm diagnostics");
     }

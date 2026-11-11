@@ -1,5 +1,137 @@
 # Current work status
 
+## Shred Smoke prerequisites — 2026-11-11 (partial real acceptance; no fund authority)
+
+Base516f6665e2324929d3740ef4de25937cdd7da289, initially clean; authorized repair
+remains uncommitted. User permits offline tests, real read-only Shadow and explicitly
+send-disabled RPC simulation, NOT real sends or ATA create/close. User explicitly
+keeps Legacy/v0 direct single-swap business scope and waits for eligible major
+samples; v1 stays decoded/skipped, CPI/multi-swap excluded. No threshold relaxation
+or observation extension for samples. Project Rust/Cargo1.89.0; global unchanged.
+
+Implemented ADR-089: independent fixed scope seeds and replaceable per-pool pricing
+hints; same-slot payload coalescing with bounded conflict fingerprints; isolated
+cold-key pressure repair behind a mandatory baseline floor covering ALL discarded
+slots. Established-state conflicts/gaps still fail closed. No new subscription,
+event-time cohort/route RPC, post-receipt rescue, dependency/lock/ABI/IDL/shared
+schema/strategy or configured route/account/byte-budget expansion. Independent
+miss/stage/error counters and optional ordinary-estimate comparison remain
+observational. .env.example comments, module guidance and historical-state docs
+match bounds and permissions.
+
+Final locked/offline workspace **503 passed,0 failed,3 external Surfpool ignored/
+not run**; strict all-target Clippy,format and all3 locked/offline Release rebuild
+passed. Evidence `/tmp/shred-prereq-v2-{workspace,clippy,release}.log`, also copied
+into final runs' verification/. Loopback verifies local historical materialization,
+true stream disconnect/reconnect, old evidence invalidation, no original-receipt
+rescue, and later-independent-event success. Unit tests cover coalescing/conflicts,
+slot/fingerprint/byte bounds, cold baseline floors including future discarded
+writes, seed/hint interference and unchanged protocol estimator errors.
+
+Final Shadow run:
+`/root/mev/arb-runtime/runs/shred-write-repair-shadow-10m-20261111T051807Z-3fa116`.
+Effective UTC **05:21:13.010–05:31:13.270**,600.3s,cold excluded; no Executor.
+Same64 scopes/512 keys/64MiB,history references512,queue32,event1000ms/seal2000ms.
+Source/3-Release hashes unchanged; owned Searcher→Monitor stopped, manual proxy
+retained. Proxy pin/hash/firewall privacy guard verified; NTP synchronized.
+
+- Periodic600.04s counter window starts4.921s before effective window:31739 batches,
+  0decode rejects;253213Legacy+372897v0,354572v1 decoded/skipped;108148 intents.
+  Independent local view330hits/714misses; a hit is not a usable estimate or Trigger.
+  Secondary dependency detail:457whole-set account budget,161outside retained,
+  32execution admission,17installation,13baseline,10plan pending,4busy. It is a
+  best-effort secondary inspection, not an atomic causal snapshot. Existing
+  execution cohorts keep priority; no automatic capacity expansion.
+- Rejected impact215:190PumpQuote/arithmetic,25PumpPool/state. Arithmetic class
+  includes existing quote/slippage validity guards; this is not proof of overflow.
+  Stage alone does not establish each invalid/missing-state cause.
+- Exact-window ordinary supported comparisons **114 numeric pairs across9 pools,95exact**;
+  absolute error P50=0/P95=5/max34bps. All114 estimates ready before executed local
+  receipt:estimate-ready lead P50=157.097ms/P95=253.305ms. None is material.
+  Prior-slot state is not actual immediate pre-invocation state; individual
+  mismatch causes remain unlocalized. These are NOT Trigger/client/landing leads.
+- Exact-window164 Material Events:121v1,24not-direct,8outside intersection,
+  6unsupported,4coldALT,1Unknown. **No supported major prediction or confirmation**;
+  full material parity/useful Trigger lead remain OPEN. No subscriber means lack
+  of Trigger publication alone is not an IPC defect.
+- One full-account stream gap at05:21:36.170UTC invalidates proofs; reconnect
+  05:21:38.349,first sampled recovered history05:22:08.088. Exact upstream/local
+  cause Unknown. Primary Yellowstone stayed synced; no logged source-not-ready
+  interval. No observed429/frame/Entry/primary disconnect or VersionCapacity reset.
+  Raw queue-full markers0,intent rejections35; not a lossless transport proof.
+- Execution READY15–46,local hits10/misses19,event RPC fallback0. Background
+  baselines972/fail44(all minimum-slot),rate-limit0;ALT625jobs succeeded/0failed.
+  Jobs are not a physical HTTP request census. Resource peaks:Searcher334.46MiB,
+  Monitor9.27MiB,proxy909.10MiB;CPU15.07/1.12/15.74% of one core respectively.
+- Evidence:report.md,pipeline-analysis.json,supplementary-analysis.json,
+  signature-traces.json,monitor.sqlite3,resources.jsonl,searcher.log,monitor.log,
+  preparation.json,window-start.json,observation-ended.json,stopped.json,
+  verification/final-integrity.json and copied checks/source snapshots.
+
+Independent Early no-fund simulation:
+`/root/mev/arb-runtime/runs/shred-write-repair-early-sim-10m-20261111T053156Z-58b15c`.
+Effective UTC **05:33:13.857–05:43:14.114**,600.3s,cold excluded. Actual client
+Simulate,wallet prewarm=true,create=false,close=false;SEND=false,SIMULATE_ONLY=true,
+mainnet acknowledgements empty. Native live Smoke=false with external deadline;
+no account-readiness bypass. Critical sources/3-Release hashes unchanged. Client
+exit0;client→Searcher→Monitor stopped;manual proxy retained. Release Monitor
+explicit-DB summary exit0. This is a completed observation, NOT passed positive
+simulation acceptance.
+
+- Periodic600.001s counters start4.884s before effective window:31919batches,
+  0decode rejects;215333Legacy+361501v0,384083v1 skipped,96617intents. Independent
+  local views959hits/1664misses;1372secondary misses are whole-set prediction
+  account budget,164outside retained,remaining reasons in pipeline-analysis.json.
+  Rejected impact906:905PumpQuote/arithmetic,1PumpPool/state; not all code defects.
+- Exact-window52ordinary numeric pairs across9pools,50exact,absolute error P95=0/
+  max2bps;estimate-ready lead P50=10.865ms/P95=30.311ms,all52before local executed
+  receipt. This differs from Shadow's157.097ms P50; no fixed latency improvement
+  guarantee. All are non-material and do not establish useful Trigger readiness.
+- 100Material Events:39v1,24not-direct,24outside intersection,7unsupported,
+  3coldALT,3Unknown/incomplete. Material predictions0. Two **executed** Triggers
+  published/received;both client-rejected wallet-prewarm-not-ready. Burst0,
+  build0,simulation0;CU/chain-result/financial/index evidence is unavailable,
+  not a positive result or zero-filled measurement. Underlying per-target wallet
+  cause was not isolated; do not assume every miss means first ATA creation.
+- Wallet diagnostics retain50targets/46READY,query errors0,creations0,closures0.
+  Cumulative journal rent65044320lamports/maintenance140000 are existing totals,
+  NOT this-run expenditure. No broadcast/ACK events. Send and account-operation
+  permissions were independently disabled, not inferred from mode name.
+- Execution READY8–53,local hits23/misses18,event RPC fallback0. Baseline jobs713/
+  fail64(all minimum-slot),rate-limit0;ALT567jobs succeeded/0failed. Same-slot
+  coalescing12898,cold-write repairs0;no VersionCapacity/conflicting/late-write
+  markers. Shadow coalescing7232,cold repairs0. Cold-pressure behavior has unit
+  regression coverage but was not exercised in these real windows.
+- No observed primary/Entry/full-account disconnect,source-unready interval,
+  visible429 or frame/compression error. Raw queue-full markers0,intent rejects33;
+  no lossless claim. Signature diagnostic try-lock misses43700/export drops0;
+  missing stages remain Unknown. Resource peaks:Searcher163.16MiB,client14.85MiB,
+  Monitor9.25MiB,proxy902.98MiB;CPU16.45/0.27/1.14/15.91% of one core respectively.
+- Same evidence layout as Shadow,plus executor.log/executor-exit.json. No native
+  live-Smoke manifest is expected when Smoke=false. Reports preserve exact versus
+  periodic counter windows and separate ordinary matches from major predictions.
+
+Earlier diagnostics preserved (not final acceptance):
+- `shred-readiness-shadow-10m-20261111T043902Z-e7258d`:600.2s initial seed/diagnostic
+  run,495-test code,0major predictions; superseded by final repair run above.
+- `shred-readiness-early-sim-10m-20261111T045230Z-7a8ac5`:5s startup failure caused
+  by temporary wrapper incorrectly enabling native real-Send-only Smoke mode.
+  No funds operation; corrected wrapper uses Smoke=false + external deadline.
+- `shred-readiness-early-sim-v2-10m-20261111T045415Z-6984ad`:aborted395.2s after
+  six VersionCapacity resets. Logs did not split hot-slot versus cold-key causes;
+  both are covered by ADR-089 regressions. No passed10m claim. Client observed
+  walletREADY46/query errors0/create0/close0,but no positive build/simulation.
+
+Remaining blocking evidence:real supported major prediction→exact historical route→
+Trigger→client READY→build→simulation,with major numerical and useful lead evidence.
+Neither two cold executed Triggers nor ordinary estimates close this gate. Real
+known-target-failure revoke/cross-source no-restart observations remain unexercised;
+their offline regressions passed. Continue only future bounded observations for
+eligible Legacy/v0 samples under the unchanged support/guards; do not expand to v1,
+weaken thresholds or enable funds to manufacture acceptance. No additional concrete
+correctness bug is established by the remaining aggregate misses. No live Shred
+Smoke readiness, spend authority, commit or push claimed.
+
 ## Bounded Shred historical prewarm — 2026-11-10 (local path observed; full business OPEN)
 
 Base8877fc5231ef206eb633a091e7f9868926135d51(main), clean before edits. User approved

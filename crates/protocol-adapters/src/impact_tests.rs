@@ -427,3 +427,37 @@ fn proactive_pump_dependencies_match_pinned_global_and_instruction_pricing_keys(
         }
     }
 }
+
+#[test]
+fn impact_diagnostics_preserve_errors_and_identify_missing_or_invalid_state() {
+    let (intent, accounts) = pump_fixture(PUMP_SELL, 100_000_000, 1);
+    let expected = intent.predict(&accounts, 0, 256).unwrap();
+    let detailed = intent.predict_detailed(&accounts, 0, 256).unwrap();
+    assert_eq!(expected.quote_lamports, detailed.quote_lamports);
+    for (index, stage) in [
+        (0, ImpactStage::PumpPool),
+        (1, ImpactStage::PumpGlobal),
+        (2, ImpactStage::PumpMint),
+        (3, ImpactStage::PumpBaseVault),
+        (4, ImpactStage::PumpQuoteVault),
+        (5, ImpactStage::PumpFeeConfig),
+    ] {
+        let mut missing = accounts.clone();
+        missing.remove(index);
+        let failure = intent.predict_detailed(&missing, 0, 256).unwrap_err();
+        // Vault ownership is checked before amount extraction.
+        let stage = if index == 3 || index == 4 {
+            ImpactStage::PumpRelationships
+        } else {
+            stage
+        };
+        assert_eq!(failure.stage, stage);
+        assert_eq!(failure.error, ImpactError::State);
+        assert_eq!(intent.predict(&missing, 0, 256).unwrap_err(), failure.error);
+    }
+    let mut invalid = accounts;
+    invalid[3].data[108] = 0;
+    let failure = intent.predict_detailed(&invalid, 0, 256).unwrap_err();
+    assert_eq!(failure.stage, ImpactStage::PumpBaseVault);
+    assert_eq!(failure.error, ImpactError::State);
+}

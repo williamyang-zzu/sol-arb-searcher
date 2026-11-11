@@ -2430,3 +2430,55 @@ and add regression evidence. Do not record private strategy parameters in ADRs.
   strategy change. V1 business parsing is a separate unimplemented support gate.
 - See shred-history-prewarm.md for exact bounds and acceptance. A single identity
   match is not numerical parity or a demonstrated actionable early advantage.
+
+## ADR-089: Slot-coalesced full-account writes and isolated cold-key repair
+
+Date: 2026-11-11. Status: accepted implementation; targeted regressions and partial
+real-provider observations passed; major prediction/client acceptance OPEN.
+
+The first send-disabled Early diagnosis after ADR-088 observed six full prewarm
+epoch resets classified VersionCapacity. The prior bound kept128 payloads per
+account, so both many writes within one slot and a cold account awaiting its first
+baseline could invalidate otherwise established routes. The logs did not retain
+which of those two cases caused each reset; do not invent a causal split.
+
+- Consumers certify slot-end state with the existing SlotProcessed FIFO fence,
+  not arbitrary intra-slot execution order. Keep only the highest write-version
+  payload for each account/slot, at most128 unconsumed slots per account. Preserve
+  up to4096 SHA-256 write-identity fingerprints per account to detect conflicting
+  same-slot/version updates even after older payloads coalesce. Older out-of-order
+  versions cannot replace a newer payload; deletion identities remain explicit.
+- Fingerprint identities charge48 bytes each to SEARCHER_PREWARM_MAX_BYTES;
+  allocator/map overhead remains outside this accounting and it is not an RSS cap.
+  Consume fingerprints with their slot or confirmed RPC baseline. No account,
+  route, history-reference or configured byte-budget expansion.
+- An account without a baseline cannot have authorized any local view. On its
+  write pressure, discard only its uncertified writes and require the next RPC
+  baseline to cover the maximum of ALL discarded slots, including future writes
+  relative to the incoming update. An older in-flight snapshot must reject. The
+  account stays unknown until baseline acquisition AND FIFO coverage; acquisition
+  after event receipt still cannot rescue that event. Preserve other keys' epoch,
+  baselines and historical witnesses.
+- Under byte pressure evict historical views first, then discard unknown-key
+  writes using the same mandatory baseline floor, before resetting established
+  state. Established-account slot/fingerprint exhaustion, late/conflicting writes
+  and irreducible byte pressure retain the original fail-closed epoch repair.
+- Fixed scope pricing seeds and replaceable per-pool dynamic hints are independent
+  bounded sets; neither removes the other. Complete union admission and execution
+  priority from ADR-088 remain unchanged.
+- Optional diagnostics also join supported non-material estimates with successful
+  executed observations by signature/slot/pool. Fixed8192 records/5s/128 exports,
+  nonblocking locks/exports and explicit loss counters. No extra RPC, eligibility,
+  Trigger, schema or spending change. Estimate-ready lead is not Trigger readiness
+  or landing time; unmatched/unknown numeric evidence remains Unknown. Real major
+  predictions and full client acceptance remain separate gates.
+
+Supersedes only the payload-retention/cold-pressure implementation of ADR-080/088;
+does not relax their continuity, baseline, ingress, freshness or prior-slot proofs.
+
+The renewed fixed-window Shadow observed same-slot coalescing without another
+VersionCapacity reset and invalidated/recovered proofs across a real full-account
+transport gap. Ordinary supported estimate comparisons were obtained; none was
+material. These bounded observations do not prove zero future resets, cold-repair
+coverage under every load, or major prediction→Trigger→client readiness. Exact
+run boundaries, exclusions and evidence are retained in work-status.md.

@@ -12,6 +12,13 @@ third stream and no membership-driven reconnect. Ordinary swap hints and pinned
 execution scopes retain their previous selection and retention rules. Pricing
 dependencies are prepared only inside those retained scopes, not the full market.
 
+Fixed ordinary-swap pricing seeds belong to the retained scope independently of
+per-pool Entry hints. Refreshing a fixed seed cannot remove current dynamic bins;
+replacing one pool's dynamic hints cannot remove fixed mint/config dependencies
+or another pool's hints. Their deduplicated union still uses the same whole-set
+admission and per-scope100-key guard. This separation corrects an accidental
+replacement boundary; it does not reserve extra account capacity.
+
 The execution and prediction dependency sets have separate purposes. Original
 execution cohorts get the existing account budget first. Additional prediction
 sets are admitted whole only into remaining capacity; deferred pricing keys do
@@ -27,6 +34,14 @@ healthy writes do not cause polling RPC. Primary continuity loss, full-stream
 failure, conflicting/late writes and version gaps invalidate historical proofs.
 Reconnect requires fresh baseline repair before reuse. The primary replay cursor
 and the prediction cache are not interchangeable.
+
+ADR-089 retains one final payload per account/slot (highest write version), up to
+128 unconsumed slots, with up to4096 SHA-256 write fingerprints per account for
+duplicate/conflict checks. Fingerprints charge48 bytes each to the existing byte
+budget. Unknown-key pressure discards only uncertified writes and raises its
+mandatory RPC baseline floor through every discarded slot; it does not reset
+other ready keys or certify the cold key. Older in-flight snapshots reject and
+pre-repair events remain cold. Established-state exhaustion stays fail closed.
 
 At each consumed SlotProcessed FIFO fence, seal eligible keys before execution
 cache compaction. SlotCompleted is not execution completion. A view records
@@ -115,6 +130,32 @@ account-version references, capacity, conservative bytes, evictions and latest
 context. Per-signature traces and timing histograms remain best effort; missing
 steps are Unknown and do not override atomic totals or transport loss logs.
 Receipt-based Monitor `shred_lead_ms` still differs from prediction-ready lead.
+
+Dependency misses additionally classify outside-retained scopes, execution or
+prediction account admission, installation, missing/ahead baseline and historical
+coverage. This is a best-effort second local inspection after rejection, not an
+atomic snapshot of its original cause; contention has its own bucket. Independent
+impact-stage totals identify where the existing protocol estimator rejected a
+view (pool/relationships/mint/vault/config/bitmap/bin/quote). A stage is not a
+full root cause, and the original Unsupported/State/Arithmetic/Coverage error
+semantics remain unchanged. Neither diagnostic authorizes repair of that event.
+
+Stage/error-class matrix counters preserve the exact rejection class even when
+signature traces lose an update. Unsubscribed pricing diagnostics additionally
+separate an unretained hint set, whole-set account budget and pending plan work;
+these are still secondary observations rather than atomic causal snapshots.
+
+With SEARCHER_SHRED_DIAGNOSTICS_ENABLED, a separate nonblocking comparison cache
+joins supported estimates, including below-materiality swaps, to executed movement
+by signature/slot/pool. It retains at most8192 records for5s and128 pending exports.
+It reports estimate/execution observations, matched counterpart records, expiry,
+eviction, contention and export drops. Matching with unknown executed movement is
+not numerical parity. Original ingress and post-estimate local Instant timestamps
+produce signed receipt and estimate-ready leads; neither is Trigger/client
+readiness or landing time. Prior-slot state can differ from actual pre-invocation
+state, so numerical differences require attribution rather than invented tolerance.
+This instrumentation never changes policy, emits a Trigger or requests RPC. Major
+prediction/confirmation and real client readiness gates remain independent.
 
 A prior-slot view is not the exact pre-invocation state: earlier transactions in
 that target slot are not locally replayed. The pinned Entry feed supplies slot,

@@ -188,10 +188,149 @@ fn version_pressure_and_conflicts_are_not_silent_drops() {
     let mut conflict = account(1, 12, 1);
     conflict.data = vec![9];
     assert!(c.write(conflict, false).is_err());
-    for n in 2..=128 {
+    for n in 2..=4096 {
         c.write(account(1, 12, n), false).unwrap();
     }
-    assert!(c.write(account(1, 12, 129), false).is_err());
+    assert!(c.write(account(1, 12, 4097), false).is_err());
+    let mut slots = ready_cache();
+    for slot in 12..140 {
+        slots.write(account(1, slot, 1), false).unwrap();
+    }
+    assert_eq!(
+        slots.write(account(1, 140, 1), false),
+        Err(WriteFailure::VersionCapacity)
+    );
+}
+
+#[test]
+fn same_slot_coalescing_keeps_final_payload_and_detects_older_conflicts() {
+    let mut c = ready_cache();
+    c.history.capacity = 32;
+    c.seal_history();
+    for n in (1..=1000).rev() {
+        let mut update = account(1, 12, n);
+        update.data = n.to_le_bytes().to_vec();
+        c.write(update, false).unwrap();
+    }
+    assert_eq!(c.same_slot_coalesced, 999);
+    assert_eq!(c.cold_write_repairs, 0);
+    let mut replay = account(1, 12, 1);
+    replay.data = 1_u64.to_le_bytes().to_vec();
+    c.write(replay.clone(), false).unwrap();
+    replay.data = vec![9];
+    assert_eq!(
+        c.write(replay, false),
+        Err(WriteFailure::ConflictingVersion)
+    );
+    c.completed(1, 12, Instant::now());
+    c.seal_history();
+    let now = Instant::now();
+    let keys = BTreeSet::from([a(1)]);
+    let prior = c
+        .historical(None, 12, now, Duration::from_secs(1), 32, &keys)
+        .unwrap();
+    assert_eq!(
+        prior.project(&keys).unwrap().accounts[&a(1)]
+            .as_ref()
+            .unwrap()
+            .slot,
+        11
+    );
+    assert_eq!(
+        view(&c, 12).unwrap().accounts[&a(1)]
+            .as_ref()
+            .unwrap()
+            .local_sequence,
+        1000
+    );
+    c.compact();
+    // Fingerprint storage is charged and released with the consumed slot.
+    assert_eq!(c.bytes(), c.history.bytes() + 8);
+}
+
+#[test]
+fn cold_pressure_requires_a_covering_baseline_and_preserves_other_ready_keys() {
+    let mut c = ready_cache();
+    let cold = BTreeSet::from([a(3)]);
+    let hot = BTreeSet::from([a(1), a(2)]);
+    c.replace_plan(Plan {
+        generation: 2,
+        accounts: BTreeSet::from([a(1), a(2), a(3)]),
+    });
+    c.completed(2, 12, Instant::now());
+    for slot in 200..328 {
+        c.write(account(3, slot, 1), false).unwrap();
+    }
+    // The arriving slot is older than discarded future writes: floor must be327.
+    c.write(account(3, 199, 1), false).unwrap();
+    assert_eq!(c.cold_write_repairs, 1);
+    assert_eq!(c.installation_floor(&cold), Some(327));
+    assert!(c.needs_baseline(&cold));
+    assert!(c
+        .view(&hot, 12, 32, Duration::from_secs(1), Instant::now())
+        .is_some());
+    assert!(c
+        .view(&cold, 12, 32, Duration::from_secs(1), Instant::now())
+        .is_none());
+    assert!(c.baseline(&cold, 326, vec![account(3, 326, 0)]).is_err());
+    c.write(account(3, 327, 2), false).unwrap(); // Covered by required future baseline, not READY.
+    assert!(c.needs_baseline(&cold));
+    c.baseline(&cold, 327, vec![account(3, 327, 0)]).unwrap();
+    assert!(c
+        .view(&cold, 12, 32, Duration::from_secs(1), Instant::now())
+        .is_none());
+    c.completed(2, 327, Instant::now());
+    assert!(c
+        .view(&cold, 327, 32, Duration::from_secs(1), Instant::now())
+        .is_some());
+}
+
+#[test]
+fn cold_byte_pressure_repairs_only_unknown_keys_and_raises_the_rpc_floor() {
+    let mut c = ready_cache();
+    c.replace_plan(Plan {
+        generation: 2,
+        accounts: BTreeSet::from([a(1), a(2), a(3)]),
+    });
+    c.completed(2, 12, Instant::now());
+    c.write(account(3, 13, 1), false).unwrap();
+    assert!(c.bytes() > 1);
+    c.trim_history(1);
+    assert_eq!(c.bytes(), 1);
+    assert_eq!(c.cold_write_repairs, 1);
+    assert_eq!(c.installation_floor(&BTreeSet::from([a(3)])), Some(13));
+    assert!(view(&c, 12).is_some());
+    assert!(c
+        .baseline(&BTreeSet::from([a(3)]), 12, vec![account(3, 12, 0)])
+        .is_err());
+}
+
+#[test]
+fn cold_fingerprint_exhaustion_cannot_retroactively_authorize_the_original_event() {
+    let mut c = ready_cache();
+    c.history.capacity = 32;
+    let keys = BTreeSet::from([a(3)]);
+    c.replace_plan(Plan {
+        generation: 2,
+        accounts: BTreeSet::from([a(1), a(2), a(3)]),
+    });
+    c.completed(2, 12, Instant::now());
+    let received = Instant::now();
+    for version in 1..=5000 {
+        c.write(account(3, 13, version), false).unwrap();
+    }
+    assert_eq!(c.cold_write_repairs, 1);
+    assert_eq!(c.installation_floor(&keys), Some(13));
+    assert!(c.needs_baseline(&keys));
+    c.baseline(&keys, 13, vec![account(3, 13, 0)]).unwrap();
+    c.completed(2, 13, Instant::now());
+    c.seal_history();
+    assert!(c
+        .historical(None, 14, received, Duration::from_secs(1), 32, &keys)
+        .is_none());
+    assert!(c
+        .historical(None, 14, Instant::now(), Duration::from_secs(1), 32, &keys)
+        .is_some());
 }
 #[test]
 fn baseline_keeps_writes_newer_than_confirmed_bank() {
@@ -1282,6 +1421,110 @@ fn changing_prediction_bins_replaces_the_pool_set_without_unbounded_growth() {
     let recipe = &s.recipes[&req.scope];
     assert_eq!(recipe.prediction_keys, BTreeSet::from([pool, a(199)]));
     assert_eq!(recipe.prediction_sets.len(), 1);
+}
+
+#[test]
+fn ordinary_pricing_seeds_and_intent_hints_do_not_remove_each_others_dependencies() {
+    use arb_protocol_adapters::{meteora, pump};
+    let (h, req) = prepared_family();
+    let mut pool = account(2, 11, 0);
+    pool.owner = pump::program_id();
+    pool.data = vec![0; pump::POOL_PREFIX_LEN];
+    pool.data[..8].copy_from_slice(&pump::POOL_DISCRIMINATOR);
+    pool.data[43..75].copy_from_slice(&a(1).to_bytes());
+    let mut pair = account(3, 11, 0);
+    pair.owner = meteora::program_id();
+    pair.data = vec![0; meteora::LB_PAIR_PREFIX_LEN];
+    pair.data[..8].copy_from_slice(&meteora::LB_PAIR_DISCRIMINATOR);
+    pair.data[88..120].copy_from_slice(&a(140).to_bytes());
+    pair.data[120..152].copy_from_slice(&a(141).to_bytes());
+    {
+        let mut s = h.state.write().unwrap();
+        s.cache.history.capacity = 32;
+        s.cache
+            .baseline(&initial_keys(&req), 11, vec![account(1, 11, 0), pool, pair])
+            .unwrap();
+    }
+    h.seed_prediction_dependencies();
+    let initial = h.state.read().unwrap().recipes[&req.scope]
+        .prediction_keys
+        .clone();
+    assert!(initial.contains(&a(140)) && initial.contains(&a(141)));
+    // A Pump Entry previously replaced the shared seed and removed DLMM mints.
+    h.hint_prediction(req.scope.pump_pool(), &[req.scope.pump_pool(), a(150)]);
+    assert!(initial.is_subset(&h.state.read().unwrap().recipes[&req.scope].prediction_keys));
+    h.hint_prediction(a(3), &[a(3), a(151)]);
+    h.seed_prediction_dependencies();
+    let s = h.state.read().unwrap();
+    let recipe = &s.recipes[&req.scope];
+    assert!(initial.is_subset(&recipe.prediction_keys));
+    assert!(recipe.prediction_keys.contains(&a(151)));
+    assert!(recipe.prediction_keys.contains(&a(150)));
+    // Old dynamic bins can still be replaced without accumulating forever.
+    drop(s);
+    h.hint_prediction(a(3), &[a(3), a(152)]);
+    assert!(!h.state.read().unwrap().recipes[&req.scope]
+        .prediction_keys
+        .contains(&a(151)));
+}
+
+#[test]
+fn dependency_diagnostics_distinguish_unretained_budget_and_baseline_without_repair() {
+    use super::prediction::DependencyMiss;
+    let (mut h, req) = prepared_family();
+    let keys = BTreeSet::from([a(250)]);
+    assert!(matches!(
+        h.dependency_miss(a(251), &keys),
+        DependencyMiss::OutsideRetained
+    ));
+    {
+        let mut s = h.state.write().unwrap();
+        s.recipes.get_mut(&req.scope).unwrap().account_admitted_at = None;
+    }
+    assert!(matches!(
+        h.dependency_miss(req.scope.pump_pool(), &keys),
+        DependencyMiss::ExecutionUnadmitted
+    ));
+    {
+        let mut s = h.state.write().unwrap();
+        s.recipes.get_mut(&req.scope).unwrap().account_admitted_at = Some(Instant::now());
+    }
+    assert!(matches!(
+        h.dependency_miss(req.scope.pump_pool(), &keys),
+        DependencyMiss::PredictionUnadmitted
+    ));
+    let mut s = h.state.write().unwrap();
+    let mut plan = s.cache.plan.clone();
+    plan.generation += 1;
+    plan.accounts.insert(a(250));
+    s.cache.replace_plan(plan.clone());
+    drop(s);
+    assert!(matches!(
+        h.dependency_miss(req.scope.pump_pool(), &keys),
+        DependencyMiss::Installation
+    ));
+    h.state
+        .write()
+        .unwrap()
+        .cache
+        .completed(plan.generation, 12, Instant::now());
+    assert!(matches!(
+        h.dependency_miss(req.scope.pump_pool(), &keys),
+        DependencyMiss::Baseline
+    ));
+    assert!(h.state.read().unwrap().cache.needs_baseline(&keys));
+    h.state.write().unwrap().cache.history.capacity = 32;
+    let future = BTreeSet::from([a(249)]);
+    h.hint_prediction(req.scope.pump_pool(), &[a(249)]);
+    assert!(matches!(
+        h.dependency_miss(req.scope.pump_pool(), &future),
+        DependencyMiss::PlanPending
+    ));
+    h.config.max_accounts = h.state.read().unwrap().cache.plan.accounts.len();
+    assert!(matches!(
+        h.dependency_miss(req.scope.pump_pool(), &future),
+        DependencyMiss::PredictionAccountBudget
+    ));
 }
 
 #[tokio::test]

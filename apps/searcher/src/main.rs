@@ -1192,6 +1192,7 @@ async fn main() -> Result<()> {
                                 );
                                 let signature = match &material_observation { SwapObservation::Pump {id,..}|SwapObservation::Meteora{id,..}=>&id.signature };
                                 if shred_enabled { material_runtime.compare_executed(signature,material_observation.pool(),evaluation.price_move_bps); }
+                                if shred_enabled { shred.stats.parity.execution(signature,material_observation.slot(),material_observation.pool(),evaluation.price_move_bps,material_observation.ingress_observed_at()); }
                                 if is_pump {
                                     if let Some(movement_bps) = evaluation.price_move_bps {
                                         material_runtime.diagnostics.pump_movement_computed =

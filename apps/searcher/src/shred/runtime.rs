@@ -116,9 +116,14 @@ impl ShredHandle {
 #[derive(Default)]
 pub struct ShredStats {
     pub diagnostics: Diagnostics,
+    pub parity: super::parity::ParityDiagnostics,
     pub local_state_hits: AtomicU64,
     pub local_state_misses: AtomicU64,
     pub history_miss_reasons: [AtomicU64; 10],
+    pub dependency_miss_reasons: [AtomicU64; crate::prewarm::prediction::DependencyMiss::ALL.len()],
+    pub impact_failure_stages: [AtomicU64; arb_protocol_adapters::impact::ImpactStage::ALL.len()],
+    pub impact_failure_details:
+        [[AtomicU64; 4]; arb_protocol_adapters::impact::ImpactStage::ALL.len()],
     pub alt_background_started: AtomicU64,
     pub alt_background_ok: AtomicU64,
     pub alt_background_failed: AtomicU64,
@@ -134,6 +139,23 @@ pub struct ShredStats {
     queue_dropped: AtomicU64,
 }
 impl ShredStats {
+    fn record_impact_failure(
+        &self,
+        event: &IntentEvent,
+        failure: arb_protocol_adapters::impact::ImpactFailure,
+    ) {
+        use arb_protocol_adapters::impact::ImpactError;
+        let (index, reason) = match failure.error {
+            ImpactError::Unsupported => (0, "impact-unsupported"),
+            ImpactError::State => (1, "impact-state"),
+            ImpactError::Arithmetic => (2, "impact-arithmetic"),
+            ImpactError::Coverage => (3, "impact-coverage"),
+        };
+        self.impact_failure_stages[failure.stage as usize].fetch_add(1, Ordering::Relaxed);
+        self.impact_failure_details[failure.stage as usize][index].fetch_add(1, Ordering::Relaxed);
+        self.diagnostics.point(&event.signature, event.slot, reason);
+        self.unknown_impact.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn report_local(&self) {
         let reasons = crate::prewarm::prediction::HistoryMiss::ALL
             .into_iter()
@@ -144,7 +166,44 @@ impl ShredStats {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        let values = serde_json::json!({"local_state_hits":self.local_state_hits.load(Ordering::Relaxed),"local_state_misses":self.local_state_misses.load(Ordering::Relaxed),"history_misses":reasons,"alt_background_started":self.alt_background_started.load(Ordering::Relaxed),"alt_background_ok":self.alt_background_ok.load(Ordering::Relaxed),"alt_background_failed":self.alt_background_failed.load(Ordering::Relaxed)});
+        let dependencies = crate::prewarm::prediction::DependencyMiss::ALL
+            .into_iter()
+            .map(|reason| {
+                (
+                    format!("{reason:?}"),
+                    self.dependency_miss_reasons[reason as usize].load(Ordering::Relaxed),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let impact = arb_protocol_adapters::impact::ImpactStage::ALL
+            .into_iter()
+            .map(|stage| {
+                (
+                    format!("{stage:?}"),
+                    self.impact_failure_stages[stage as usize].load(Ordering::Relaxed),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let impact_details = arb_protocol_adapters::impact::ImpactStage::ALL
+            .into_iter()
+            .map(|stage| {
+                (
+                    format!("{stage:?}"),
+                    ["unsupported", "state", "arithmetic", "coverage"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, name)| {
+                            (
+                                name,
+                                self.impact_failure_details[stage as usize][index]
+                                    .load(Ordering::Relaxed),
+                            )
+                        })
+                        .collect::<BTreeMap<_, _>>(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let values = serde_json::json!({"local_state_hits":self.local_state_hits.load(Ordering::Relaxed),"local_state_misses":self.local_state_misses.load(Ordering::Relaxed),"history_misses":reasons,"dependency_misses":dependencies,"impact_failure_stages":impact,"impact_failure_details":impact_details,"supported_estimate_comparisons":self.parity.snapshot(),"alt_background_started":self.alt_background_started.load(Ordering::Relaxed),"alt_background_ok":self.alt_background_ok.load(Ordering::Relaxed),"alt_background_failed":self.alt_background_failed.load(Ordering::Relaxed)});
         tracing::info!(diagnostic_json=%values,"shred local state counters");
     }
     #[must_use]
@@ -176,6 +235,9 @@ pub fn spawn(
     let (commands, command_receiver) = mpsc::channel(config.queue_capacity);
     let (signal_sender, signals) = mpsc::channel(config.queue_capacity);
     let stats = Arc::new(ShredStats {
+        parity: super::parity::ParityDiagnostics::new(
+            config.diagnostics_enabled && config.mode != super::config::SignalMode::Yellowstone,
+        ),
         diagnostics: Diagnostics::new(
             config.diagnostics_enabled && config.mode != super::config::SignalMode::Yellowstone,
         ),
@@ -473,7 +535,7 @@ pub(crate) fn predict_local(
         .ok_or(crate::prewarm::prediction::HistoryMiss::Disabled)
         .and_then(|w| {
             w.prediction_view_result(
-                &dependencies.into_iter().collect(),
+                &dependencies.iter().copied().collect(),
                 None,
                 event.slot,
                 event.received_at,
@@ -484,6 +546,13 @@ pub(crate) fn predict_local(
     let selected = match selected {
         Ok(view) => view,
         Err(reason) => {
+            if reason == crate::prewarm::prediction::HistoryMiss::Dependencies {
+                if let Some(warm) = warm {
+                    let detail = warm
+                        .dependency_miss(event.intent.pool(), &dependencies.into_iter().collect());
+                    stats.dependency_miss_reasons[detail as usize].fetch_add(1, Ordering::Relaxed);
+                }
+            }
             stats.local_state_misses.fetch_add(1, Ordering::Relaxed);
             stats.history_miss_reasons[reason as usize].fetch_add(1, Ordering::Relaxed);
             stats.unknown_state.fetch_add(1, Ordering::Relaxed);
@@ -506,7 +575,13 @@ pub(crate) fn predict_local(
     };
     diagnostics.point(&event.signature, event.slot, "estimate-start");
     let _timer = diagnostics.timer("impact-estimate");
-    match predict_signal(event, &baseline, policy, config.max_visited_bins) {
+    match predict_signal_detailed(
+        event,
+        &baseline,
+        policy,
+        config.max_visited_bins,
+        Some(&stats.parity),
+    ) {
         Ok(Some(signal)) => {
             if event.received_at.elapsed() > config.max_age
                 || warm.is_none_or(|w| !w.valid_epoch(selected.epoch))
@@ -525,16 +600,7 @@ pub(crate) fn predict_local(
             diagnostics.point(&event.signature, event.slot, "impact-non-material");
             stats.non_material.fetch_add(1, Ordering::Relaxed);
         }
-        Err(error) => {
-            let reason = match error {
-                arb_protocol_adapters::impact::ImpactError::Unsupported => "impact-unsupported",
-                arb_protocol_adapters::impact::ImpactError::State => "impact-state",
-                arb_protocol_adapters::impact::ImpactError::Arithmetic => "impact-arithmetic",
-                arb_protocol_adapters::impact::ImpactError::Coverage => "impact-coverage",
-            };
-            diagnostics.point(&event.signature, event.slot, reason);
-            stats.unknown_impact.fetch_add(1, Ordering::Relaxed);
-        }
+        Err(failure) => stats.record_impact_failure(event, failure),
     }
 }
 
@@ -547,15 +613,27 @@ pub fn predict_signal(
     policy: MaterialEventPolicy,
     max_bins: usize,
 ) -> Result<Option<MaterialSignal>, arb_protocol_adapters::impact::ImpactError> {
+    predict_signal_detailed(event, state, policy, max_bins, None).map_err(|failure| failure.error)
+}
+
+fn predict_signal_detailed(
+    event: &IntentEvent,
+    state: &StateVersion,
+    policy: MaterialEventPolicy,
+    max_bins: usize,
+    parity: Option<&super::parity::ParityDiagnostics>,
+) -> Result<Option<MaterialSignal>, arb_protocol_adapters::impact::ImpactFailure> {
     if state.slot == 0 || state.slot >= event.slot || state.version == 0 {
-        return Err(arb_protocol_adapters::impact::ImpactError::State);
+        return Err(arb_protocol_adapters::impact::ImpactError::State.into());
     }
     if state.accounts.iter().any(|a| a.slot > state.slot) {
-        return Err(arb_protocol_adapters::impact::ImpactError::State);
+        return Err(arb_protocol_adapters::impact::ImpactError::State.into());
     }
     let timestamp = i64::try_from(event.received_at_unix_ms / 1000)
         .map_err(|_| arb_protocol_adapters::impact::ImpactError::State)?;
-    let impact = event.intent.predict(&state.accounts, timestamp, max_bins)?;
+    let impact = event
+        .intent
+        .predict_detailed(&state.accounts, timestamp, max_bins)?;
     let movement = match impact.movement {
         ImpactMovement::Pump {
             kind,
@@ -578,6 +656,22 @@ pub fn predict_signal(
             bin_step,
         } => Some(meteora_bin_movement_bps(start_bin, end_bin, bin_step)),
     };
+    if let (Some(parity), Some(movement_bps)) = (parity, movement) {
+        parity.estimate(
+            &event.signature,
+            event.slot,
+            impact.pool,
+            super::parity::Estimate {
+                state_slot: state.slot,
+                state_version: state.version,
+                received: event.received_at,
+                ready: Instant::now(),
+                movement_bps,
+                material: movement_bps >= policy.minimum_price_move_bps
+                    && impact.quote_lamports >= policy.minimum_quote_lamports,
+            },
+        );
+    }
     let Some(price_move_bps) = movement.filter(|v| *v >= policy.minimum_price_move_bps) else {
         return Ok(None);
     };
@@ -654,6 +748,41 @@ mod tests {
             )
             .unwrap(),
         }
+    }
+
+    #[test]
+    fn protocol_failure_matrix_retains_error_class_with_signature_diagnostics_disabled() {
+        use arb_protocol_adapters::impact::{ImpactError, ImpactFailure, ImpactStage};
+        let stats = ShredStats::default();
+        let event = prediction_event("not-exported");
+        for (index, error) in [
+            ImpactError::Unsupported,
+            ImpactError::State,
+            ImpactError::Arithmetic,
+            ImpactError::Coverage,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            stats.record_impact_failure(
+                &event,
+                ImpactFailure {
+                    error,
+                    stage: ImpactStage::MeteoraMintX,
+                },
+            );
+            assert_eq!(
+                stats.impact_failure_details[ImpactStage::MeteoraMintX as usize][index]
+                    .load(Ordering::Relaxed),
+                1
+            );
+        }
+        assert!(!stats.diagnostics.enabled());
+        assert_eq!(stats.snapshot().unknown_impact, 4);
+        assert_eq!(
+            stats.impact_failure_stages[ImpactStage::MeteoraMintX as usize].load(Ordering::Relaxed),
+            4
+        );
     }
 
     struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);

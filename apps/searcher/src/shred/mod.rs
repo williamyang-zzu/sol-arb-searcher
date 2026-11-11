@@ -3,6 +3,7 @@
 pub mod config;
 pub mod diagnostics;
 mod lookup;
+pub mod parity;
 pub mod runtime;
 pub mod transaction;
 pub mod transport;
