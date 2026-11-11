@@ -17,6 +17,13 @@ Additional holder-reward modes were observed. This is a concrete pool-state
 compatibility gap even while instruction-v2 recognition is deferred; it is not
 resolved by the binary hash match or by positive decoding of other pools.
 
+The [wallet follow-up](pool-wallet-readiness-audit-2026-11-11.md) defines a
+conservative diagnostic pool subset and confirms both previously cold fallback
+targets currently lack their canonical ATAs. Historical per-guard causes remain
+unknown; new typed ingress/validation diagnostics preserve all readiness and fund
+guards. A separate existing-account candidate is available for further checks,
+not yet a positive major-prediction or transaction-simulation result.
+
 The 2026-11-11 post-run exclusion audit found a protocol-coverage gap: real
 Legacy/v0 major events include Pump `buy_exact_quote_in_v2` / `sell_v2`, absent
 from the current protocol pin and estimator. Pump instruction `_v2` is independent

@@ -12,4 +12,6 @@
 - Only proven managed, zero-balance, unreferenced, drained accounts may close.
 - Current legacy catalogs do not prove management provenance; migrate conservatively.
 - Use bounded actor state and account-level expiry watermarks, not unbounded transaction lists.
+- Preserve typed local miss reasons at original Trigger ingress. Background account-prerequisite validity is not certificate publication or retroactive READY proof.
+- Keep diagnostic transition state bounded by admitted records; remove it on safe descriptor eviction/confirmed closure. Admission retry counts are not distinct targets or RPC counts.
 - Keep query/control RPC separate from the Sender submission interface and budget.

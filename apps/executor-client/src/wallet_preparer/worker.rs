@@ -53,6 +53,8 @@ pub(super) struct Worker {
         arb_contracts::account_preparation::AccountPreparationHint,
     >,
     referenced_mints: BTreeSet<arb_contracts::Address>,
+    // At most one finite diagnostic status per admitted journal record.
+    validation_status: BTreeMap<WalletKey, &'static str>,
 }
 
 impl Worker {
@@ -85,6 +87,7 @@ impl Worker {
             last_batch: None,
             scope_hints: BTreeMap::new(),
             referenced_mints: BTreeSet::new(),
+            validation_status: BTreeMap::new(),
         }
     }
     fn stopped(&self) -> bool {
@@ -167,6 +170,7 @@ impl Worker {
                         .entries
                         .remove(&old.key);
                     self.idle_since.remove(&old.key);
+                    self.validation_status.remove(&old.key);
                 } else {
                     self.local
                         .stats
@@ -382,11 +386,38 @@ impl Worker {
                 .get(&spec.mint)
                 .and_then(Option::as_ref)
                 .is_some_and(|a| a.supported_mint_account_size(spec.token_program).is_some());
+            let shared_valid = valid_token(accounts.user_wsol, shared);
+            let target_valid = valid_token(accounts.user_target, spec);
+            let pending = self
+                .journal
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.key == r.key);
             let good = mint_supported
-                && valid_token(accounts.user_wsol, shared)
-                && valid_token(accounts.user_target, spec)
+                && shared_valid
+                && target_valid
                 && (!required_cashback || cashback_ready)
-                && self.journal.pending.as_ref().is_none_or(|p| p.key != r.key);
+                && !pending;
+            let reason = if !mint_supported {
+                "mint-missing-or-unsupported"
+            } else if !shared_valid {
+                "shared-wsol-missing-or-invalid"
+            } else if target.is_none() {
+                "target-ata-missing"
+            } else if !target_valid {
+                "target-ata-invalid"
+            } else if required_cashback && !cashback_ready {
+                "cashback-prerequisite-missing"
+            } else if pending {
+                "account-operation-pending"
+            } else {
+                "account-prerequisites-valid"
+            };
+            if self.validation_status.insert(r.key, reason) != Some(reason) {
+                tracing::info!(target_mint = %r.key.mint, token_program = %r.key.token_program,
+                    reason, required_cashback, prerequisites_valid = good,
+                    "wallet target verification changed");
+            }
             {
                 let mut state = self.local.state.write().expect("wallet state");
                 let e = state
@@ -769,6 +800,7 @@ impl Worker {
                         .entries
                         .remove(&p.key);
                     self.idle_since.remove(&p.key);
+                    self.validation_status.remove(&p.key);
                     self.local.stats.closures.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -820,6 +852,11 @@ impl Worker {
             })
             .count();
         let s = &self.local.stats;
+        let admission_deferred_targets = self
+            .requirements
+            .keys()
+            .filter(|key| !state.entries.contains_key(key))
+            .count();
         let managed = self
             .journal
             .records
@@ -847,6 +884,8 @@ impl Worker {
             .try_fold(0_u64, u64::checked_add);
         tracing::info!(
             targets = state.entries.len(),
+            required_targets = self.requirements.len(),
+            admission_deferred_targets,
             ready,
             managed,
             legacy_unverified = legacy,
@@ -957,6 +996,57 @@ mod tests {
             .owner = Pubkey::new_from_array([222; 32]);
         w.apply_batch(&snapshot(&mock)).await.unwrap();
         assert!(w.local.acquire_key(key, false, Instant::now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn full_managed_catalog_blocks_admission_even_when_target_ata_exists() {
+        let old = key(1);
+        let new = key(2);
+        let (mut w, sender, mock) = worker(&[(old, false)], 1);
+        w.journal.records[0].ownership = Ownership::Managed {
+            creation_signature: solana_signature::Signature::from([1; 64]).to_string(),
+        };
+        mock.existing(w.trader, old, false);
+        mock.existing(w.trader, new, false);
+        sender.send_replace(Some(directory(&[(new, false)])));
+        w.update_membership();
+        w.apply_batch(&snapshot(&mock)).await.unwrap();
+        assert_eq!(w.journal.records.len(), 1);
+        assert!(w.requirements.contains_key(&new));
+        assert_eq!(
+            w.local
+                .acquire_key_diagnosed(new, false, Instant::now())
+                .err(),
+            Some(super::super::WalletAdmissionMiss::EntryMissing)
+        );
+        assert!(w.local.stats.capacity_deferred.load(Ordering::Relaxed) > 0);
+        assert_eq!(mock.mutations.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn validation_diagnostics_distinguish_absent_and_invalid_target_accounts() {
+        let key = key(1);
+        let (mut w, _, mock) = worker(&[(key, false)], 1);
+        mock.existing(w.trader, key, false);
+        let mut batch = snapshot(&mock);
+        let target = key.spec(w.trader).address;
+        batch.accounts.insert(target, None);
+        w.apply_batch(&batch).await.unwrap();
+        assert_eq!(w.validation_status[&key], "target-ata-missing");
+        let mut batch = snapshot(&mock);
+        batch
+            .accounts
+            .get_mut(&target)
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .data[108] = 0;
+        w.apply_batch(&batch).await.unwrap();
+        assert_eq!(w.validation_status[&key], "target-ata-invalid");
+        w.apply_batch(&snapshot(&mock)).await.unwrap();
+        assert_eq!(w.validation_status[&key], "account-prerequisites-valid");
+        assert_eq!(w.validation_status.len(), 1);
+        assert_eq!(mock.mutations.load(Ordering::Relaxed), 0);
     }
 
     fn managed_idle(worker: &mut Worker, key: WalletKey) {

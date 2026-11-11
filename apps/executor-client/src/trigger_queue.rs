@@ -76,9 +76,19 @@ impl TriggerQueue {
             .read()
             .expect("trigger wallet attachment")
             .clone();
-        let wallet_lease = wallet
-            .as_ref()
-            .and_then(|wallet| wallet.acquire(&trigger.candidate, received));
+        let wallet_lease = wallet.as_ref().and_then(|wallet| {
+            match wallet.acquire_diagnosed(&trigger.candidate, received) {
+                Ok(lease) => Some(lease),
+                Err(reason) => {
+                    tracing::info!(trigger_id = ?trigger.trigger_id,
+                        target_mint = %trigger.candidate.key.target_mint,
+                        needs_cashback = trigger.candidate.market.pump_is_cashback_coin,
+                        reason = reason.label(),
+                        "local wallet ingress not ready");
+                    None
+                }
+            }
+        });
         if self.is_revoked(trigger.trigger_id).await {
             return false;
         }

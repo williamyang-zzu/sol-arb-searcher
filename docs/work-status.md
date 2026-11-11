@@ -1,5 +1,45 @@
 # Current work status
 
+## Pool scope and wallet miss follow-up — 2026-11-11 (diagnosed; no fund actions)
+
+Base9f190374289a4e976a25ed62250ebf7c61434b15,initially clean. User committed prior
+audit. [Detailed report](pool-wallet-readiness-audit-2026-11-11.md),evidence
+`/root/mev/arb-runtime/runs/pool-wallet-readiness-audit-20261111T090659Z-c7ed43`.
+Pumpv2 implementation remains deferred;no Program/pin/IDL/schema/strategy/funds
+or admission-rule change. No service,startup signer load,simulation,ATA ops/send.
+
+Prior current31Pump samples:1ordinary zero-VQR/no-pending-fee first candidate,
+14ordinary nonnegative/pending-fee candidates requiring quote parity,1cashback
+separate regression,6negative parser rejects excluded,9holder-reward deferred.
+These are diagnostic groups,NOT a permanent/tradable allowlist or live READY proof.
+
+Historical early-sim's2executed Triggers at13:36:19.083/13:42:50.300Shanghai both
+failed local wallet admission. Current public-key-only EXECUTOR_RPC_URL probe
+shows both target ATAs absent;both Token2022mints/sharedWSOL/cashback prerequisites
+valid. Existing public management metadata has50records(28Managed/15Legacy/7External),
+unchanged sinceNov5;neither target is in its persisted initial set. In-memory
+External replacement means this is NOT exact historical entry-missing proof.
+Historical per-guard subcause remainsUnknown;current absence cannot fill that gap.
+Full catalog capacity independently blocks new validation even for existing ATAs,
+reproduced offline;capacity_deferred38593 was repeated admissions,not RPC/Token count.
+
+Minimal repair:typed local guard reasons at original ingress,correlated Trigger ID;
+bounded per-target verification transitions;required/admission-deferred counts.
+Same admission rules/nonblocking leases/original ingress,cold skip,Monitor category
+and all spending guards. No directory expansion/deletion. Query-only unsigned
+example uses public signer and production account checks,never a signing key.
+Existing capacity variable gets precise adjacent .env.example comments;no newvars.
+7read-only public requests succeeded,0errors/429/retries. Additional existing-catalog
+ordinary candidate has current account prerequisites,NOT live READY/quote/simulation.
+
+Rust/Cargo1.89.0;full locked/offline workspace508passed,0failed,3externalSurfpool
+ignored/unrun. Initial sandbox denied4loopback binds;permitted full rerun passed.
+Strictworkspace all-targetClippy,fmt and all3Release binaries+diagnostic build pass.
+Five new regressions cover diagnostics and preserved cold/capacity/account guards.
+No commit/push. Next:prepare no-send/independently-no-ATA end-to-end acceptance
+using a revalidated existing-account candidate;fee/route/Program/majorShred gates
+remainOPEN. Do not rescue either expired event or infer new fund authorization.
+
 ## Read-only deployed artifact and pool audit — 2026-11-11 (identity verified; state incompatibility observed)
 
 Basec476d6551acf71a563eec61dde0d04634164df72,initially clean. Details and exact

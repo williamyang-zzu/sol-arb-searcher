@@ -114,6 +114,45 @@ pub struct WalletReadiness {
     directory_max_age: Duration,
 }
 
+/// Local admission evidence only; never initiates repair or changes eligibility.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WalletAdmissionMiss {
+    Stopped,
+    DirectoryUnknown,
+    DirectoryNotAuthoritative,
+    DirectoryExpired,
+    DirectoryAfterIngress,
+    StateUnavailable,
+    EntryMissing,
+    CertificateMissing,
+    ReadyAfterIngress,
+    CertificateFuture,
+    CertificateExpired,
+    CashbackMissing,
+    Draining,
+}
+
+impl WalletAdmissionMiss {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::DirectoryUnknown => "directory-unknown",
+            Self::DirectoryNotAuthoritative => "directory-not-authoritative",
+            Self::DirectoryExpired => "directory-expired",
+            Self::DirectoryAfterIngress => "directory-after-ingress",
+            Self::StateUnavailable => "local-state-unavailable",
+            Self::EntryMissing => "entry-not-admitted",
+            Self::CertificateMissing => "certificate-missing",
+            Self::ReadyAfterIngress => "ready-after-ingress",
+            Self::CertificateFuture => "certificate-future",
+            Self::CertificateExpired => "certificate-expired",
+            Self::CashbackMissing => "cashback-prerequisite-missing",
+            Self::Draining => "account-draining",
+        }
+    }
+}
+
 struct ProofOwner(WalletReadiness);
 impl Drop for ProofOwner {
     fn drop(&mut self) {
@@ -189,57 +228,99 @@ impl WalletReadiness {
     /// Pure local try-read: contention skips instead of waiting for the actor.
     #[must_use]
     pub fn acquire(&self, candidate: &CandidateUpdate, received: Instant) -> Option<WalletLease> {
-        self.acquire_key(
+        self.acquire_diagnosed(candidate, received).ok()
+    }
+
+    /// Same nonblocking admission and accounting, with a finite diagnostic reason.
+    /// # Errors
+    /// Returns the actual failed local guard; does not query or repair accounts.
+    pub fn acquire_diagnosed(
+        &self,
+        candidate: &CandidateUpdate,
+        received: Instant,
+    ) -> std::result::Result<WalletLease, WalletAdmissionMiss> {
+        self.acquire_key_diagnosed(
             WalletKey::from_candidate(candidate),
             candidate.market.pump_is_cashback_coin,
             received,
         )
     }
+    #[cfg(test)]
     fn acquire_key(
         &self,
         key: WalletKey,
         cashback: bool,
         received: Instant,
     ) -> Option<WalletLease> {
+        self.acquire_key_diagnosed(key, cashback, received).ok()
+    }
+
+    fn acquire_key_diagnosed(
+        &self,
+        key: WalletKey,
+        cashback: bool,
+        received: Instant,
+    ) -> std::result::Result<WalletLease, WalletAdmissionMiss> {
         let lease = (|| {
             if !self.running.load(Ordering::SeqCst) {
-                return None;
+                return Err(WalletAdmissionMiss::Stopped);
             }
             let directory = self.directory.borrow();
-            let sample = directory.as_ref()?;
-            if !sample.directory.authoritative
-                || sample.received.elapsed() > self.directory_max_age
-                || sample.continuous_since > received
-            {
-                return None;
+            let sample = directory
+                .as_ref()
+                .ok_or(WalletAdmissionMiss::DirectoryUnknown)?;
+            if !sample.directory.authoritative {
+                return Err(WalletAdmissionMiss::DirectoryNotAuthoritative);
             }
-            let state = self.state.try_read().ok()?;
-            let entry = state.entries.get(&key)?;
-            let cert = entry.certificate.as_ref()?;
+            if sample.received.elapsed() > self.directory_max_age {
+                return Err(WalletAdmissionMiss::DirectoryExpired);
+            }
+            if sample.continuous_since > received {
+                return Err(WalletAdmissionMiss::DirectoryAfterIngress);
+            }
+            let state = self
+                .state
+                .try_read()
+                .map_err(|_| WalletAdmissionMiss::StateUnavailable)?;
+            let entry = state
+                .entries
+                .get(&key)
+                .ok_or(WalletAdmissionMiss::EntryMissing)?;
+            let cert = entry
+                .certificate
+                .as_ref()
+                .ok_or(WalletAdmissionMiss::CertificateMissing)?;
             let now = Instant::now();
-            if cert.first_ready > received
-                || cert.verified_at > now
-                || cert.expires_at <= now
-                || (cashback && !cert.cashback)
-                || entry.gate.draining.load(Ordering::SeqCst)
-            {
-                return None;
+            if cert.first_ready > received {
+                return Err(WalletAdmissionMiss::ReadyAfterIngress);
+            }
+            if cert.verified_at > now {
+                return Err(WalletAdmissionMiss::CertificateFuture);
+            }
+            if cert.expires_at <= now {
+                return Err(WalletAdmissionMiss::CertificateExpired);
+            }
+            if cashback && !cert.cashback {
+                return Err(WalletAdmissionMiss::CashbackMissing);
+            }
+            if entry.gate.draining.load(Ordering::SeqCst) {
+                return Err(WalletAdmissionMiss::Draining);
             }
             entry.gate.users.fetch_add(1, Ordering::SeqCst);
             if entry.gate.draining.load(Ordering::SeqCst) {
                 entry.gate.users.fetch_sub(1, Ordering::SeqCst);
-                return None;
+                return Err(WalletAdmissionMiss::Draining);
             }
             entry
                 .gate
                 .last_used_ms
                 .fetch_max(unix_ms(), Ordering::SeqCst);
-            Some(WalletLease {
+            Ok(WalletLease {
                 key,
                 gate: entry.gate.clone(),
             })
         })();
-        if lease.is_some() {
+        if lease.is_ok() {
             self.stats.local_hits.fetch_add(1, Ordering::Relaxed);
         } else {
             self.stats.local_misses.fetch_add(1, Ordering::Relaxed);

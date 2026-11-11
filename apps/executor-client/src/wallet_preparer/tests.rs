@@ -367,6 +367,90 @@ fn cold_ingress_cannot_be_rescued_and_later_event_can_use_state() {
 }
 
 #[test]
+fn diagnosed_admission_separates_unadmitted_missing_and_late_certificates() {
+    let local = handle();
+    let key = key(1);
+    let ingress = Instant::now();
+    assert_eq!(
+        local.acquire_key_diagnosed(key, false, ingress).err(),
+        Some(WalletAdmissionMiss::EntryMissing)
+    );
+    let warmed = Instant::now();
+    ready(&local, key, warmed, warmed + Duration::from_secs(60), false);
+    assert_eq!(
+        local.acquire_key_diagnosed(key, false, ingress).err(),
+        Some(WalletAdmissionMiss::ReadyAfterIngress)
+    );
+    assert!(local
+        .acquire_key_diagnosed(key, false, Instant::now())
+        .is_ok());
+    local
+        .state
+        .write()
+        .unwrap()
+        .entries
+        .get_mut(&key)
+        .unwrap()
+        .certificate = None;
+    assert_eq!(
+        local
+            .acquire_key_diagnosed(key, false, Instant::now())
+            .err(),
+        Some(WalletAdmissionMiss::CertificateMissing)
+    );
+    assert_eq!(local.stats.local_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(local.stats.local_misses.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn diagnosed_admission_never_waits_for_a_busy_local_state() {
+    let local = handle();
+    let _writer = local.state.write().unwrap();
+    assert_eq!(
+        local
+            .acquire_key_diagnosed(key(1), false, Instant::now())
+            .err(),
+        Some(WalletAdmissionMiss::StateUnavailable)
+    );
+}
+
+#[test]
+fn diagnosed_admission_retains_expiry_cashback_and_draining_guards() {
+    let local = handle();
+    let key = key(1);
+    let now = Instant::now();
+    ready(&local, key, now, now + Duration::from_secs(60), false);
+    assert_eq!(
+        local.acquire_key_diagnosed(key, true, Instant::now()).err(),
+        Some(WalletAdmissionMiss::CashbackMissing)
+    );
+    local.state.read().unwrap().entries[&key]
+        .gate
+        .draining
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        local
+            .acquire_key_diagnosed(key, false, Instant::now())
+            .err(),
+        Some(WalletAdmissionMiss::Draining)
+    );
+    ready(&local, key, now, now, false);
+    assert_eq!(
+        local
+            .acquire_key_diagnosed(key, false, Instant::now())
+            .err(),
+        Some(WalletAdmissionMiss::CertificateExpired)
+    );
+    local.stop();
+    assert_eq!(
+        local
+            .acquire_key_diagnosed(key, false, Instant::now())
+            .err(),
+        Some(WalletAdmissionMiss::Stopped)
+    );
+}
+
+#[test]
 fn stale_wrong_program_cashback_and_draining_cannot_authorize() {
     let local = handle();
     let key = key(1);

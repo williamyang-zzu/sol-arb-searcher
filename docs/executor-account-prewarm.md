@@ -70,6 +70,16 @@ and its entries become protected `LegacyUnverified`, not managed ownership.
 Never mix wallets, delete catalogs to regain quota, or put runtime files in Git.
 Input journals are bounded to 1 MiB. Files are atomically persisted with mode0600.
 
+`ATA_PREPARER_MAX_TARGET_ATAS` bounds the shared journal/validation directory,
+not just new creations or active Searcher routes. It counts distinct
+`(mint, token_program)` records across Managed, LegacyUnverified and External
+ownership, defaults to50, and accepts1..50. Multiple routes share one record.
+Protected retained records continue occupying capacity even if inactive. New
+targets can be deferred despite an already existing ATA when no safely replaceable
+External descriptor is available. Do not delete management provenance to recover
+slots or mistake a full directory for a missing on-chain ATA. The Searcher route
+budget is independent; capacity is not a spending authorization.
+
 The independent flags, finite timings and budgets are documented in
 [.env.example](../.env.example). Budgets remain zero until the operator chooses
 values. A positive monotonic `ATA_PREPARER_BUDGET_EPOCH` identifies an authorized
@@ -161,3 +171,28 @@ for up to16 public mint strings in an input bounded to8192 bytes. Its query
 deadline is60s and it reports boolean current prerequisites by input index,
 without printing addresses. This is post-run evidence,not a historical snapshot
 or permission to repair/replay an expired Trigger.
+
+For a diagnostic that never loads a signing key, use the separately built
+`wallet-public-audit` example with one private run directory containing
+`wallet-public-input.json`: a public `signer` string and1..8 `targets`, each with
+public `mint` and explicit `needs_cashback`. It privately loads only
+`EXECUTOR_RPC_URL`, checks mainnet genesis, and reads confirmed accounts in batches
+of at most8, with at least1s request spacing,10s timeouts and no retry/redirect.
+It does not instantiate Executor configuration, a signer, wallet actor or journal;
+there are no simulation, account-operation or sending methods. Output files are
+create-new/mode0600. Current prerequisites do not prove historical ingress or a
+live READY certificate. The existing `wallet-readonly-probe` does load its configured
+signer internally; use the public-key-only tool when that is unnecessary.
+
+Local admission now logs `local wallet ingress not ready` with Trigger ID and a
+finite reason: directory unknown/stale/re-established, unadmitted entry, missing/
+expired/future or post-ingress certificate, missing cashback, draining, stopped or
+local-state contention. These are the actual initial local guard results; no new
+RPC, wait, rescue or eligibility rule is added. Monitor retains the compatible
+`wallet-prewarm-not-ready` category. Background `wallet target verification changed`
+logs distinguish missing/unsupported mint, invalid shared WSOL, absent/invalid
+target ATA, missing cashback and pending operation. A valid prerequisite message
+is not itself proof publication. Transition state is bounded by admitted records.
+Periodic diagnostics add `required_targets` and `admission_deferred_targets`.
+`capacity_deferred` remains cumulative admission attempts, not distinct Tokens,
+Triggers, RPC requests or failed transactions.
