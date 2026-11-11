@@ -5,6 +5,12 @@ ordinary supported estimate comparisons and a real full-account reconnect observ
 (2026-11-11). Major prediction→Trigger→client and useful material lead gates remain OPEN.
 See `work-status.md` for the exact checkpoint and remaining gates.
 
+The [legacy24-byte audit](pump-legacy24-compat-2026-11-11.md) isolates a separate
+old Pump `buy_exact_quote_in` encoding gap. Saved successful24-byte instructions
+fail the current25-byte parser guard. Local variants and public SDK definitions
+do not establish omitted `track_volume` semantics or a deployment boundary;
+production acceptance remains unchanged. This is not instruction-v2 support.
+
 The [cohort/wallet follow-up](shred-cohort-wallet-repair-2026-11-11.md) preserves
 execution-first admission while fixing pricing-cohort priority and retaining
 bounded failure evidence under the original selection guard (ADR-090). A

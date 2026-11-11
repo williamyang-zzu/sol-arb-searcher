@@ -1,5 +1,28 @@
 # Current work status
 
+## PumpSwap legacy24-byte verification — 2026-11-11 (audit complete; semantics OPEN)
+
+Base27d04dffb01e935aa69689aebf3a1592d48c847e,initially clean. User paused proxy;
+no services started. [Detailed audit](pump-legacy24-compat-2026-11-11.md),evidence
+`/root/mev/arb-runtime/runs/pump24-compat-20261111T143736Z-76765e`.
+Reused4saved successful Legacy oldbuy_exact_quote_in transactions;0newRPC/simulation/
+accountoperations/send. OfflineRust diagnostic exercises existing SDK/resolver/
+protocoldecoder/transactionextractor. All4×6expectedparseroutcomes verified:
+original24rejects;25ending0/1passesbothdecode+extract;23,invalidbool2,26reject.
+This isolates the immediate wire guard,not omitted-field semantics or laterREADY.
+
+PinnedIDL6b5c7e… and currentupstreamb7d8c5… both declaretwo u64+OptionBool(bool).
+OfficialREADME-linkedRustclient0.4.1 checksum verified;IDL-generatedtypes/explicit
+legacyBuyflag provide no deployed omission/default contract. Officialrepoissue57
+has a similar third-party report,not maintainer confirmation. Missingflagvalue,
+volumeeffects and versionboundary remainUnknown. No productionparser/IDL/pin/
+dependency/toolchain/default/Executor/Programchange;no newenvvars.
+
+Rust/Cargo1.89.0;newdiagnosticRelease,strictworkspacealltargetClippy,fmt/diff,
+12impacttests passed. Fullworkspace/Surfpool notrerun. Next:version-backedsource
+or controlled fixed-deployment/same-prestate execution comparison before accepting
+24bytes;never guessfalse/strip/pad. Proxy remains operator-paused;majorclientgateOPEN.
+
 ## Shred cohort/wallet repair — 2026-11-11 (repair/survey complete; major gate OPEN)
 
 Basef4ce7f56ca4681fdabfcd7eba5f9e617f55f46ff. User authorized one complete repair,
