@@ -1573,3 +1573,99 @@ async fn historical_materialization_uses_evidence_bytes_not_a_new_recipe_depende
         .await;
     assert!(result.proof.is_none());
 }
+
+#[test]
+fn pricing_capacity_follows_pin_priority_after_all_execution_keys() {
+    let h = handle();
+    h.enable_prediction_history(32).unwrap();
+    let (_, cold) = prepared_family();
+    let mut pinned = cold.clone();
+    pinned.scope = MaterializationScope::PumpAnchored {
+        target_mint: a(21),
+        pump_pool: a(22),
+    };
+    h.hint(cold.clone(), false);
+    h.hint(pinned.clone(), true);
+    h.hint_prediction(cold.scope.pump_pool(), &[a(150)]);
+    h.hint_prediction(pinned.scope.pump_pool(), &[a(151), a(152)]);
+    let mut s = h.state.write().unwrap();
+    let executed: BTreeSet<_> = s
+        .recipes
+        .values()
+        .flat_map(|r| r.required.iter().copied())
+        .collect();
+    let cfg = PrewarmConfig {
+        max_accounts: executed.len() + 2,
+        ..PrewarmConfig::default()
+    };
+    let admitted = retention::allocate(&mut s, &cfg, Instant::now());
+    assert!(executed.is_subset(&admitted));
+    assert!(admitted.contains(&a(151)) && admitted.contains(&a(152)));
+    assert!(!admitted.contains(&a(150)));
+    assert_eq!(admitted.len(), cfg.max_accounts);
+    s.cache.replace_plan(Plan {
+        generation: 1,
+        accounts: admitted,
+    });
+    let budget = s.prediction_budget(cfg.max_accounts);
+    assert_eq!(budget.pricing_account_deferred_scopes, 1);
+    assert_eq!(budget.known_combined_keys, cfg.max_accounts + 1);
+}
+
+#[test]
+fn prediction_failure_records_original_missing_keys_and_bounds_evidence() {
+    use super::prediction::{DependencyMiss, HistoryMiss};
+    let (h, req) = prepared_family();
+    {
+        let mut s = h.state.write().unwrap();
+        s.cache.history.capacity = 64;
+        s.cache.seal_history();
+    }
+    let keys: BTreeSet<_> = (180..200).map(a).collect();
+    h.hint_prediction(
+        req.scope.pump_pool(),
+        &keys.iter().copied().collect::<Vec<_>>(),
+    );
+    let received = Instant::now();
+    let failure = h
+        .prediction_view_diagnosed(
+            req.scope.pump_pool(),
+            &keys,
+            12,
+            received,
+            Duration::from_secs(5),
+            32,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(failure.reason, HistoryMiss::Dependencies);
+    assert_eq!(failure.dependency, Some(DependencyMiss::PlanPending));
+    let evidence = failure.evidence.unwrap();
+    assert_eq!(evidence.missing_count, 20);
+    assert_eq!(evidence.missing_keys.len(), 8);
+    assert_eq!(evidence.omitted_keys, 12);
+    assert!(evidence
+        .missing_keys
+        .iter()
+        .all(|k| k.current_gap == "unsubscribed"));
+    // Repair after original ingress cannot alter the captured evidence or rescue it.
+    let mut s = h.state.write().unwrap();
+    let mut plan = s.cache.plan.clone();
+    plan.generation += 1;
+    plan.accounts.extend(&keys);
+    s.cache.replace_plan(plan.clone());
+    s.cache.completed(plan.generation, 12, Instant::now());
+    s.cache.baseline(&keys, 12, vec![]).unwrap();
+    s.cache.seal_history();
+    drop(s);
+    assert!(h
+        .prediction_view(&keys, None, 13, received, Duration::from_secs(5), 32)
+        .is_none());
+    assert!(h
+        .prediction_view(&keys, None, 13, Instant::now(), Duration::from_secs(5), 32)
+        .is_some());
+    assert!(evidence
+        .missing_keys
+        .iter()
+        .all(|k| k.current_gap == "unsubscribed"));
+}

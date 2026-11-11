@@ -765,6 +765,9 @@ impl PrewarmHandle {
             .max()
             .unwrap_or(0);
         Self::readiness_diagnostics(&s);
+        if s.cache.history.capacity > 0 {
+            tracing::info!(diagnostic_json=%serde_json::to_string(&s.prediction_budget(self.config.max_accounts)).expect("bounded integer diagnostics"), "prewarm prediction budget");
+        }
         tracing::info!(counters=?s.counters, routes=s.recipes.len(), ready,
             account_admitted, account_blocked, oldest_ready_idle_ms,
             cold_write_repairs=s.cache.cold_write_repairs, same_slot_coalesced=s.cache.same_slot_coalesced,

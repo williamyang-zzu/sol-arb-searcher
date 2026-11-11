@@ -2,6 +2,8 @@
 //! Execution metadata is used ONLY to replay extraction, never as pre-Entry proof.
 //! The application privately loads `SEARCHER_RPC_URL` (required; no fallback).
 //! At most64 getTransaction calls, 1s spacing, 10s timeout, 512KiB per response.
+//! Explicit current-dependency inspection adds at most8 separate bounded cohort
+//! reads; their current confirmed banks cannot prove historical pre-Entry state.
 //! HTTP429 stops without retry. Public response bytes stay in a new private output.
 use anyhow::{bail, ensure, Context, Result};
 use arb_contracts::Address;
@@ -11,6 +13,7 @@ use bincode::Options;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sol_arb_searcher::shred::transaction::{extract, is_direct_target};
+use sol_arb_searcher::{config::SnapshotRpcMode, rpc::RpcReconciler};
 use solana_message::VersionedMessage;
 use solana_signature::Signature;
 use solana_transaction::versioned::VersionedTransaction;
@@ -26,6 +29,57 @@ struct Request {
     slot: u64,
     reason: String,
     expected_pools: Vec<String>,
+    #[serde(default)]
+    inspect_current_dependencies: bool,
+}
+
+/// A separate current confirmed bank, never historical pre-Entry/cache proof.
+async fn current_dependencies(inspection: &Value, endpoint: &str) -> Result<Value> {
+    let selected = inspection["instructions"]
+        .as_array()
+        .context("instructions absent")?
+        .iter()
+        .find(|i| i["decode"] == "supported" && i["pool_matches_observed"] == true)
+        .context("supported observed instruction absent")?;
+    let pool: Address = selected["pool"].as_str().context("pool absent")?.parse()?;
+    let keys = selected["dependencies"]
+        .as_array()
+        .context("dependencies absent")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .context("key absent")?
+                .parse::<Address>()
+                .map_err(Into::into)
+        })
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    ensure!(
+        !keys.is_empty() && keys.len() <= 8,
+        "current dependency probe budget"
+    );
+    let rpc = RpcReconciler::new(
+        endpoint.to_owned(),
+        endpoint.to_owned(),
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+        SnapshotRpcMode::Standard,
+        100,
+    )?;
+    let (slot, accounts) = rpc.confirmed_accounts(&keys, 0).await?;
+    let pool = accounts
+        .iter()
+        .find(|a| a.address == pool)
+        .context("pool missing")?;
+    let parsed = pump::parse_pool(pool);
+    let status = match parsed {
+        Ok(p) => {
+            json!({"accepted":true,"base_mint":p.base_mint.to_string(),"cashback":p.is_cashback_coin,"canonical_prediction_dependencies":arb_protocol_adapters::impact::pump_prediction_dependencies(&p).iter().map(ToString::to_string).collect::<Vec<_>>()})
+        }
+        Err(error) => json!({"accepted":false,"error":format!("{error:?}")}),
+    };
+    Ok(
+        json!({"context_slot":slot,"pump_parser":status,"accounts":accounts.iter().map(|a| json!({"address":a.address.to_string(),"owner":a.owner.to_string(),"data_base64":STANDARD.encode(&a.data)})).collect::<Vec<_>>(),"proof_scope":"current RPC bank only; not original history or READY proof"}),
+    )
 }
 
 async fn fetch(client: &reqwest::Client, endpoint: &str, signature: &str) -> Value {
@@ -209,6 +263,14 @@ async fn main() -> Result<()> {
         !requests.is_empty() && requests.len() <= 64,
         "request count must be 1..64"
     );
+    ensure!(
+        requests
+            .iter()
+            .filter(|r| r.inspect_current_dependencies)
+            .count()
+            <= 8,
+        "current cohort probe count budget"
+    );
     for request in &requests {
         let _: Signature = request
             .signature
@@ -243,7 +305,20 @@ async fn main() -> Result<()> {
         let mut row = json!({"signature":request.signature,"slot":request.slot,"reason":request.reason,"fetch":fetched["fetch"]});
         if fetched["fetch"] == "ok" {
             match inspect(request, &fetched["result"]) {
-                Ok(inspection) => {
+                Ok(mut inspection) => {
+                    if request.inspect_current_dependencies {
+                        inspection["current_dependencies"] = match current_dependencies(
+                            &inspection,
+                            &endpoint,
+                        )
+                        .await
+                        {
+                            Ok(value) => value,
+                            Err(error) => {
+                                json!({"unavailable":true,"failure_class":format!("{:?}",sol_arb_searcher::materializer::classify_failure(&error))})
+                            }
+                        };
+                    }
                     row["inspection"] = inspection;
                 }
                 Err(_) => {

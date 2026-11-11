@@ -27,6 +27,19 @@ adapter from the parsed pool and pinned PDAs; DLMM mint keys and supported inten
 dependencies are added through the same bounded background plane. Per-pool hints
 replace the previous dependency set instead of indefinitely accumulating old bins.
 
+ADR-090 keeps the existing retained-scope priority for extra pricing admission
+after every execution cohort has had its first claim. Whole-cohort admission
+does not imply READY. Periodic budget diagnostics distinguish execution and
+combined key demand, actual subscription count and historical reference capacity.
+The latter counts per-view members, not distinct accounts across all views.
+Diagnostic resource overrides are not runtime defaults or proof of completeness.
+
+Original prediction selection can retain at most eight missing public keys with
+its eligible prior context/version and current gaps. Missing eligible context
+stays Unknown; later repaired state cannot reconstruct or rescue that event.
+These traces are bounded and best effort, while atomic miss counters remain
+independent. See shred-cohort-wallet-repair-2026-11-11.md for current evidence.
+
 Full confirmed RPC baselines still use `SEARCHER_RPC_URL` in the existing
 background worker, after subscription installation. Added keys require their own
 baseline and execution progress; a successful filter send is not READY. Normal

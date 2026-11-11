@@ -26,3 +26,4 @@
 - Keep fixed scope pricing seeds separate from replaceable per-pool Entry hints; neither may erase the other's dependencies. Admit only their complete bounded union.
 - Slot-end consumers may coalesce intra-slot payloads only while retaining bounded duplicate/conflict evidence. Unknown-key pressure must require a baseline covering all discarded slots, never certify a gap or reset unrelated ready keys merely for a cold backlog (ADR-089).
 - Prediction and predicted materialization are local-only. No cold-event rescue, newer-view substitution or event-time RPC. Read docs/shred-history-prewarm.md.
+- After execution-first admission, retain the same existing scope priority for extra pricing cohorts. Diagnose original misses under the original nonblocking guard; absent eligible context stays Unknown, never inferred from later repair (ADR-090).

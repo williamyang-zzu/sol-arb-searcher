@@ -5,6 +5,13 @@ ordinary supported estimate comparisons and a real full-account reconnect observ
 (2026-11-11). Major prediction→Trigger→client and useful material lead gates remain OPEN.
 See `work-status.md` for the exact checkpoint and remaining gates.
 
+The [cohort/wallet follow-up](shred-cohort-wallet-repair-2026-11-11.md) preserves
+execution-first admission while fixing pricing-cohort priority and retaining
+bounded failure evidence under the original selection guard (ADR-090). A
+controlled production-seam client regression does not replace a real major
+prediction/client sample. One current missing-ATA target has a concrete unsigned
+rent/fee proposal; no account operation is authorized or performed by that audit.
+
 User scope update (2026-11-11):Pump v2 protocol compatibility implementation is
 deferred. Keep current supported Legacy/v0 instruction/pool-state scope and all
 Unknown/fail-closed guards. Negative virtual-reserve compatibility and full major

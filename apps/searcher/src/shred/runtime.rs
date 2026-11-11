@@ -532,11 +532,15 @@ pub(crate) fn predict_local(
         warm.hint_prediction(event.intent.pool(), &dependencies);
     }
     let selected = warm
-        .ok_or(crate::prewarm::prediction::HistoryMiss::Disabled)
+        .ok_or_else(|| {
+            crate::prewarm::prediction::PredictionFailure::from(
+                crate::prewarm::prediction::HistoryMiss::Disabled,
+            )
+        })
         .and_then(|w| {
-            w.prediction_view_result(
+            w.prediction_view_diagnosed(
+                event.intent.pool(),
                 &dependencies.iter().copied().collect(),
-                None,
                 event.slot,
                 event.received_at,
                 config.state_max_age,
@@ -545,18 +549,14 @@ pub(crate) fn predict_local(
         });
     let selected = match selected {
         Ok(view) => view,
-        Err(reason) => {
-            if reason == crate::prewarm::prediction::HistoryMiss::Dependencies {
-                if let Some(warm) = warm {
-                    let detail = warm
-                        .dependency_miss(event.intent.pool(), &dependencies.into_iter().collect());
-                    stats.dependency_miss_reasons[detail as usize].fetch_add(1, Ordering::Relaxed);
-                }
+        Err(failure) => {
+            if let Some(detail) = failure.dependency {
+                stats.dependency_miss_reasons[detail as usize].fetch_add(1, Ordering::Relaxed);
             }
             stats.local_state_misses.fetch_add(1, Ordering::Relaxed);
-            stats.history_miss_reasons[reason as usize].fetch_add(1, Ordering::Relaxed);
+            stats.history_miss_reasons[failure.reason as usize].fetch_add(1, Ordering::Relaxed);
             stats.unknown_state.fetch_add(1, Ordering::Relaxed);
-            diagnostics.point(&event.signature, event.slot, reason.label());
+            diagnostics.prediction_failure(&event.signature, event.slot, failure);
             return;
         }
     };

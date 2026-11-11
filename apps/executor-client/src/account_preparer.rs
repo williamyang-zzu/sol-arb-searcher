@@ -674,7 +674,10 @@ fn validate_token_account(snapshot: TokenAccountSnapshot, spec: AtaSpec) -> Resu
     Ok(())
 }
 
-pub(crate) fn create_idempotent_instruction(payer: Pubkey, spec: AtaSpec) -> Instruction {
+/// Builds the canonical control-plane instruction without signing or submitting.
+/// Constructing it does not authorize an account operation or bypass budgets.
+#[must_use]
+pub fn create_idempotent_instruction(payer: Pubkey, spec: AtaSpec) -> Instruction {
     let ids = ProgramIds::default();
     Instruction {
         program_id: ids.associated_token_program,

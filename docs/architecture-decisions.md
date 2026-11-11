@@ -2482,3 +2482,26 @@ transport gap. Ordinary supported estimate comparisons were obtained; none was
 material. These bounded observations do not prove zero future resets, cold-repair
 coverage under every load, or major prediction→Trigger→client readiness. Exact
 run boundaries, exclusions and evidence are retained in work-status.md.
+
+## ADR-090: Preserve retained priority for pricing admission and original miss evidence
+
+Date:2026-11-11. Status: accepted implementation; bounded provider survey separate.
+
+ADR-088 gives execution cohorts first claim on account capacity. Keep that rule,
+then admit whole extra pricing cohorts in the same retained-scope priority order
+used by execution admission. Address ordering must not allocate the remaining
+budget ahead of already protected scopes. No new ranking, eligibility, budget
+default, global hydration or automatic eviction of wallet ownership is introduced.
+
+Diagnose prediction misses under the original nonblocking state guard. Bounded
+public-key evidence may describe an eligible historical view and current gaps;
+never infer an old missing-key set from a later repaired bank. Preserve first
+failure in best-effort material-event traces and independent atomic totals.
+Unavailable/expired diagnostic context remains Unknown. No RPC, awaited lock,
+event retry or change to strict pre-slot/pre-ingress proofs is permitted.
+
+Expose deduplicated execution/combined subscription demand separately from
+historical account-reference demand. Per-run resource experiments may size both
+within explicit bounds without changing defaults. Four-slot history, byte bounds,
+execution-first admission and epoch recovery remain independent safeguards.
+Evidence and limitations:shred-cohort-wallet-repair-2026-11-11.md.

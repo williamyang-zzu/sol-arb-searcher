@@ -1049,6 +1049,198 @@ mod tests {
         assert_eq!(mock.mutations.load(Ordering::Relaxed), 0);
     }
 
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One controlled Feed/lease/build/RPC-simulation seam, no operator configuration.
+    async fn predicted_feed_wallet_lease_build_and_simulation_never_send_or_rescue_cold_event() {
+        use crate::{
+            broadcaster::RpcTransport,
+            burst_controller::{BurstAction, BurstController, OfferOutcome},
+            config::BurstPolicy,
+            signer::SigningKey,
+            transaction_builder::{self, BlockhashSnapshot, EnvelopeConfig, SubmissionNonce},
+            trigger_intake::TriggerIntake,
+            trigger_queue::TriggerQueue,
+        };
+        use arb_contracts::{
+            ExecutionTrigger, TriggerEnvelope, TriggerEvidence, TriggerId, TriggerVenue,
+            CURRENT_TRIGGER_SCHEMA_VERSION,
+        };
+        use arb_executor_program_client::instruction::{DynamicExecutionArgs, ExecutionArgs};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
+        let signer = SigningKey::from_test_seed([42; 32]);
+        let key = key(1);
+        let (mut w, _directory, mock) = worker(&[(key, false)], 1);
+        w.trader = signer.pubkey();
+        mock.existing(w.trader, key, false);
+        let target = key.spec(w.trader).address;
+        let mut missing = snapshot(&mock);
+        missing.accounts.insert(target, None);
+        w.apply_batch(&missing).await.unwrap();
+        let mut candidate = transaction_builder::tests::candidate();
+        candidate.market.target_token_program = key.token_program;
+        candidate.market.pump_is_cashback_coin = false;
+        candidate.snapshot.source_slot = 99;
+        candidate.snapshot.observed_at_unix_ms = unix_ms();
+        let cold_ingress = Instant::now();
+        assert!(w.local.acquire(&candidate, cold_ingress).is_none());
+        w.apply_batch(&snapshot(&mock)).await.unwrap();
+        assert!(w.local.acquire(&candidate, cold_ingress).is_none());
+        let queries_before_hot_path = mock.queries.load(Ordering::Relaxed);
+        let queue = TriggerQueue::new(2);
+        queue.set_wallet(w.local.clone());
+        let (published, _) = tokio::sync::broadcast::channel(4);
+        let service = arb_trigger_feed::server::TriggerFeedService::new(
+            published.clone(),
+            candidate.execution_profile_id,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(
+                    arb_trigger_feed::pb::trigger_feed_server::TriggerFeedServer::new(service),
+                )
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let intake = tokio::spawn(
+            TriggerIntake::new(format!("http://{address}"), candidate.execution_profile_id)
+                .run(queue.clone()),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while published.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let trigger = ExecutionTrigger {
+            evidence: TriggerEvidence::Predicted {
+                state_slot: 99,
+                state_version: 1,
+                instruction_index: 0,
+            },
+            trigger_id: TriggerId([3; 32]),
+            execution_profile_id: candidate.execution_profile_id,
+            trigger_venue: TriggerVenue::Pump,
+            trigger_slot: 100,
+            observed_at_unix_ms: unix_ms(),
+            trigger_signature: "controlled-prediction".into(),
+            trigger_trade_quote_lamports: 1,
+            trigger_price_move_bps: 1,
+            observed_route: None,
+            valid_until_slot: candidate.valid_until_slot,
+            candidate: candidate.clone(),
+        };
+        let envelope = TriggerEnvelope {
+            schema_version: CURRENT_TRIGGER_SCHEMA_VERSION,
+            stream_epoch: 1,
+            sequence: 1,
+            target_failed: false,
+            trigger: trigger.clone(),
+        };
+        envelope.validate(110).unwrap();
+        published.send(envelope).unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), queue.pop_with_receipt())
+            .await
+            .unwrap();
+        assert_eq!(received.evidence, trigger.evidence);
+        assert!(received.wallet_lease.is_some());
+        let mut controller = BurstController::new(
+            BurstPolicy {
+                duration: Duration::from_secs(10),
+                max_transactions: 500,
+                activation_max_age: Duration::from_secs(1),
+                preempt_price_move_margin_bps: 200,
+            },
+            Duration::from_millis(20),
+        );
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            controller.offer_ready(received.trigger.clone(), now, unix_ms(), 110),
+            OfferOutcome::Started
+        );
+        assert!(matches!(
+            controller.poll(now, unix_ms(), 110),
+            BurstAction::Send { send_index: 1, .. }
+        ));
+        let prepared = transaction_builder::build_and_sign(
+            candidate.clone(),
+            arb_contracts::ExecutionMode::BestDirection,
+            ExecutionArgs::Dynamic(DynamicExecutionArgs {
+                min_wsol_amount_in: 5_000_000,
+                max_wsol_amount_in: 250_000_000,
+                min_profit_lamports: 10_000,
+            }),
+            EnvelopeConfig {
+                compute_unit_limit: 350_000,
+                compute_unit_price_micro_lamports: 300,
+                submission_nonce: SubmissionNonce::new(1),
+                sender_tip: None,
+            },
+            &transaction_builder::tests::reusable_alt(&candidate, &signer),
+            &BlockhashSnapshot {
+                blockhash: solana_hash::Hash::new_from_array([7; 32]),
+                context_slot: 110,
+                last_valid_block_height: 200,
+                fetched_at: tokio::time::Instant::now(),
+            },
+            &signer,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let rpc = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let request = loop {
+                let mut chunk = [0; 4096];
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+                assert!(bytes.len() < 65_536);
+                if let Some(end) = bytes.windows(4).position(|x| x == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|s| {
+                            s.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .map(|(_, v)| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    if bytes.len() >= end + 4 + length {
+                        break serde_json::from_slice::<serde_json::Value>(
+                            &bytes[end + 4..end + 4 + length],
+                        )
+                        .unwrap();
+                    }
+                }
+            };
+            assert_eq!(request["method"], "simulateTransaction");
+            assert_eq!(request["params"][1]["sigVerify"], true);
+            assert_eq!(request["params"][1]["replaceRecentBlockhash"], false);
+            let body = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{"context":{"slot":110},"value":{"err":{"InstructionError":[2,{"Custom":6017}]},"unitsConsumed":64708,"logs":[]}}}).to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        });
+        let transport =
+            RpcTransport::new(format!("http://{address}"), Duration::from_secs(2)).unwrap();
+        let outcome = transport.simulate(&prepared).await.unwrap();
+        assert_eq!(outcome.units_consumed, Some(64708));
+        assert!(outcome.program_error.is_some());
+        rpc.await.unwrap();
+        assert_eq!(
+            mock.queries.load(Ordering::Relaxed),
+            queries_before_hot_path
+        );
+        assert_eq!(mock.mutations.load(Ordering::Relaxed), 0);
+        intake.abort();
+        server.abort();
+    }
+
     fn managed_idle(worker: &mut Worker, key: WalletKey) {
         let r = worker.journal.record_mut(key).unwrap();
         r.ownership = Ownership::Managed {

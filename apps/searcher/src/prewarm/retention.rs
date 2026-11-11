@@ -86,8 +86,8 @@ pub(super) fn allocate(s: &mut State, config: &PrewarmConfig, now: Instant) -> B
         .collect::<Vec<_>>();
     order.sort_by_key(|(scope, priority)| (*priority, *scope));
     let mut union = BTreeSet::new();
-    for (scope, _) in order {
-        let r = s.recipes.get_mut(&scope).expect("bounded scope order");
+    for (scope, _) in &order {
+        let r = s.recipes.get_mut(scope).expect("bounded scope order");
         let extra = r.required.difference(&union).count();
         if r.required.len() <= 100 && union.len().saturating_add(extra) <= config.max_accounts {
             union.extend(&r.required);
@@ -111,11 +111,14 @@ pub(super) fn allocate(s: &mut State, config: &PrewarmConfig, now: Instant) -> B
     }
     // Executed preparation keeps first claim on the unchanged account budget.
     // A prediction cohort is subscribed whole or deferred; no partial READY.
-    for r in s
-        .recipes
-        .values()
-        .filter(|r| r.account_admitted_at.is_some())
-    {
+    // Extra pricing keys retain the same pin/recent/established priority as
+    // execution admission. Address ordering must not give a cold scope first
+    // claim on the remaining capacity ahead of a pinned scope.
+    for (scope, _) in &order {
+        let r = &s.recipes[scope];
+        if r.account_admitted_at.is_none() {
+            continue;
+        }
         let keys = r
             .required
             .union(&r.prediction_keys)

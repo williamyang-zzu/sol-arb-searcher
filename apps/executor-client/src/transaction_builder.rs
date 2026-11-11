@@ -168,7 +168,7 @@ pub enum TransactionBuildError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use arb_contracts::{
         Address, CandidateKey, ExecutionProfileId, MarketExecutionContext, SnapshotRef,
     };
@@ -180,7 +180,7 @@ mod tests {
 
     use super::*;
 
-    fn candidate() -> CandidateUpdate {
+    pub(crate) fn candidate() -> CandidateUpdate {
         let key = CandidateKey {
             target_mint: Address::new([1; 32]),
             pump_pool: Address::new([2; 32]),
@@ -226,7 +226,10 @@ mod tests {
         candidate
     }
 
-    fn reusable_alt(candidate: &CandidateUpdate, signer: &SigningKey) -> AddressLookupTableAccount {
+    pub(crate) fn reusable_alt(
+        candidate: &CandidateUpdate,
+        signer: &SigningKey,
+    ) -> AddressLookupTableAccount {
         let ids = ProgramIds::default();
         let addresses = ExecutorAccounts::derive(signer.pubkey(), candidate, &ids)
             .metas(&ids)

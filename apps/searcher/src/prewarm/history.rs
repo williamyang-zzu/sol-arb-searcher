@@ -121,7 +121,7 @@ impl HistoricalView {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[repr(usize)]
 pub enum HistoryMiss {
     Disabled,

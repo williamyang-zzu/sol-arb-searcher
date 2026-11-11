@@ -1,5 +1,59 @@
 # Current work status
 
+## Shred cohort/wallet repair — 2026-11-11 (repair/survey complete; major gate OPEN)
+
+Basef4ce7f56ca4681fdabfcd7eba5f9e617f55f46ff. User authorized one complete repair,
+controlled regression and bounded read-only follow-up;no new fund permission.
+[Detailed evidence and one-ATA proposal](shred-cohort-wallet-repair-2026-11-11.md).
+Run `/root/mev/arb-runtime/runs/shred-cohort-wallet-repair-20261111T105328Z-2c6020`.
+Fixed extra pricing-cohort admission to preserve existing retained priority after
+execution-first allocation. Original-guard bounded missing-key evidence and joint
+subscription/history budget counters added;no eventRPC/retry/age relaxation.
+No Program/ABI/IDL/dependency/toolchain/default/strategy threshold change.
+
+Rust/Cargo1.89.0;full locked/offline workspace512passed,0failed,3externalSurfpool
+ignored. New controlled realFeed→wallet lease→Burst→v0+ALT build/sign→loopback
+RPC simulation regression passed;not actual provider/Program/main-loop acceptance.
+Subsequent diagnostic-expiry refinement:55prewarm tests,strict all-targetClippy,
+fmt and all3Release apps/examples rebuilt and passed. Final artifacts in run.
+
+Historical supportedv0 miss requires6pricing keys;original missing membership
+unavailable,exact causeUnknown. Current nx target pool parser rejects
+InvalidVirtualReserves:exclude from spending proposal,do not infer old state.
+Current7cin route passes same-bank production materialization/fee-input/coverage/
+output checks,but targetATA missing. Public11-call wallet audit quotes oneATA
+rent1513840+fee5000lamports;0.00151884SOL estimated,not spent or authorized.
+Ownership catalog remains50(28managed/15legacy/7external);no deletion/expansion.
+
+User restarted proxy after prior session interruption. At22:09Shanghai started
+Monitor→Searcher only for a180s effective resource survey after60s readiness;
+startup deadline900s. Temporary1024subscription/4096history-reference profile,
+64scopes/64MiB;code defaults unchanged. NoExecutor/account operations/send.
+Effective22:12:41.870–22:15:41.958Shanghai,180.1s;bothownedapps stopped22:15:42.160,
+manualproxy left running. READY13..30;sampledhistory4views/630..1414references;
+combined375..489/subscribed404..496keys,pricingplandeferred0. This short sample
+does not establish that1024subscriptions are necessary or everyrouteREADY.
+One simultaneous primary/full-stream transport/internal disconnect;source recovers
+in1.639s,prewarm rebuilds history. No continuous-stability claim. Fullstream2opens
+(startup+actualrecovery),not membershipchurn. Exactwindow16intentrejects,0observed
+rawfull/Entrydisconnect/429/frame. Diagnostics remain best effort.
+
+Exactwindow34MaterialEvents:23outsideintersection,8Searchercoldskips,3localempty
+windowrejections;0Trigger/majorprediction/client.11intersectiontraces:4v1skip,
+2notdirect,4extractunsupported,1ALTcold. Extra4readonlyhistoricalqueries confirm
+all4unsupported are successfully executed Legacy OLD buy_exact_quote_in with24
+bytes;parserrequires25. NotPumpv2 discriminator;trailing-fieldsemantics unproven,
+no guessing/adapterchange. Focused old-instructioncompatibility remainsnecessary.
+
+Counterwindow22:12:40.931–22:15:40.962differsfromeffective:10511batches/336603wiretx,
+24021intents,76stateMiss(73dependencies+3busy),29impactfailures,42nonmaterial/0material;
+315backgroundbaselines/12minslotFailures,185ALTjobsOK,eventRPCfallback0. Dependency
+misses53outside retention,13planpending,3executionunadmitted,2installation,2baseline,
+0accountbudget.31ordinarypairs/9pools:28exact,2off1bps,1off2bps;readyLeadP50=30.967ms,
+P95=254.191ms,allpositive,not major/clientproof. SearcherRSSmax364.43MiB;proxy906.40MiB.
+Journalhashunchanged,0fundactions,commit/push. Next:version-backed24-byteoldinstruction
+check;oneATAproposal separatelyreviewable;realmajor→normalclientno-sendgate stillOPEN.
+
 ## Shred-early production-client no-send observation — 2026-11-11 (complete; positive gate OPEN)
 
 User explicitly confirmed 10-minute no-send acceptance, with independent ATA

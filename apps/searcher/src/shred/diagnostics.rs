@@ -82,6 +82,7 @@ struct Record {
     steps: Vec<(&'static str, Instant)>,
     material: bool,
     cohort_slots: Vec<u64>, // Actual RPC context slots only; no amounts or policy values
+    prediction_failure: Option<Box<crate::prewarm::prediction::PredictionFailure>>,
 }
 #[derive(Clone, Serialize)]
 struct Trace {
@@ -92,6 +93,8 @@ struct Trace {
     raw_drop_batches_same_slot: Option<u64>,
     steps: Vec<Step>,
     cohort_slots: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prediction_failure: Option<Box<crate::prewarm::prediction::PredictionFailure>>,
 }
 struct State {
     records: BTreeMap<Key, Record>,
@@ -143,6 +146,7 @@ impl State {
                     steps: Vec::new(),
                     material: false,
                     cohort_slots: Vec::new(),
+                    prediction_failure: None,
                 },
             );
         }
@@ -155,6 +159,7 @@ impl State {
                 steps: Vec::new(),
                 material: false,
                 cohort_slots: Vec::new(),
+                prediction_failure: None,
             };
         }
         r
@@ -171,6 +176,7 @@ impl State {
             entry_seen: r.entry_at.is_some(),
             version: r.version,
             cohort_slots: r.cohort_slots.clone(),
+            prediction_failure: r.prediction_failure.clone(),
             raw_drop_batches_same_slot: self.raw_drops.get(&key.1).copied(),
             steps: r
                 .steps
@@ -330,6 +336,35 @@ impl Diagnostics {
                     r.steps.push((stage, Instant::now()));
                 } else {
                     s.count("trace-step-full");
+                }
+                s.trace(key)
+            })
+            .flatten();
+        self.export(trace);
+    }
+    /// Retain original-guard evidence, exported only for a joined Material Event.
+    pub fn prediction_failure(
+        &self,
+        signature: &str,
+        slot: u64,
+        failure: crate::prewarm::prediction::PredictionFailure,
+    ) {
+        if !self.enabled() {
+            return;
+        }
+        let Some(signature) = signature_bytes(signature) else {
+            return;
+        };
+        let stage = failure.reason.label();
+        let trace = self
+            .access(|s| {
+                s.count(stage);
+                let key = (signature, slot);
+                let r = s.record(key, Instant::now());
+                r.prediction_failure
+                    .get_or_insert_with(|| Box::new(failure));
+                if !r.steps.iter().any(|(old, _)| *old == stage) && r.steps.len() < MAX_STEPS {
+                    r.steps.push((stage, Instant::now()));
                 }
                 s.trace(key)
             })
@@ -544,5 +579,40 @@ mod tests {
         let disabled = Diagnostics::new(false);
         disabled.material(&sig, 5, Instant::now());
         assert!(disabled.0.is_none());
+    }
+    #[test]
+    fn original_prediction_failure_is_bounded_and_exported_only_after_material_join() {
+        use crate::prewarm::prediction::HistoryMiss;
+        use crate::prewarm::prediction::{DependencyMiss, PredictionFailure};
+        let (d, mut rx) = diagnostic(8);
+        let signature = bs58::encode([8; 64]).into_string();
+        d.wire([8; 64], 12, Instant::now(), "v0");
+        let first = PredictionFailure {
+            reason: HistoryMiss::Dependencies,
+            dependency: Some(DependencyMiss::PredictionAccountBudget),
+            evidence: None,
+        };
+        d.prediction_failure(&signature, 12, first);
+        assert!(rx.try_recv().is_err());
+        d.material(&signature, 12, Instant::now());
+        let trace = rx.try_recv().unwrap();
+        assert_eq!(
+            trace.prediction_failure.as_ref().unwrap().dependency,
+            Some(DependencyMiss::PredictionAccountBudget)
+        );
+        d.prediction_failure(
+            &signature,
+            12,
+            PredictionFailure {
+                reason: HistoryMiss::Dependencies,
+                dependency: Some(DependencyMiss::PlanPending),
+                evidence: None,
+            },
+        );
+        let later = rx.try_recv().unwrap();
+        assert_eq!(
+            later.prediction_failure.as_ref().unwrap().dependency,
+            Some(DependencyMiss::PredictionAccountBudget)
+        );
     }
 }
