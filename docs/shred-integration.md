@@ -31,6 +31,15 @@ Program rejected for no profit. No real event/Trigger/continuous-wallet-READY or
 production signing/Swap-CPI acceptance was obtained; the major prediction/client
 gate remains OPEN. Negative-reserve and new-mode compatibility remain deferred.
 
+The subsequent [ten-minute production-client no-send observation](shred-early-client-sim-2026-11-11.md)
+completed with real sending and account operations independently disabled. Two
+executed fallback Triggers reached the client, but both lacked a wallet
+certificate and their target ATA was already recorded missing before ingress.
+No major prediction, Burst, build or client simulation occurred. Nine ordinary
+numeric matches do not close the major prediction/client gate. Queue rejections,
+background minimum-slot failures and diagnostic contention remain in the report;
+this completed observation is not a passed full-chain acceptance or live readiness.
+
 The 2026-11-11 post-run exclusion audit found a protocol-coverage gap: real
 Legacy/v0 major events include Pump `buy_exact_quote_in_v2` / `sell_v2`, absent
 from the current protocol pin and estimator. Pump instruction `_v2` is independent

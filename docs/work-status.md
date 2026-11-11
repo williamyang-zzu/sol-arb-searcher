@@ -1,5 +1,50 @@
 # Current work status
 
+## Shred-early production-client no-send observation — 2026-11-11 (complete; positive gate OPEN)
+
+User explicitly confirmed 10-minute no-send acceptance, with independent ATA
+create/close disabled. Base `abb7d25d51b1c10eadb99bb17599af107f834575`; only the
+preceding readiness note was modified. [Detailed report](shred-early-client-sim-2026-11-11.md).
+Run `/root/mev/arb-runtime/runs/shred-early-client-sim-10m-20261111T101528Z-b24ace`.
+Effective18:19:40.862–18:29:41.090 Asia/Shanghai,600.2s after synchronization and
+readiness stabilization. Burst10s/500attempts,20ms;prior1000ms activation gate
+and other guards preserved. Rust/Cargo1.89.0;all3Release locked/offline builds,
+fmt/diff checks passed. No new full-workspace/Surfpool run or production change.
+
+Exact window75MaterialEvents,58outside intersection,7Searcher local cold skips;
+2executed Triggers published/received,0predicted Triggers/Bursts/builds/simulations.
+Both Triggers concern one mint and have typed `certificate-missing`; the same-run
+earlier target verification already showed `target-ata-missing`. Wallet47READY
+samples do not cover that target. No ATA operations,send or journal hash change.
+No old event rescue; eight other detections lack a separate exact-window terminal
+cause and stay unassigned. Production-client full predicted path remainsOPEN.
+
+9ordinary numeric pairs across5pools:7exact,2off1bps;absolute errorP95=1bps;
+estimate-ready leadP50=80.341ms/P95=256.374ms,not major/client/chain timing.
+Exact logs47intent rejects,0observed raw-entry-full/disconnect/429/frame errors;
+cold startup adds26rejects. Best-effort diagnostics retain contention/Unknown.
+Counter-window18:18:51.880–18:28:51.880 differs from effective window:19260batches,
+652506wire transactions(includes212703skippedv1),86426intents,792state misses,
+2impact failures,34nonmaterial/0material;976background baselines/122minimum-slot
+failures,538successful backgroundALT jobs,event RPCfallback0. Not zero systemRPC.
+SearcherREADY23..49;wallet RPCerrors0. All3owned apps stopped;Executor exit0;
+manual proxy left running. No commit/push. New supported major sample and local
+wallet prerequisites remain necessary before liveSmoke;account spending is not
+authorized by this no-send test. Pumpv2/negative-reserve scope stays deferred.
+
+## Shred-early live-Smoke readiness recheck — 2026-11-11 (not started)
+
+User requested a conditional 10-minute real Smoke, with 10-second Bursts and 20ms
+ticks. Base `abb7d25d51b1c10eadb99bb17599af107f834575`, initially clean. Actual
+project-selected Rust/Cargo 1.89.0 verified; all three Release applications rebuilt
+with `--release --locked --offline`, pass. No relevant application/proxy process
+or TCP 50052/50171 listener was present at this check; the private .env exists but
+was not read. The supported-major-prediction → Trigger → continuous wallet READY
+→ production-client simulation gate remains OPEN; standalone unsigned route
+simulations do not close it. No runtime processes, real Executor, account
+operations or sends started. Asked user to confirm a bounded 10-minute no-send,
+independently-no-create/no-close full-chain acceptance before the live test.
+
 ## Current-route fee/coverage and no-fund simulation — 2026-11-11 (sample quote gate exercised)
 
 Basec8d87b71e81ec50b84a118fd9337791e333a9421,initially clean;user committed prior
