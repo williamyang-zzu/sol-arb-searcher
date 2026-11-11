@@ -1,0 +1,270 @@
+//! Bounded post-run public transaction audit; never starts ingestion or loads a wallet.
+//! Execution metadata is used ONLY to replay extraction, never as pre-Entry proof.
+//! The application privately loads `SEARCHER_RPC_URL` (required; no fallback).
+//! At most64 getTransaction calls, 1s spacing, 10s timeout, 512KiB per response.
+//! HTTP429 stops without retry. Public response bytes stay in a new private output.
+use anyhow::{bail, ensure, Context, Result};
+use arb_contracts::Address;
+use arb_protocol_adapters::{impact::SwapIntent, meteora, pump};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use bincode::Options;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sol_arb_searcher::shred::transaction::{extract, is_direct_target};
+use solana_message::VersionedMessage;
+use solana_signature::Signature;
+use solana_transaction::versioned::VersionedTransaction;
+use std::{
+    io::{Read, Write},
+    path::Path,
+    time::Duration,
+};
+
+#[derive(Deserialize)]
+struct Request {
+    signature: String,
+    slot: u64,
+    reason: String,
+    expected_pools: Vec<String>,
+}
+
+async fn fetch(client: &reqwest::Client, endpoint: &str, signature: &str) -> Value {
+    let response = client
+        .post(endpoint)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"getTransaction","params":[signature,{"encoding":"base64","commitment":"confirmed","maxSupportedTransactionVersion":0}]}))
+        .send()
+        .await;
+    let Ok(mut response) = response else {
+        return json!({"fetch":"transport-or-timeout"});
+    };
+    if !response.status().is_success() {
+        return json!({"fetch":"http-error","status":response.status().as_u16()});
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if bytes.len().saturating_add(chunk.len()) <= 512 * 1024 => {
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Ok(Some(_)) => return json!({"fetch":"response-budget"}),
+            Err(_) => return json!({"fetch":"response-read-error"}),
+        }
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return json!({"fetch":"invalid-json"});
+    };
+    if value.get("error").is_some() {
+        // Provider messages may contain URLs; export the numeric code only.
+        return json!({"fetch":"rpc-error","code":value.pointer("/error/code")});
+    }
+    value.get("result").filter(|v| !v.is_null()).map_or_else(
+        || json!({"fetch":"not-found"}),
+        |result| json!({"fetch":"ok","result":result}),
+    )
+}
+
+#[allow(clippy::too_many_lines)] // All post-run validation remains auditable together.
+fn inspect(request: &Request, result: &Value) -> Result<Value> {
+    ensure!(
+        result["slot"].as_u64() == Some(request.slot),
+        "slot mismatch"
+    );
+    let encoded = result
+        .pointer("/transaction/0")
+        .and_then(Value::as_str)
+        .context("missing public transaction bytes")?;
+    let bytes = STANDARD.decode(encoded).context("invalid public base64")?;
+    ensure!(bytes.len() <= 1232, "business transaction byte budget");
+    let tx: VersionedTransaction = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(1232)
+        .reject_trailing_bytes()
+        .deserialize(&bytes)
+        .context("business transaction decoding failed")?;
+    ensure!(
+        tx.signatures.first().map(ToString::to_string).as_deref() == Some(&request.signature),
+        "signature mismatch"
+    );
+    tx.sanitize()
+        .map_err(|_| anyhow::anyhow!("transaction sanitize failed"))?;
+    let mut keys: Vec<Address> = tx
+        .message
+        .static_account_keys()
+        .iter()
+        .map(|p| Address::new(p.to_bytes()))
+        .collect();
+    let (expected_writable, expected_readonly, lookups) = match &tx.message {
+        VersionedMessage::Legacy(_) => (0, 0, vec![]),
+        VersionedMessage::V0(message) => (
+            message.address_table_lookups.iter().map(|l| l.writable_indexes.len()).sum(),
+            message.address_table_lookups.iter().map(|l| l.readonly_indexes.len()).sum(),
+            message.address_table_lookups.iter().map(|l| json!({"table":l.account_key.to_string(),"writable_indexes":l.writable_indexes,"readonly_indexes":l.readonly_indexes})).collect::<Vec<_>>(),
+        ),
+    };
+    for (name, expected) in [
+        ("writable", expected_writable),
+        ("readonly", expected_readonly),
+    ] {
+        let loaded = result
+            .pointer(&format!("/meta/loadedAddresses/{name}"))
+            .and_then(Value::as_array);
+        ensure!(
+            loaded.map_or(0, Vec::len) == expected,
+            "execution metadata address count mismatch"
+        );
+        for value in loaded.into_iter().flatten() {
+            keys.push(
+                value
+                    .as_str()
+                    .context("invalid loaded key")?
+                    .parse()
+                    .context("invalid public address")?,
+            );
+        }
+    }
+    ensure!(keys.len() <= 256, "resolved key budget");
+    let mut instructions = vec![];
+    for (index, ix) in tx.message.instructions().iter().enumerate() {
+        let program = *keys
+            .get(usize::from(ix.program_id_index))
+            .context("program index invalid")?;
+        let accounts = ix
+            .accounts
+            .iter()
+            .map(|i| {
+                keys.get(usize::from(*i))
+                    .copied()
+                    .context("account index invalid")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut item = json!({"index":index,"program":program.to_string(),"account_count":accounts.len(),"data_length":ix.data.len(),"discriminator":ix.data.iter().take(8).copied().collect::<Vec<_>>()});
+        if program == pump::program_id() || program == meteora::program_id() {
+            match SwapIntent::decode(program, accounts, &ix.data) {
+                Ok(intent) => {
+                    item["decode"] = json!("supported");
+                    item["pool"] = json!(intent.pool().to_string());
+                    item["pool_matches_observed"] =
+                        json!(request.expected_pools.contains(&intent.pool().to_string()));
+                    item["dependencies"] = json!(intent
+                        .dependencies()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>());
+                }
+                Err(error) => {
+                    item["decode"] = json!(format!("{error:?}"));
+                }
+            }
+        }
+        instructions.push(item);
+    }
+    let extraction = match extract(&tx, &keys) {
+        Ok((index, intent)) => {
+            json!({"status":"supported","instruction_index":index,"pool":intent.pool().to_string(),"pool_matches_observed":request.expected_pools.contains(&intent.pool().to_string())})
+        }
+        Err(error) => json!({"status":format!("{error:?}")}),
+    };
+    // Leave-one-out replays identify blocking instructions through the production
+    // extractor itself. Modified messages are diagnostics, never signed/sent.
+    let mut removals = vec![];
+    if extraction["status"] != "supported" {
+        for index in 0..tx.message.instructions().len() {
+            let mut subset = tx.clone();
+            match &mut subset.message {
+                VersionedMessage::Legacy(m) => {
+                    m.instructions.remove(index);
+                }
+                VersionedMessage::V0(m) => {
+                    m.instructions.remove(index);
+                }
+            }
+            if extract(&subset, &keys).is_ok() {
+                removals.push(index);
+            }
+        }
+    }
+    Ok(
+        json!({"version":result["version"],"executed_successfully":result.pointer("/meta/err").is_some_and(Value::is_null),"direct_prefilter":is_direct_target(&tx),"lookups":lookups,"instructions":instructions,"extraction":extraction,"removing_instruction_allows_extraction":removals,"transaction_base64":encoded,"resolved_execution_keys":keys.iter().map(ToString::to_string).collect::<Vec<_>>(),"proof_scope":"post-run executed bytes/loaded keys only; no historical ALT/cache/READY proof"}),
+    )
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().collect();
+    ensure!(
+        args.len() == 3,
+        "usage: shred-event-audit PUBLIC_INPUT_JSON NEW_OUTPUT_JSONL"
+    );
+    let mut input = Vec::new();
+    std::fs::File::open(&args[1])
+        .context("cannot read public audit input")?
+        .take(128 * 1024 + 1)
+        .read_to_end(&mut input)
+        .context("cannot read public audit input")?;
+    ensure!(input.len() <= 128 * 1024, "input byte budget");
+    let requests: Vec<Request> =
+        serde_json::from_slice(&input).context("invalid public audit input")?;
+    ensure!(
+        !requests.is_empty() && requests.len() <= 64,
+        "request count must be 1..64"
+    );
+    for request in &requests {
+        let _: Signature = request
+            .signature
+            .parse()
+            .context("invalid public signature")?;
+        ensure!(request.expected_pools.len() <= 8, "observed pool budget");
+    }
+    ensure!(
+        !Path::new(&args[2]).exists(),
+        "output exists; refusing overwrite"
+    );
+    dotenvy::dotenv().ok();
+    let endpoint = std::env::var("SEARCHER_RPC_URL")
+        .map_err(|_| anyhow::anyhow!("SEARCHER_RPC_URL is required"))?;
+    ensure!(!endpoint.is_empty(), "SEARCHER_RPC_URL is empty");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| anyhow::anyhow!("HTTP client unavailable"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&args[2])
+        .context("cannot create private audit output")?;
+    for (index, request) in requests.iter().enumerate() {
+        let fetched = fetch(&client, &endpoint, &request.signature).await;
+        let mut row = json!({"signature":request.signature,"slot":request.slot,"reason":request.reason,"fetch":fetched["fetch"]});
+        if fetched["fetch"] == "ok" {
+            match inspect(request, &fetched["result"]) {
+                Ok(inspection) => {
+                    row["inspection"] = inspection;
+                }
+                Err(_) => {
+                    row["inspection_error"] =
+                        json!("public transaction validation failed; no partial classification");
+                }
+            }
+        } else {
+            row["status"] = fetched.get("status").cloned().unwrap_or(Value::Null);
+            row["rpc_code"] = fetched.get("code").cloned().unwrap_or(Value::Null);
+        }
+        writeln!(file, "{row}")?;
+        file.flush()?;
+        println!(
+            "{}",
+            json!({"completed":index+1,"total":requests.len(),"fetch":row["fetch"],"validation_ok":row.get("inspection").is_some()})
+        );
+        if fetched["status"] == 429 {
+            bail!("HTTP 429: audit stopped without retries");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok(())
+}

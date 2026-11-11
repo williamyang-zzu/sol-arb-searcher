@@ -5,6 +5,21 @@ ordinary supported estimate comparisons and a real full-account reconnect observ
 (2026-11-11). Major prediction→Trigger→client and useful material lead gates remain OPEN.
 See `work-status.md` for the exact checkpoint and remaining gates.
 
+User scope update (2026-11-11):Pump v2 protocol compatibility implementation is
+deferred. Keep current supported Legacy/v0 instruction/pool-state scope and all
+Unknown/fail-closed guards. Negative virtual-reserve compatibility and full major
+prediction/client acceptance remain unresolved;deferral is not live-Smoke authority.
+
+The 2026-11-11 post-run exclusion audit found a protocol-coverage gap: real
+Legacy/v0 major events include Pump `buy_exact_quote_in_v2` / `sell_v2`, absent
+from the current protocol pin and estimator. Pump instruction `_v2` is independent
+of Solana transaction-message v1. Major Event totals also include incomplete
+directory intersections; use the event-level funnel in work-status.md rather
+than treating every detected movement as a supported prediction opportunity.
+Current newer/unknown layouts still fail closed; no schema pin or support scope
+was silently expanded by the audit. Aggregate state misses are not per-event
+causal proof.
+
 ## Decision and boundaries
 
 Yellowstone remains the account, recovery and executed-observation authority.

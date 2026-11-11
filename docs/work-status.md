@@ -1,5 +1,106 @@
 # Current work status
 
+## Current scope — 2026-11-11 (Pump v2 compatibility deferred by user)
+
+Latest user steering defers implementation of Legacy/v0 Pumpv2 protocol
+compatibility. Do not automatically resume the prior recommendation to update
+protocol pins/adapters or change/upgrade the Program. Retain existing completed
+cache/diagnostic work and current supported direct-single-swap Legacy/v0 scope;
+Solana messagev1 remains decoded/skipped,CPI/multiswap excluded.
+
+Pumpv2 instructions and unknown layouts remain failclosed. Executed fallback
+retains its independent checks,not a guarantee those pools are executable. Signed
+negative virtual-reserve compatibility in Searcher/visible Program source remains
+unresolved and can affect continuedv1 execution too;deployed parity is unverified.
+Deferral does not declare that issue fixed or expand supported pool states.
+
+Real supported major prediction→historical materialization→Trigger→client READY→
+build→simulation remainsOPEN. Earlier ordinary comparisons/client observation do
+not close it. No new observation,simulation,liveSmoke or account operation starts
+by this deferral;any future live send still needs exact separate authorization.
+Only handoff documentation changed for this scope update;no new runtime checks,
+production code,Program,funds configuration,commit or push.
+
+## Pump v2 execution-boundary check — 2026-11-11 (source incompatibility; deployed parity OPEN)
+
+Read-only follow-up:recognizing another trader's Legacy/v0 Pumpv2 instruction in
+Searcher does not require our arbitrage leg to use v2;officialPumpSwap docs permit
+v1/v2 on the same non-cashback pool. Changing our own CPI to v2 would require a
+separate Program implementation/release review;no such change is authorized here.
+
+A separate concrete state-compatibility issue was found. Sibling checkout
+50266bc7d39b650586d8003965b21fcf9a161266 is clean;its quote/accounts.rs
+parse_pump_pool reads signedi128 at245 then try_into u64,returningInvalidInput
+for negative values. The same parser exists in pinned source commit8cd67f0.
+Searcher pump.rs similarly converts signed virtual reserves to u64 and rejects.
+Official docs explain v2 retained protocol/creator fees can make this field
+negative,while effective reserves remain nonnegative. Thus even continued v1
+CPI can encounter a v2-modified pool state that this source rejects. Newfee/pool
+fields also need compatibility review,not just discriminator changes.
+
+This is source evidence,NOT proof of deployed-binary behavior. executor-version.lock
+records a dirty source artifact and explicitly does not establish deployed parity.
+No Program edits/build/deployment,ABI change or mainnet simulation/send occurred.
+Before claiming complete tradability of v2-affected pools,verify deployed artifact
+and signed effective-reserve/fee behavior. If deployed behavior matches this
+source,covering negative-reserve pools needs Program quote/state changes as well
+as Searcher fixes,even if originalv1 CPI and public execution ABI are retained.
+Do not silently expand the previous off-chain-only implementation scope.
+
+## Shred material-event exclusion audit — 2026-11-11 (coverage gap identified)
+
+Basef2262869bcde1a93adc2f26a3ed95d823e2e11c7,clean at start; previous ADR-089
+repair is now included in HEAD. Current stage is diagnosis;
+no new production observation/client,real sends,ATA operations or support widening.
+Project Rust/Cargo1.89.0. Production source,locks,IDL and fund settings unchanged.
+
+Evidence `/root/mev/arb-runtime/runs/shred-event-audit-20261111T074035Z/report.md`
+and case-analysis.json. Rejoin original two600.3s windows by signature+slot+pool;
+74 bounded getTransaction queries(56targeted +18unique direct-prefilter cases),
+all returned/validated,0HTTP429. SEARCHER_RPC_URL privately loaded by new query-only
+Rust example;no wallet,alternate endpoint or event-time lookup. Executed loaded
+keys permit post-run parser replay,NOT historical ALT/cache/READY evidence.
+
+264 Material Event records include200executed target-not-in-universe rejects.
+Remaining64:40v1,19non-direct records(18unique tx checked:no top-level target),
+4extract rejects,1ALT-unavailable. All32Entry intersection-gate cases replay to
+same observed pool and also fail executed directory intersection. This excludes
+pool-index mismatch/inconsistent gate evidence;does NOT re-prove complete historical
+market coverage.12actual selected routes:11v1,1top-level Jupiter;none is a positive
+supported-prediction sample.
+
+The5intersection direct cases are3Pump v2,1oldbuy26bytes(expected25)+unknown
+auxiliary Program,and1oldsell+sameaux(initiallyALT-unavailable). Thus zero major
+predictions is not merely missing market events or a proven prewarm latency bug.
+All13extract rejects:6Pump v2,5oldbuy length mismatches(4short24/1long26),2auxProgram.
+Pump instruction_v2 differs from Solana messagev1;these v2 cases areLegacy/v0.
+Official reference IDL commit8cda1fa30ea658b20909d8aedf002047119388d2,sha256
+b7d8c57a4d9c4dd0109a9ab893052352333252d4eedced10ac091d4d66cab89b downloaded
+outsideGit only;repository pin9c82f61 unchanged. Newcreator-fee/holder-reward fields
+also require review;adding discriminators alone cannot establish arithmetic parity.
+
+7ALT cases:3multiswap,1Pumpv2,1layout mismatch,1auxProgram,1supported-but-outside.
+No sole-ALT blocker to a supported intersection major case identified. Original
+per-table acquisition/activation/expiry/lock subcause remainsUnknown;prior shorthand
+coldALT was too specific.4incomplete traces also outside executed intersection;
+post-run structure is known,actual lost runtime step remainsUnknown.
+
+Aggregate historical misses714/1664 and secondary prediction-budget misses457/1372
+remain real limitations,but cannot be attributed to these material events. No
+supported eligible major case reached estimation,so expanding cache is not a
+substantiated fix for this sample. No threshold/guard relaxation or replay rescue.
+
+Audit recommendation (implementation now deferred by user):reviewPumpv2 compatibility
+withinLegacy/v0 with hash-matched schema,
+new/old account+fee+pool-mode parity and fixtures;unknown24/26-byte encodings/aux
+Programs remainfailclosed. Then re-observe and require major prediction→Trigger→
+client simulation;ALT subreason instrumentation/coverage budgets need bounded,
+event-level evidence. RealEarlySmoke remainsOPEN;do not merely wait indefinitely.
+
+Only query-only examples/shred-event-audit.rs and documentation added. Tool locked/
+offlineRelease build,strictworkspace all-targetClippy,format and5offline input-bound
+checks passed;503historical regressions were NOT rerun this round. No commit/push.
+
 ## Shred Smoke prerequisites — 2026-11-11 (partial real acceptance; no fund authority)
 
 Base516f6665e2324929d3740ef4de25937cdd7da289, initially clean; authorized repair
