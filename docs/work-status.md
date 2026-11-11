@@ -1,5 +1,37 @@
 # Current work status
 
+## Read-only deployed artifact and pool audit — 2026-11-11 (identity verified; state incompatibility observed)
+
+Basec476d6551acf71a563eec61dde0d04634164df72,initially clean. Details and exact
+boundaries: [audit report](program-pool-audit-2026-11-11.md). Evidence directory
+`/root/mev/arb-runtime/runs/program-pool-audit-20261111T085042Z-92bd8d`.
+At16:54:01–16:54:38Asia/Shanghai,37read-only SEARCHER_RPC_URL calls succeeded;
+0RPC/HTTP errors,0HTTP429,no retries/fallback,no wallet/simulation/account ops/send.
+
+Mainnet Program→ProgramData owner/layout checked. Atcontext468063504,deployed
+482720-byte code prefix SHA256 matches executor-version.lock exactly;all9184extra
+capacity bytes zero. Vendored executor IDL hash matches too. Deployed artifact
+identity is now verified;previous OPEN statements on this specific hash check
+are superseded. Dirty pinned source still prevents reproducible source proof;
+actual negative-state/new-mode Program execution was NOT simulated.
+
+32historical MaterialEvent intersection anchors plus bounded counterpart pools:
+61current accounts at one confirmed context468063510. Production directory replay
+verifies all32current mint relationships.31Pump pools:25parse,6reject with
+InvalidVirtualReserves;all6have negative signedi128 virtual reserves equal to
+negated observed pending protocol+creator fees.30Meteora Pair parsers pass.
+9Pump pools have holder-reward flag,1cashback;new modes/fee arithmetic remain
+unverified. Parser success is NOT full route READY,tradability or profitability.
+Latest address activity is not necessarily a successful Swap or latency evidence.
+
+Only query-only Rust example and handoff docs added.4diagnostic unit tests,
+strictworkspace/all-target locked/offlineClippy,Release example build andfmt pass.
+Full workspace business tests/externalSurfpool not rerun. Production source,
+pins/IDL,fund settings and sibling Program unchanged;no commit/push.
+Pumpv2 remains deferred. Next:establish supported execution-state boundary and
+diagnose prior wallet-prewarm failures before no-fund end-to-end simulation.
+Real supported major prediction/client simulation and realEarlySmoke remainOPEN.
+
 ## Current scope — 2026-11-11 (Pump v2 compatibility deferred by user)
 
 Latest user steering defers implementation of Legacy/v0 Pumpv2 protocol
@@ -11,7 +43,9 @@ Solana messagev1 remains decoded/skipped,CPI/multiswap excluded.
 Pumpv2 instructions and unknown layouts remain failclosed. Executed fallback
 retains its independent checks,not a guarantee those pools are executable. Signed
 negative virtual-reserve compatibility in Searcher/visible Program source remains
-unresolved and can affect continuedv1 execution too;deployed parity is unverified.
+unresolved and can affect continuedv1 execution too. The subsequent read-only audit
+above verifies deployed bytecode identity against the lock; source reproducibility
+and actual execution behavior on affected states remain unverified.
 Deferral does not declare that issue fixed or expand supported pool states.
 
 Real supported major prediction→historical materialization→Trigger→client READY→

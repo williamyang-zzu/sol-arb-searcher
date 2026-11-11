@@ -10,6 +10,13 @@ deferred. Keep current supported Legacy/v0 instruction/pool-state scope and all
 Unknown/fail-closed guards. Negative virtual-reserve compatibility and full major
 prediction/client acceptance remain unresolved;deferral is not live-Smoke authority.
 
+The subsequent [read-only deployment/pool audit](program-pool-audit-2026-11-11.md)
+verified deployed Program bytecode against the artifact lock and found six current
+sampled Pump pools rejected by Searcher for negative signed virtual reserves.
+Additional holder-reward modes were observed. This is a concrete pool-state
+compatibility gap even while instruction-v2 recognition is deferred; it is not
+resolved by the binary hash match or by positive decoding of other pools.
+
 The 2026-11-11 post-run exclusion audit found a protocol-coverage gap: real
 Legacy/v0 major events include Pump `buy_exact_quote_in_v2` / `sell_v2`, absent
 from the current protocol pin and estimator. Pump instruction `_v2` is independent
