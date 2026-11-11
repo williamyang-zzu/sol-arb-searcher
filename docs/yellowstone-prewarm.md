@@ -250,15 +250,15 @@ diagnostics. Neither history nor prior success can authorize an invalid view.
 
 ## Shred boundary
 
-This milestone prioritizes Yellowstone executed events. The local-only rule
-also applies to executed fallback with prewarm enabled. Shred predictions retain
-their
-existing independently bounded RPC cohorts, strict pre-target baseline, age,
-Unknown/fallback and dedup/target-failure semantics. Predicted materialization
-cannot use the new post-execution local view. The compacting prewarm cache is
-not a historical Shred bank. Reusing it for prior-slot prediction requires a
-separately tested immutable historical-view design; real LocalShred acceptance
-is deferred. Signal mode selection does not grant sending authority.
+ADR-088 adds bounded immutable prior-slot views before execution-cache compaction,
+using this same full-account stream. Executed views still require at/after-event
+coverage; predictions require strictly earlier context sealed before Entry
+receipt. The latest compacting execution view is never substituted for historical
+state. Extra pricing dependencies are separately admitted within remaining
+account capacity; history shares the byte limit and yields first under pressure.
+See [Shred history](shred-history-prewarm.md) for exact proofs and bounds.
+Predicted estimation and materialization are local-only; background RPC repair
+serves later independent events. Signal mode selection grants no sending authority.
 
 ## Acceptance
 

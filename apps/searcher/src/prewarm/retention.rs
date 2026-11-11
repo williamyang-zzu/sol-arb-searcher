@@ -109,5 +109,21 @@ pub(super) fn allocate(s: &mut State, config: &PrewarmConfig, now: Instant) -> B
             r.invalidate(now);
         }
     }
+    // Executed preparation keeps first claim on the unchanged account budget.
+    // A prediction cohort is subscribed whole or deferred; no partial READY.
+    for r in s
+        .recipes
+        .values()
+        .filter(|r| r.account_admitted_at.is_some())
+    {
+        let keys = r
+            .required
+            .union(&r.prediction_keys)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if keys.len() <= 100 && union.union(&keys).count() <= config.max_accounts {
+            union.extend(keys);
+        }
+    }
     union
 }

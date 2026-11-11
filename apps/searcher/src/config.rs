@@ -342,6 +342,9 @@ impl SearcherConfig {
             SelectionMode::HistoricalSpam => parse("SEARCHER_MIN_PUMP_SWAP_QUOTE_LAMPORTS", "0")?,
         };
         let prewarm = crate::prewarm::config::PrewarmConfig::from_env()?;
+        if shred.mode != crate::shred::config::SignalMode::Yellowstone && !prewarm.enabled {
+            bail!("shred signal modes require SEARCHER_PREWARM_ENABLED=true for local historical state");
+        }
         if prewarm.enabled
             && (ingestion_transport != IngestionTransport::Yellowstone
                 || selection_mode != SelectionMode::MaterialEvent)

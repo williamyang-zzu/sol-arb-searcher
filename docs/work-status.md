@@ -1,5 +1,100 @@
 # Current work status
 
+## Bounded Shred historical prewarm — 2026-11-10 (local path observed; full business OPEN)
+
+Base8877fc5231ef206eb633a091e7f9868926135d51(main), clean before edits. User approved
+ADR-088:share existing full-account stream, seal bounded immutable prior-slot
+views, local-only prediction/ALT admission and historical route checks, background
+repair for later independent events. No Executor/funds authorized or started.
+No lock/dependency/toolchain/ABI/IDL/shared schema/strategy change. No new env
+variable; changed .env.example comments match code defaults/bounds/coordination.
+
+Implementation:at most4 sealed slot views, unchanged historical-reference budget
+(default512); shared conservative prewarm bytes. Preserve account last-write
+slots, continuous key acquisition and current epoch. Latest/same-slot/future or
+post-ingress state cannot rescue an event. Execution cohorts retain account
+priority; pricing extras admit whole sets into remaining capacity. Historical
+bytes evict before execution-state repair. Estimation and predicted materialization
+have no RPC reader. ALT jobs are background/bounded; reserve direct-target
+identity before cold lookup/extraction. Keep8192 identities, with conservative
+retired prediction-slot floor on eviction; no token blacklist or Burst extension.
+See shred-history-prewarm.md for exact semantics and limits.
+
+Verification:locked offline workspace489 passed,0 failed,3 external Surfpool
+ignored/not run. After Searcher-only cold-ALT correction, all272 Searcher tests
+passed plus the final bounded identity assertion. These are separate commands,
+not a claimed single491-test run. Strict workspace all-target Clippy, format and
+locked offline3-Release rebuild pass(55.44s). Real loopback covers prewarm→Entry
+workers→local prediction with no event-time RPC, controlled stream gap, immutable
+history/acquisition/bounds, actual historical route reads, and original cold ALT
+signature never retrying while a later independent signature can use repair.
+
+Cold review run `/root/mev/arb-runtime/runs/shred-history-shadow-10m-20261110T153436Z-f6c80e`
+was stopped before any effective window to repair the ALT duplicate boundary.
+Its evidence is retained, explicitly NOT acceptance; no funds or Executor.
+
+Final run `/root/mev/arb-runtime/runs/shred-history-shadow-10m-20261110T154231Z-0f2444`:
+Monitor880938→Searcher880943,observer880944; user-started proxy868239 pinned/hash/
+firewall verified; server NTP synchronized. Explicit shadow/Yellowstone/material-
+event, no Feed subscriber/Executor, sends or ATA operations. Same64 scopes,
+512 subscribed keys,64MiB payload cap,Shred queue32/reference512/event1000ms/
+seal2000ms. Critical source/lock and all3 Release hashes unchanged during run.
+Effective **23:45:36.902–23:55:37.288 Asia/Shanghai**,600.4s; cold excluded,
+no extension for samples. Searcher→Monitor stopped; manual proxy retained.
+
+- Periodic counters23:45:32.016–23:55:32.016(600s),4.886s earlier than actual
+  window:44249 accepted batches,0 decode rejects;290846legacy+505343v0,
+  808899v1 skipped,4134 padded.96881 extracted intents before later gates;
+  Unknown state789,Unknown impact129,non-material271,material predictions0.
+- Independent atomic view selection:**180 hits/789 misses(18.58% of969 attempts)**.
+  Misses772dependencies,12busy,3membership,1after-ingress,1no-prior; remaining
+  typed misses0. A view hit is not necessarily a valid numerical estimate:
+  impact Unknown129; best-effort error stages mostly impact-state126. Some real
+  local estimates completed below materiality; no full parity claim.
+- Background ALT jobs671started/669ok/2failed-or-timeout, not guaranteed physical
+  HTTP totals. Estimator/route readers cannot issue synchronous cohort RPC.
+  Historical views1–4,references≤511,conservative history payload≤1313952B.
+  Budgets can bind history/coverage despite spare payload bytes; no auto expansion.
+- Exact-window logs raw queue-full0,intent rejection24. Existing queue_dropped26
+  covers the different periodic interval. No observed primary/Entry/prewarm
+  disconnect,visibleHTTP429 or frame/compression error. Not a zero-loss proof.
+  Execution prewarm READY9–40;local hits0/misses21,event RPC fallback0;
+  background attempts1056/failures90(all minimum-slot),rate-limit0. These are
+  separate from Shred history hits and not physical HTTP query counts.
+- SQLite238 Material Events/236signature+slot keys;235 Entry witnesses,1no trace.
+  Unique reasons128not-direct-target,83v1-skipped,12extract-unsupported,
+  5coldALT,1outside-intersection,1history-dependencies,6Unknown/incomplete.
+  No material prediction/confirmation:usable early lead and numeric parity Unknown.
+  No Trigger without a subscriber is not an IPC defect. Readiness failures here
+  are Searcher route state, not Executor ATA readiness.
+- Raw receipt lead P50=22.978ms/P95=6013.898ms,max7567.797ms includes skipped/
+  unsupported cases, not actionable prediction lead. Long tails occur near
+  consumer stall/lag observations; upstream versus local delivery cause unlocalized.
+  Sampled source Ready121/121 does NOT prove continuity:logs show3 gaps,
+  rpc-head-unavailable1018ms,consumer-stalled1082ms,consumer-slot-lag368ms.
+  All protections retained; neither origin nor causal attribution guessed.
+- Best-effort timing:parser mean0.468ms/P95 bucket≤1ms,prediction queue mean
+  0.083ms/P95≤0.5ms;174 estimator-call observations mean12.37µs/P95≤50µs,
+  INCLUDING rejected estimates, not Entry→usable-prediction end-to-end time.
+  Trace try-lock misses41724,export drops0; independent counters unaffected.
+  Searcher peak RSS350.71MiB/mean16.93% of one core;Monitor9.53MiB/1.27%,
+  proxy947.03MiB/21.32%. No controlled A/B incremental overhead measurement.
+
+Evidence:run/report.md,pipeline-analysis.json,signature-traces.json,monitor.sqlite3,
+searcher.log,monitor.log,resources.jsonl,preparation.json,stopped.json and
+verification/(workspace/searcher tests,Clippy,build,hashes,patch). Native proxy log
+remains in its private native-run directory. No .env/wallet/argv/env inspection,
+service deployment, install, commit or push.
+
+Passed scope:offline invariants and real local historical read/estimate execution
+without event-time RPC. OPEN:pricing dependency coverage,impact-state attribution,
+major supported prediction numeric parity/useful lead,real reconnect/target-failure
+revocation,predicted Trigger→client readiness and shred-early. No live-Smoke
+permission follows from this run. Next investigation should explain missing
+pricing cohorts and typed impact-state before tuning budgets or broadening v1/CPI.
+Client simulation retains explicit no-send plus independent ATA-create-off gate.
+
+
 ## Shred queue and same-signature diagnosis — 2026-11-10 (diagnosis complete; business gates OPEN)
 
 Base HEAD33896530e28e861463d1c41f2d4c7f6b578e6fe1, clean before work. Bounded

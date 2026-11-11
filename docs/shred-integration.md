@@ -56,11 +56,13 @@ required by these official wire dependencies. The global default and existing
 
 ## State and latency
 
-ADR-080's optional second Yellowstone full-account stream currently accelerates
-executed-event preparation only. It does not replace this module's prior-target
-RPC cohorts. The compacting execution cache is not safe as a historical Shred
-baseline without a separately implemented immutable prior-slot view. Real Shred
-acceptance remains deferred while Yellowstone prewarm is tested.
+ADR-088 now requires the existing full-account prewarm plane in Shred modes and
+adds bounded immutable prior-slot views before compaction. Prediction and predicted
+materialization use local readers only; missing state skips this event while
+background repair serves later independent events. The latest executed view is
+not a historical baseline. See [historical state](shred-history-prewarm.md) for
+proofs, ALT preparation and exact resource limits. Real-provider acceptance
+remains tracked separately in work-status.md.
 
 Use only complete, versioned known state, bounded in memory and by age. A target
 already included in a state must not be applied twice. A same-slot account write
@@ -149,28 +151,28 @@ No operator `.env` is needed for the offline commands below.
 
 | Variable | Meaning / usage |
 | --- | --- |
-| `SEARCHER_SIGNAL_MODE` | One of `yellowstone`, `shred-shadow`, `shred-early`. Default remains `yellowstone`. Restart Searcher to switch. Requires `material-event` for shred modes. |
+| `SEARCHER_SIGNAL_MODE` | One of `yellowstone`, `shred-shadow`, `shred-early`. Default remains `yellowstone`. Restart Searcher to switch. Requires `material-event` and `SEARCHER_PREWARM_ENABLED=true` for shred modes. |
 | `SEARCHER_SHRED_ENTRY_URL` | Existing private proxy Entry gRPC, e.g. `http://127.0.0.1:50052`; **50052 is an example**, match the proxy's explicit service port, not the provider's upstream control port. No runtime default; unset/empty is absent and rejected in shred modes. No API key/query/userinfo here. HTTP for trusted loopback/private networking, HTTPS uses native certificate roots. |
-| `SEARCHER_SHRED_MAX_EVENT_AGE_MS` | Default 1000ms; prediction must reach publication before this age, including Entry queue, ALT/RPC preparation. Does not extend normal activation age or a Burst. |
-| `SEARCHER_SHRED_STATE_MAX_AGE_MS` | Default 2000ms from coherent RPC fetch; baseline must also be strictly before target slot and within shared `SOURCE_FRESHNESS_MAX_LAG_SLOTS`. This is not last-swap age. |
+| `SEARCHER_SHRED_MAX_EVENT_AGE_MS` | Default 1000ms; prediction must reach publication before this age, including Entry parsing, queues and local ALT/state selection. Does not extend normal activation age or a Burst. |
+| `SEARCHER_SHRED_STATE_MAX_AGE_MS` | Default 2000ms from historical sealing before Entry ingress; baseline must also be strictly before target slot and within shared `SOURCE_FRESHNESS_MAX_LAG_SLOTS`. This is not last-swap age. |
 | `SEARCHER_SHRED_QUEUE_CAPACITY` | Default 32 per bounded lane; not Top-10/Warm Set. Entry size caps at 2 MiB, so raw-lane worst-case buffers scale with this value. Drops do not block Yellowstone. |
-| `SEARCHER_SHRED_ACCOUNT_CACHE_CAPACITY` | Default 512 account-version slots, not 512 tokens. Two cohorts per hot pool; LRU eviction, idle expiry. Individual full accounts cap at 16 KiB. |
+| `SEARCHER_SHRED_ACCOUNT_CACHE_CAPACITY` | Default 512 historical account-version references across at most4 slot views, not tokens. Oldest whole views evict; shared prewarm byte cap. Individual full accounts cap at16 KiB. |
 | `SEARCHER_SHRED_MAX_VISITED_BINS` | Default 256 target-swap visits including empty bins. Not the trader's four-array budget. Full target fill must be estimable using its declared arrays; otherwise executed fallback. |
 
-`SEARCHER_RPC_URL` resolves ALTs and bounded full account cohorts, never the
-snapshot-directory URL and never Sender. V0 ALT cache is bounded to 128 tables
-with a short TTL; missing/newly extended/unactivated/deactivated tables do not
-authorize guessing. Non-target transactions are filtered before lookup RPCs.
-`SEARCHER_GRPC_URL` / its existing secret handling remain necessary in every mode.
+`SEARCHER_RPC_URL` supplies initial/repair baselines and bounded ALT preparation
+in background; runtime prediction never waits on it. Shred modes require
+`SEARCHER_PREWARM_ENABLED=true`. Account-version capacity now counts retained
+historical references, and state age bounds seal time; see ADR-088 and
+`shred-history-prewarm.md`. This supersedes the earlier dirty-cohort polling path; original public
+verification records remain in work-status.md.
 
-The shadow/early worker does **not** expand the global sliced Yellowstone wire
-account subscription into full accounts. It obtains coherent small RPC cohorts,
-marks hot snapshots dirty on executed swaps or tracked protocol-account changes,
-then refreshes one hot cohort per background tick. Initial cold reads are also
-bounded and age checked. This is a deliberate V1 tradeoff: no unbounded bank,
-no mixed sliced/full account state, but additional ordinary RPC load and some
-cold predictions may be missed. A cold/post-target/same-slot cohort warms later
-events; it is not retroactive early evidence for the old target.
+The primary sliced Yellowstone stream is unchanged. The existing second full-account
+stream maintains the retained execution and pricing dependencies. Background
+confirmed baselines and bounded ALT reads use ordinary `SEARCHER_RPC_URL`, never
+the snapshot-directory endpoint or Sender. Missing, post-ingress or unprovable
+state skips the prediction; it cannot trigger a synchronous read. Subscription
+changes use the existing stream and do not manufacture readiness. See the linked
+history design for seal/acquisition/epoch and local route-materialization proofs.
 
 Supported early intent subset: one direct Pump `buy`, `buy_exact_quote_in` or
 `sell`; one direct Meteora `swap` / `swap2` exact-in with empty remaining-hook

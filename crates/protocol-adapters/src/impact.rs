@@ -67,6 +67,27 @@ pub struct PredictedImpact {
     pub movement: ImpactMovement,
 }
 
+/// Deterministic pricing dependencies for background Pump preparation, not a quote.
+/// # Panics
+/// Only an invalid compile-time pinned Program address can panic.
+#[must_use]
+pub fn pump_prediction_dependencies(pool: &pump::PumpPoolSnapshot) -> Vec<Address> {
+    let program = Pubkey::new_from_array(pump::program_id().to_bytes());
+    let fee_program: Pubkey = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+        .parse()
+        .expect("pinned fee program");
+    let global = Pubkey::find_program_address(&[b"global_config"], &program).0;
+    let fees = Pubkey::find_program_address(&[b"fee_config", program.as_ref()], &fee_program).0;
+    vec![
+        pool.address,
+        pool.base_mint,
+        pool.base_vault,
+        pool.quote_vault,
+        Address::new(global.to_bytes()),
+        Address::new(fees.to_bytes()),
+    ]
+}
+
 impl SwapIntent {
     /// Decode only the pinned direct exact-in swaps and Pump exact-base buy.
     /// # Errors

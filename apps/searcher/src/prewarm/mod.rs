@@ -3,6 +3,8 @@ pub mod cache;
 pub mod config;
 mod diagnostics;
 pub mod event;
+mod history;
+pub mod prediction;
 mod retention;
 pub mod transport;
 
@@ -33,6 +35,8 @@ enum ViewUse {
 struct Recipe {
     request: MaterializationRequest,
     required: BTreeSet<Address>,
+    prediction_keys: BTreeSet<Address>,
+    prediction_sets: BTreeMap<Address, BTreeSet<Address>>,
     touched: Instant,
     admitted: Instant,
     pinned: bool,
@@ -252,24 +256,46 @@ impl PrewarmHandle {
         if !config.prewarm.enabled {
             return None;
         }
-        Some(
-            Self::start(
-                config.prewarm.clone(),
-                transport::ConnectionConfig {
-                    endpoint: config
-                        .grpc_url
-                        .clone()
-                        .expect("validated Yellowstone endpoint"),
-                    token: config.grpc_x_token.as_ref().map(|t| t.expose().to_owned()),
-                    timeout: config.grpc_connect_timeout,
-                    update_interval: config.prewarm.update_interval,
-                },
-                rpc,
-                config.coverage_policy(),
-                config.source_freshness,
-            )
-            .expect("validated prewarm settings"),
+        let handle = Self::start(
+            config.prewarm.clone(),
+            transport::ConnectionConfig {
+                endpoint: config
+                    .grpc_url
+                    .clone()
+                    .expect("validated Yellowstone endpoint"),
+                token: config.grpc_x_token.as_ref().map(|t| t.expose().to_owned()),
+                timeout: config.grpc_connect_timeout,
+                update_interval: config.prewarm.update_interval,
+            },
+            rpc,
+            config.coverage_policy(),
+            config.source_freshness,
         )
+        .expect("validated prewarm settings");
+        if config.shred.mode != crate::shred::config::SignalMode::Yellowstone {
+            handle
+                .enable_prediction_history(config.shred.cache_capacity)
+                .expect("validated history budget");
+        }
+        Some(handle)
+    }
+    /// Configure bounded history before ingestion starts; no extra stream is opened.
+    /// # Errors
+    /// Rejects account-version capacities outside the existing Shred cache bounds.
+    /// # Panics
+    /// A poisoned internal lock terminates fail closed.
+    pub fn enable_prediction_history(&self, capacity: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (16..=4096).contains(&capacity),
+            "invalid historical account-version capacity"
+        );
+        self.state
+            .write()
+            .expect("prewarm lock")
+            .cache
+            .history
+            .capacity = capacity;
+        Ok(())
     }
     /// Starts an isolated account plane from explicit settings; never loads configuration files.
     /// # Errors
@@ -399,6 +425,8 @@ impl PrewarmHandle {
             request.scope,
             Recipe {
                 required: initial_keys(&request),
+                prediction_keys: BTreeSet::new(),
+                prediction_sets: BTreeMap::new(),
                 request,
                 touched: now,
                 admitted: now,
@@ -680,6 +708,22 @@ impl PrewarmHandle {
     /// # Panics
     /// A poisoned internal state lock or exhausted generation terminates fail closed.
     pub fn diagnostics(&self) {
+        {
+            let s = self.state.read().expect("prewarm lock");
+            let history = &s.cache.history;
+            if history.capacity > 0 {
+                tracing::info!(
+                    history_views = history.views.len(),
+                    history_account_versions =
+                        history.views.iter().map(|v| v.members.len()).sum::<usize>(),
+                    history_capacity = history.capacity,
+                    history_bytes = history.bytes(),
+                    history_evictions = history.evictions,
+                    history_latest_slot = history.views.back().map_or(0, |v| v.slot),
+                    "shred history diagnostics"
+                );
+            }
+        }
         let s = self.state.read().expect("prewarm lock");
         let ready = if self.transport_current(&s)
             && s.cache
@@ -756,6 +800,14 @@ fn initial_keys(request: &MaterializationRequest) -> BTreeSet<Address> {
         .collect()
 }
 
+fn background_keys(recipe: &Recipe, admitted: &BTreeSet<Address>) -> BTreeSet<Address> {
+    let mut keys = recipe.required.clone();
+    if recipe.prediction_keys.is_subset(admitted) {
+        keys.extend(&recipe.prediction_keys);
+    }
+    keys
+}
+
 struct BaselineResult {
     epoch: u64,
     scope: MaterializationScope,
@@ -801,18 +853,25 @@ async fn worker(
                                 WriteFailure::VersionCapacity=>RepairReason::Versions,
                             };
                             s.reset(reason);
-                        } else if s.cache.bytes()>handle.config.max_bytes {s.reset(RepairReason::Bytes);}
+                        } else {
+                            s.cache.trim_history(handle.config.max_bytes);
+                    if s.cache.bytes()>handle.config.max_bytes {s.reset(RepairReason::Bytes);}
+                        }
                     }
                     Event::Completed{generation,slot}=>{
-                        s.cache.completed(generation,slot,Instant::now());
+                        let now=Instant::now();
+                        s.cache.completed(generation,slot,now);
+                        s.cache.seal_history();
                         s.cache.compact();
+                        s.cache.trim_history(handle.config.max_bytes);
+                    if s.cache.bytes()>handle.config.max_bytes {s.reset(RepairReason::Bytes);}
                     }
                 }
             }
             Some(result)=results.recv()=>{
                 in_flight=false;
                 let mut s=handle.state.write().expect("prewarm lock");
-                if result.epoch==s.epoch && s.recipes.get(&result.scope).is_some_and(|r|r.required==result.keys) {
+                if result.epoch==s.epoch && s.recipes.get(&result.scope).is_some_and(|r| background_keys(r,&s.cache.plan.accounts)==result.keys) {
                     let applied=result.result.and_then(|(slot,accounts)|s.cache.baseline(&result.keys,slot,accounts));
                     if applied.is_ok() {
                         if let Some(r)=s.recipes.get_mut(&result.scope) {r.baseline_loaded_at=Some(Instant::now());}
@@ -825,6 +884,7 @@ async fn worker(
                         if let Some(r)=s.recipes.get_mut(&result.scope) {r.retry_at=Instant::now()+Duration::from_secs(5);}
                         tracing::warn!(failure_class=?class,"prewarm baseline unavailable; bounded background retry");
                     }
+                    s.cache.trim_history(handle.config.max_bytes);
                     if s.cache.bytes()>handle.config.max_bytes {s.reset(RepairReason::Bytes);}
                 }
             }
@@ -837,6 +897,7 @@ async fn worker(
         if !inspect_due {
             continue;
         }
+        handle.seed_prediction_dependencies();
         maintain(&handle, &plans);
         // Inspect full local state without awaiting RPC or holding the cache lock.
         let checks = {
@@ -941,14 +1002,12 @@ async fn worker(
                 .filter_map(|(scope, r)| {
                     r.account_admitted_at?;
                     // Missing baseline only: ordinary healthy updates never cause polling RPC.
-                    if !s.cache.needs_baseline(&r.required) {
+                    let keys = background_keys(r, &s.cache.plan.accounts);
+                    if !s.cache.needs_baseline(&keys) {
                         return None;
                     }
-                    Some((
-                        *scope,
-                        r.required.clone(),
-                        s.cache.installation_floor(&r.required)?,
-                    ))
+                    let floor = s.cache.installation_floor(&keys)?;
+                    Some((*scope, keys, floor))
                 })
                 .min_by_key(|(scope, _, _)| retention::baseline_priority(&s.recipes[scope], now));
             next.map(|(scope, keys, floor)| {

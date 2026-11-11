@@ -899,6 +899,7 @@ async fn main() -> Result<()> {
         config.shred.clone(),
         reconciler.clone(),
         config.material_event,
+        prewarm.clone(),
     );
     let (target_outcome_sender, mut target_outcome_receiver) = mpsc::channel(1024);
     tracing::info!(signal_mode=?config.shred.mode,"signal source selected; Yellowstone remains authoritative");
@@ -1074,7 +1075,12 @@ async fn main() -> Result<()> {
                 if !healthy {shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"signal-source-gated");}
                 else if signal_epoch!=source_connection_id {shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"signal-epoch-gated");}
                 else if signal.observed_at.elapsed()>config.shred.max_age {shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"signal-expired");}
-                if healthy && signal_epoch == source_connection_id && signal.observed_at.elapsed() <= config.shred.max_age {
+                let historical_valid=match signal.evidence {
+                    arb_contracts::TriggerEvidence::Predicted{state_version,..}=>prewarm.as_ref().is_some_and(|w| w.prediction_valid(state_version,signal.trigger_slot,signal.observed_at,config.shred.state_max_age,config.shred.state_max_lag_slots)),
+                    arb_contracts::TriggerEvidence::Executed=>false,
+                };
+                if !historical_valid {shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"signal-history-invalid");}
+                if healthy && historical_valid && signal_epoch == source_connection_id && signal.observed_at.elapsed() <= config.shred.max_age {
                     shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"prediction-observed");
                     material_runtime.record_prediction(signal.clone());
                     let _ = material_runtime.monitor.try_emit(material_event_monitor_payload(&signal, MonitorStage::ShredPredicted));
@@ -1694,8 +1700,8 @@ async fn main() -> Result<()> {
                 // readiness or the live slot clock must never overtake them.
                 match event {
                     ChainEvent::ConnectionStarted { connection_id, mode } => {
-                        if shred_enabled { shred.invalidate_all.store(true,std::sync::atomic::Ordering::Release); }
                         let is_initial = source_connection_id == 0;
+                        if shred_enabled && !is_initial {if let Some(warm)=&prewarm {warm.invalidate_authority();}}
                         source_connection_id = connection_id;
                         consumer_progress.begin_connection(connection_id);
                         stream_freshness.reset();
@@ -2093,6 +2099,7 @@ async fn main() -> Result<()> {
             }
             if shred_enabled {
                 shred.stats.diagnostics.report();
+                shred.stats.report_local();
                 let counters = shred.stats.snapshot();
                 tracing::info!(?counters, "shred signal lane diagnostics");
                 let mut payload = MonitorEventPayload::new(MonitorStage::ShredStatus);
@@ -2158,6 +2165,16 @@ async fn main() -> Result<()> {
                 .filter(|p| p.signal.evidence.is_predicted())
                 .map(|p| p.selection.scope)
                 .collect::<BTreeSet<_>>();
+            let predicted_versions = material_runtime
+                .pending
+                .iter()
+                .filter_map(|p| match p.signal.evidence {
+                    arb_contracts::TriggerEvidence::Predicted { state_version, .. } => {
+                        Some((p.selection.scope, (state_version, p.signal.trigger_slot)))
+                    }
+                    arb_contracts::TriggerEvidence::Executed => None,
+                })
+                .collect();
             let pending_triggers = material_runtime
                 .pending
                 .iter()
@@ -2185,6 +2202,7 @@ async fn main() -> Result<()> {
                     pinned_scopes: &pinned_scopes,
                     minimum_context_slots: &minimum_context_slots,
                     predicted_scopes: &predicted_scopes,
+                    predicted_versions: &predicted_versions,
                     pending_triggers: &pending_triggers,
                     pending_received: &pending_received,
                     context_routes: &context_routes,
@@ -2439,6 +2457,7 @@ struct MaterializationReconcileContext<'a> {
     pinned_scopes: &'a BTreeSet<MaterializationScope>,
     minimum_context_slots: &'a BTreeMap<MaterializationScope, u64>,
     predicted_scopes: &'a BTreeSet<MaterializationScope>,
+    predicted_versions: &'a BTreeMap<MaterializationScope, (u64, u64)>,
     pending_triggers: &'a BTreeMap<MaterializationScope, TriggerId>,
     pending_received: &'a BTreeMap<MaterializationScope, Instant>,
     context_routes: &'a BTreeMap<MaterializationScope, CandidateKey>,
@@ -2521,7 +2540,7 @@ fn reconcile_materialization_scope(
     let checked_trigger = context.pending_triggers.get(&scope).copied();
     let admission_due =
         checked_trigger.is_some_and(|id| state.checked_triggers.get(&scope) != Some(&id));
-    let local_only = context.prewarm.is_some() && !context.predicted_scopes.contains(&scope);
+    let local_only = context.prewarm.is_some();
     if state.in_flight.contains(&scope)
         || state
             .retry_after
@@ -2647,14 +2666,25 @@ fn reconcile_materialization_scope(
     let semaphore = Arc::clone(context.semaphore);
     let policy = context.config.coverage_policy();
     let prewarm_handle = context.prewarm.cloned();
+    let predicted_version = context.predicted_versions.get(&scope).copied();
     tokio::spawn(async move {
         let started = Instant::now();
         let prewarm_scope = prewarm_handle
             .as_ref()
             .map(|warm| warm.scope_snapshot(scope));
-        let (origin, prewarm_miss, result) = if let (Some(warm), Some(local_request)) =
-            (&prewarm_handle, local_request)
-        {
+        let (origin, prewarm_miss, result) = if let Some((version, target)) = predicted_version {
+            let local = if let Some(warm) = &prewarm_handle {
+                warm.prepare_prediction(&request, version, target, received, policy, admission_due)
+                    .await
+            } else {
+                sol_arb_searcher::prewarm::event::LocalPreparation{proof:None,miss:Some(sol_arb_searcher::prewarm::ViewMiss::Transport),result:Err(sol_arb_searcher::materializer::MaterializationFailureClass::LocalStateUnavailable)}
+            };
+            (
+                PreparationOrigin::Prewarm(local.proof),
+                local.miss.map(sol_arb_searcher::prewarm::ViewMiss::as_str),
+                local.result,
+            )
+        } else if let (Some(warm), Some(local_request)) = (&prewarm_handle, local_request) {
             let local = warm
                 .prepare_event(
                     &local_request,
@@ -2688,7 +2718,7 @@ fn reconcile_materialization_scope(
         let preparation_policy = if local_only {
             "prewarm-local-only"
         } else if prewarm_handle.is_some() {
-            "predicted-rpc"
+            "predicted-local-only"
         } else {
             "compatibility-rpc"
         };

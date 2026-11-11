@@ -33,3 +33,11 @@ mode, not permission to send; prediction cannot become an executed observation.
   logs, receiver-side decoding of dropped batches, diagnostic RPC/retry, awaited
   export/lock or inferred zero/missing-stage attribution. Join only public
   Material Event identities; record diagnostic eviction/contention/export loss.
+
+- ADR-088 runtime requires prewarm and reads immutable prior-slot history only.
+  The estimator has no RPC handle. ALT misses enqueue bounded background hints;
+  values loaded after original Entry ingress cannot rescue that event. Predicted
+  materialization must use the exact evidence version and local reader. Legacy
+  RPC helper tests are not evidence that production can issue event-time RPC.
+- Independent atomic state hit/miss-reason and ALT job totals remain authoritative
+  when best-effort trace mutex contention drops diagnostic updates.

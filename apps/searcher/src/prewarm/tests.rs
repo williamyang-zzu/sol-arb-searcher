@@ -1055,3 +1055,278 @@ fn event_baseline_cutoff_survives_retention_but_not_repair_or_readmission() {
     c.reset();
     assert!(!c.baselines_precede(&keys, Instant::now()));
 }
+
+#[test]
+fn historical_views_keep_prior_bytes_real_write_slots_and_pre_ingress_seals() {
+    let mut cache = ready_cache();
+    cache.history.capacity = 32;
+    cache.completed(1, 12, Instant::now());
+    cache.seal_history();
+    cache.compact();
+    let received = Instant::now();
+    let keys = BTreeSet::from([a(1), a(2)]);
+    let first = cache
+        .historical(None, 13, received, Duration::from_secs(1), 32, &keys)
+        .unwrap()
+        .clone();
+    assert_eq!(first.slot, 12);
+    assert_eq!(
+        first.project(&keys).unwrap().accounts[&a(1)]
+            .as_ref()
+            .unwrap()
+            .slot,
+        11
+    );
+    assert!(first.project(&keys).unwrap().accounts[&a(2)].is_none());
+    let mut changed = account(1, 13, 8);
+    changed.data = vec![99];
+    cache.write(changed, false).unwrap();
+    cache.completed(1, 13, Instant::now());
+    cache.seal_history();
+    cache.compact();
+    let prior = cache
+        .historical(None, 13, received, Duration::from_secs(1), 32, &keys)
+        .unwrap();
+    assert_eq!(prior.version, first.version);
+    assert_eq!(
+        prior.project(&keys).unwrap().accounts[&a(1)]
+            .as_ref()
+            .unwrap()
+            .data,
+        vec![1]
+    );
+    // A view sealed during queue waiting cannot retroactively rescue this event.
+    assert!(cache
+        .historical(
+            Some(first.version + 1),
+            14,
+            received,
+            Duration::from_secs(1),
+            32,
+            &keys
+        )
+        .is_none());
+    assert!(cache
+        .historical(None, 12, received, Duration::from_secs(1), 32, &keys)
+        .is_none());
+    assert!(cache
+        .historical(None, 100, received, Duration::from_secs(1), 32, &keys)
+        .is_none());
+    assert!(cache
+        .historical(None, 13, received, Duration::ZERO, 32, &keys)
+        .is_none());
+    cache.reset();
+    assert!(cache.history.views.is_empty());
+}
+
+#[test]
+fn historical_membership_readd_and_late_repairs_never_inherit_old_proof() {
+    let mut cache = ready_cache();
+    cache.history.capacity = 32;
+    cache.seal_history();
+    let received = Instant::now();
+    let keys = BTreeSet::from([a(1)]);
+    assert!(cache
+        .historical(None, 12, received, Duration::from_secs(1), 32, &keys)
+        .is_some());
+    cache.replace_plan(Plan {
+        generation: 2,
+        accounts: BTreeSet::from([a(2)]),
+    });
+    cache.replace_plan(Plan {
+        generation: 3,
+        accounts: BTreeSet::from([a(1), a(2)]),
+    });
+    cache.completed(3, 12, Instant::now());
+    cache.baseline(&keys, 12, vec![account(1, 12, 0)]).unwrap();
+    assert!(cache
+        .historical(None, 12, received, Duration::from_secs(1), 32, &keys)
+        .is_none());
+    assert_eq!(cache.write(account(1, 12, 2), false), Ok(())); // confirmed baseline duplicates are ignored
+    assert!(cache.write(account(1, 13, 2), false).is_ok());
+    cache.completed(3, 13, Instant::now());
+    assert!(matches!(
+        cache.write(account(1, 13, 3), false),
+        Err(WriteFailure::BehindFence { .. })
+    ));
+}
+
+#[test]
+fn historical_capacity_slots_and_shared_payloads_are_bounded() {
+    let mut cache = ready_cache();
+    cache.history.capacity = 8;
+    for slot in 12..22 {
+        cache.completed(1, slot, Instant::now());
+        cache.seal_history();
+        cache.compact();
+    }
+    assert_eq!(cache.history.views.len(), 4);
+    assert_eq!(
+        cache
+            .history
+            .views
+            .iter()
+            .map(|v| v.members.len())
+            .sum::<usize>(),
+        8
+    );
+    let x = cache.history.views[0].members[&a(1)]
+        .account
+        .as_ref()
+        .unwrap();
+    let y = cache.history.views[3].members[&a(1)]
+        .account
+        .as_ref()
+        .unwrap();
+    assert!(Arc::ptr_eq(x, y));
+    assert!(cache.bytes() >= cache.history.bytes());
+    let old_version = cache.history.next_version;
+    cache.reset();
+    assert_eq!(cache.history.next_version, old_version);
+    // Yellowstone mode never allocates history.
+    let mut disabled = ready_cache();
+    disabled.seal_history();
+    assert!(disabled.history.views.is_empty());
+}
+
+#[test]
+fn prediction_hints_do_not_change_executed_readiness_or_preempt_its_keys() {
+    let (h, request) = prepared_family();
+    {
+        let mut s = h.state.write().unwrap();
+        s.cache.history.capacity = 32;
+    }
+    let before = h.state.read().unwrap().recipes[&request.scope]
+        .required
+        .clone();
+    h.hint_prediction(request.scope.pump_pool(), &[a(150), a(151)]);
+    let mut s = h.state.write().unwrap();
+    assert_eq!(s.recipes[&request.scope].required, before);
+    assert!(s.recipes[&request.scope].prediction_keys.contains(&a(150)));
+    let config = PrewarmConfig {
+        max_accounts: before.len(),
+        ..PrewarmConfig::default()
+    };
+    let selected = retention::allocate(&mut s, &config, Instant::now());
+    assert!(before.is_subset(&selected));
+    assert!(!selected.contains(&a(150)));
+    assert_eq!(
+        background_keys(&s.recipes[&request.scope], &selected),
+        before
+    );
+}
+
+#[test]
+fn cold_prediction_is_never_rescued_by_a_view_sealed_after_ingress() {
+    use super::prediction::HistoryMiss;
+    let h = handle();
+    let keys = BTreeSet::from([a(1), a(2)]);
+    let received = Instant::now();
+    {
+        let mut s = h.state.write().unwrap();
+        s.cache = ready_cache();
+        s.cache.history.capacity = 32;
+        s.cache.seal_history();
+    }
+    assert!(matches!(
+        h.prediction_view_result(&keys, None, 12, received, Duration::from_secs(1), 32),
+        Err(HistoryMiss::AfterIngress)
+    ));
+    assert!(h
+        .prediction_view(&keys, None, 12, Instant::now(), Duration::from_secs(1), 32)
+        .is_some());
+    let epoch = h.state.read().unwrap().epoch;
+    h.invalidate_authority();
+    assert!(!h.valid_epoch(epoch));
+    assert!(h
+        .prediction_view(&keys, None, 12, Instant::now(), Duration::from_secs(1), 32)
+        .is_none());
+}
+
+#[test]
+fn history_byte_pressure_preserves_the_current_execution_view() {
+    let mut cache = ready_cache();
+    cache.history.capacity = 16;
+    cache.seal_history();
+    assert!(cache.bytes() > 1);
+    cache.trim_history(1);
+    assert!(cache.history.views.is_empty());
+    assert_eq!(cache.bytes(), 1);
+    assert!(view(&cache, 11).is_some());
+}
+
+#[test]
+fn delayed_filter_witness_cannot_install_a_new_key_behind_current_progress() {
+    let mut c = ready_cache();
+    c.completed(1, 20, Instant::now());
+    c.replace_plan(Plan {
+        generation: 2,
+        accounts: BTreeSet::from([a(1), a(2), a(3)]),
+    });
+    c.completed(2, 15, Instant::now());
+    assert!(c.installation_floor(&BTreeSet::from([a(3)])).is_none());
+    assert_ne!(c.applied_generation, Some(2));
+    c.completed(2, 21, Instant::now());
+    assert_eq!(c.installation_floor(&BTreeSet::from([a(3)])), Some(21));
+}
+
+#[test]
+fn changing_prediction_bins_replaces_the_pool_set_without_unbounded_growth() {
+    let (h, req) = prepared_family();
+    h.state.write().unwrap().cache.history.capacity = 32;
+    let pool = req.scope.pump_pool();
+    for b in 100..200 {
+        h.hint_prediction(pool, &[pool, a(b)]);
+    }
+    let s = h.state.read().unwrap();
+    let recipe = &s.recipes[&req.scope];
+    assert_eq!(recipe.prediction_keys, BTreeSet::from([pool, a(199)]));
+    assert_eq!(recipe.prediction_sets.len(), 1);
+}
+
+#[tokio::test]
+async fn historical_materialization_uses_evidence_bytes_not_a_new_recipe_dependency() {
+    let (h, request) = prepared_family();
+    let version = {
+        let mut s = h.state.write().unwrap();
+        s.cache.history.capacity = 32;
+        s.cache.seal_history();
+        s.cache.history.views.back().unwrap().version
+    };
+    let received = Instant::now();
+    // Later dependency discovery cannot substitute new bytes or force this
+    // historical reader to include unrelated future state.
+    h.state
+        .write()
+        .unwrap()
+        .recipes
+        .get_mut(&request.scope)
+        .unwrap()
+        .required
+        .insert(a(250));
+    let result = h
+        .prepare_prediction(
+            &request,
+            version,
+            12,
+            received,
+            crate::coverage::CoveragePolicy::default(),
+            true,
+        )
+        .await;
+    assert!(result.proof.is_some());
+    assert!(result.miss.is_none());
+    assert!(result.result.is_err()); // malformed fixture is a proven local rejection
+    h.invalidate_authority();
+    let result = h
+        .prepare_prediction(
+            &request,
+            version,
+            12,
+            received,
+            crate::coverage::CoveragePolicy::default(),
+            true,
+        )
+        .await;
+    assert!(result.proof.is_none());
+}

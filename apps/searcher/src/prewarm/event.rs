@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 pub struct LocalProof {
     pub epoch: u64,
     pub context_slot: u64,
-    captured_at: Instant,
+    pub(super) captured_at: Instant,
 }
 #[derive(Debug)]
 pub struct LocalPreparation {

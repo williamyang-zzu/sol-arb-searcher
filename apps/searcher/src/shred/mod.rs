@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod diagnostics;
+mod lookup;
 pub mod runtime;
 pub mod transaction;
 pub mod transport;

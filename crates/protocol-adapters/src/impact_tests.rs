@@ -406,3 +406,24 @@ fn quote_budget_prefilter_is_only_a_conclusive_bound_not_a_sell_quote() {
     let (sell, _) = meteora_fixture(0, true);
     assert!(!sell.quote_budget_below(u64::MAX));
 }
+
+#[test]
+fn proactive_pump_dependencies_match_pinned_global_and_instruction_pricing_keys() {
+    for discriminator in [PUMP_SELL, PUMP_BUY, PUMP_BUY_EXACT_QUOTE] {
+        let (intent, accounts) = pump_fixture(discriminator, 100, 1);
+        let pool = pump::parse_pool(&accounts[0]).unwrap();
+        let keys = pump_prediction_dependencies(&pool);
+        let global: Address = "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw"
+            .parse()
+            .unwrap();
+        assert!(keys.contains(&global));
+        assert_eq!(keys.len(), 6);
+        for key in intent
+            .dependencies()
+            .into_iter()
+            .filter(|key| *key != intent.accounts[2])
+        {
+            assert!(keys.contains(&key));
+        }
+    }
+}

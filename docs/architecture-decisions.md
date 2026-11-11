@@ -2400,3 +2400,33 @@ It intentionally omits proprietary candidate-selection and ranking logic.
 When a decision changes, do not silently rewrite its history. Mark the old ADR
 as superseded, add the replacement decision, update the executor pin if needed,
 and add regression evidence. Do not record private strategy parameters in ADRs.
+
+
+## ADR-088: Share complete account ingestion and seal bounded pre-target views
+
+- Status: accepted implementation, 2026-11-10; real-provider verification tracked
+  separately in work-status.md. Operator approved local-only Shred prewarm design.
+- The real matched sample lost its receipt lead while awaiting a cohort refresh.
+  Shred prediction now consumes already sealed, immutable prior-slot views from
+  the existing full-account plane. A dirty/current write advances later versions,
+  not a synchronous RPC refresh of the prediction's state. A cold event skips;
+  background baseline/ALT repair only prepares later independent events.
+- Supersedes ADR-077/080/085's RPC-only Shred state/preparation source clauses.
+  Their strict prior-slot, Unknown, epoch/freshness, supported-call, executed
+  fallback, dedup, failed-target and Program authority boundaries remain.
+  ADR-085 executed preparation keeps its independent post-event context fence.
+- Preserve both original streams and primary recovery; use retained-sink filter
+  updates. Extra pricing cohorts use remaining account capacity after original
+  execution admission. Latest execution views and prior-slot views have separate
+  proofs; compaction cannot overwrite sealed versions or fabricate write slots.
+- Require prewarm explicitly in Shred modes. At most4 slot views, the unchanged
+  Shred account-version budget and shared conservative prewarm byte limit. History
+  yields before execution-state repair under byte pressure. Optional dependencies
+  remain bounded per retained scope/pool; no full-universe hydrate/speculative bank.
+- Estimation and predicted materialization have local readers only. The original
+  Entry ingress bounds both historical sealing and ALT acquisition. No waiting
+  for target-slot RPC/progress, no cold-event rescue, no latest-view substitution.
+- No new dependency/toolchain, shared wire/schema, ABI/IDL, amount/fee/Sender or
+  strategy change. V1 business parsing is a separate unimplemented support gate.
+- See shred-history-prewarm.md for exact bounds and acceptance. A single identity
+  match is not numerical parity or a demonstrated actionable early advantage.

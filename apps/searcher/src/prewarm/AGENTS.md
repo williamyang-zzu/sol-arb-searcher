@@ -20,4 +20,7 @@
 - Run current Materializer checks on coherent full state for positive and known negative results; historical failures are diagnostic only.
 - Required keys need pre-receipt baseline acquisition in the retained epoch. Repair/re-add resets that witness.
 - Revalidate epoch/context/age proof for positive and negative asynchronous results. A skip affects only its event ID, not later events or existing leases.
-- Predicted Shred materialization remains separate; this compacting cache is not a historical bank.
+- ADR-088 seals bounded immutable historical views before compaction in Shred modes.
+- Executed views keep their at/after-event fence; predictions require strictly-prior context sealed before original Entry ingress. Never relabel account write slots.
+- Extra pricing dependencies use remaining account budget after execution admission; whole sets only. History yields before execution repair under byte pressure.
+- Prediction and predicted materialization are local-only. No cold-event rescue, newer-view substitution or event-time RPC. Read docs/shred-history-prewarm.md.

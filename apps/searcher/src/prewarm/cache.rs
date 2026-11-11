@@ -1,10 +1,14 @@
 //! Complete baseline plus bounded ordered writes; last-write slot is not coverage.
-use super::transport::Plan;
+use super::{
+    history::{HistoricalView, History, HistoryMiss, Member},
+    transport::Plan,
+};
 use anyhow::{bail, Result};
 use arb_contracts::Address;
 use arb_protocol_adapters::AccountSnapshot;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -43,6 +47,7 @@ pub struct Cache {
     pub completed: u64,
     pub progress_at: Option<Instant>,
     entries: BTreeMap<Address, Entry>,
+    pub(super) history: History,
 }
 #[derive(Debug)]
 pub struct MissingDependencies(pub BTreeSet<Address>);
@@ -116,6 +121,7 @@ impl Cache {
         None
     }
     pub fn reset(&mut self) {
+        self.history.clear();
         self.applied_generation = None;
         self.completed = 0;
         self.progress_at = None;
@@ -142,7 +148,7 @@ impl Cache {
     }
     /// Must be called by the same FIFO consumer as account application.
     pub fn completed(&mut self, generation: u64, slot: u64, now: Instant) {
-        if generation == self.plan.generation {
+        if generation == self.plan.generation && slot >= self.completed {
             self.applied_generation = Some(generation);
             for e in self.entries.values_mut() {
                 e.active_since.get_or_insert(slot);
@@ -289,6 +295,114 @@ impl Cache {
             accounts,
         })
     }
+    /// Seal only FIFO-certified keys, before compaction destroys older bytes.
+    pub(super) fn seal_history(&mut self) {
+        if self.history.capacity == 0 {
+            return;
+        }
+        let members = self
+            .entries
+            .iter()
+            .filter_map(|(key, e)| {
+                let active_since = e.active_since?;
+                let acquired_at = e.first_baseline_at?;
+                let (baseline_slot, baseline) = e.baseline.as_ref()?;
+                if *baseline_slot > self.completed {
+                    return None;
+                }
+                let account = e
+                    .writes
+                    .range(..=(self.completed, u64::MAX))
+                    .next_back()
+                    .map_or(baseline, |(_, a)| a);
+                Some((
+                    *key,
+                    Member {
+                        active_since,
+                        acquired_at,
+                        account: account.clone().map(Arc::new),
+                    },
+                ))
+            })
+            .collect();
+        self.history.seal(self.completed, members);
+    }
+    pub(super) fn historical(
+        &self,
+        version: Option<u64>,
+        target: u64,
+        received: Instant,
+        max_age: Duration,
+        max_lag: u64,
+        keys: &BTreeSet<Address>,
+    ) -> Option<&HistoricalView> {
+        self.history.views.iter().rev().find(|view| {
+            version.is_none_or(|v| view.version == v)
+                && view.eligible(target, received, max_age, max_lag)
+                && keys.iter().all(|key| {
+                    self.entries
+                        .get(key)
+                        .zip(view.members.get(key))
+                        .is_some_and(|(current, old)| {
+                            current.active_since == Some(old.active_since)
+                                && current.first_baseline_at == Some(old.acquired_at)
+                        })
+                })
+        })
+    }
+    pub(super) fn historical_miss(
+        &self,
+        version: Option<u64>,
+        target: u64,
+        received: Instant,
+        max_age: Duration,
+        max_lag: u64,
+        keys: &BTreeSet<Address>,
+    ) -> HistoryMiss {
+        if self.history.capacity == 0 {
+            return HistoryMiss::Disabled;
+        }
+        let mut views = self
+            .history
+            .views
+            .iter()
+            .filter(|v| version.is_none_or(|id| v.version == id))
+            .collect::<Vec<_>>();
+        if version.is_some() && views.is_empty() {
+            return HistoryMiss::VersionGone;
+        }
+        views.retain(|v| v.slot > 0 && v.slot < target);
+        if views.is_empty() {
+            return HistoryMiss::NoPrior;
+        }
+        views.retain(|v| v.sealed_at <= received);
+        if views.is_empty() {
+            return HistoryMiss::AfterIngress;
+        }
+        views.retain(|v| v.sealed_at.elapsed() <= max_age);
+        if views.is_empty() {
+            return HistoryMiss::Stale;
+        }
+        views.retain(|v| target.saturating_sub(v.slot) <= max_lag);
+        if views.is_empty() {
+            return HistoryMiss::Lag;
+        }
+        if views
+            .iter()
+            .all(|v| keys.iter().any(|k| !v.members.contains_key(k)))
+        {
+            HistoryMiss::Dependencies
+        } else {
+            HistoryMiss::Membership
+        }
+    }
+    /// Prediction history gives way before the executed account plane needs repair.
+    pub(super) fn trim_history(&mut self, max_bytes: usize) {
+        while !self.history.views.is_empty() && self.bytes() > max_bytes {
+            self.history.views.pop_front();
+            self.history.evictions = self.history.evictions.saturating_add(1);
+        }
+    }
     /// Retain the latest consumed write as a new certified baseline. Future writes stay separate.
     pub fn compact(&mut self) {
         for e in self.entries.values_mut() {
@@ -306,19 +420,21 @@ impl Cache {
     }
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.entries
-            .values()
-            .map(|e| {
-                e.baseline
-                    .as_ref()
-                    .and_then(|(_, a)| a.as_ref())
-                    .map_or(0, |a| a.data.len())
-                    + e.writes
-                        .values()
-                        .filter_map(Option::as_ref)
-                        .map(|a| a.data.len())
-                        .sum::<usize>()
-            })
-            .sum()
+        self.history.bytes().saturating_add(
+            self.entries
+                .values()
+                .map(|e| {
+                    e.baseline
+                        .as_ref()
+                        .and_then(|(_, a)| a.as_ref())
+                        .map_or(0, |a| a.data.len())
+                        + e.writes
+                            .values()
+                            .filter_map(Option::as_ref)
+                            .map(|a| a.data.len())
+                            .sum::<usize>()
+                })
+                .sum::<usize>(),
+        )
     }
 }

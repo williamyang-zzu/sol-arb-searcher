@@ -1,4 +1,6 @@
-//! Synthetic pinned Entry transport/transaction acceptance. No provider or wallet.
+#[path = "support/history_peer.rs"]
+mod history_peer;
+// Synthetic pinned Entry transport/transaction acceptance. No provider or wallet.
 use arb_contracts::Address;
 use arb_protocol_adapters::{
     impact::{SwapIntent, PUMP_SELL},
@@ -198,7 +200,7 @@ fn same_slot_future_old_and_zero_version_state_cannot_authorize_prediction() {
     let mut state = StateVersion {
         slot: 99,
         version: 1,
-        fetched_at: std::time::Instant::now(),
+        fetched_at: event.received_at,
         accounts: vec![],
     };
     assert!(state.usable(&event, Duration::from_secs(2)));
@@ -391,7 +393,8 @@ fn readonly_auxiliary_mint_reads_are_allowed_but_pricing_writes_are_not() {
 }
 
 #[tokio::test]
-async fn entry_to_coherent_rpc_prediction_uses_real_workers_and_deduplicates_reconnects() {
+#[allow(clippy::too_many_lines)] // Keep baseline, real Entry workers and disconnect proof in one bounded fixture.
+async fn sealed_history_predicts_with_real_workers_without_event_time_rpc() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use sol_arb_searcher::{
         config::SnapshotRpcMode,
@@ -402,13 +405,39 @@ async fn entry_to_coherent_rpc_prediction_uses_real_workers_and_deduplicates_rec
             runtime::spawn,
         },
     };
+    use sol_arb_searcher::{
+        coverage::CoveragePolicy,
+        materializer::{MaterializationRequest, MaterializationScope, PairMaterializationRef},
+        prewarm::{config::PrewarmConfig, transport::ConnectionConfig, PrewarmHandle},
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     use tokio::io::AsyncWriteExt;
+    use yellowstone_grpc_proto::geyser::geyser_server::GeyserServer;
     let (tx, bank) = pricing_fixture();
+    let tx_keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
+    let (_, intent) = transaction::extract(&tx, &tx_keys).unwrap();
+    let deps = intent.dependencies();
+    let pool = intent.pool();
+    let target = pump::parse_pool(&AccountSnapshot {
+        address: pool,
+        owner: pump::program_id(),
+        slot: 99,
+        local_sequence: 0,
+        data: bank[&pool].1.clone(),
+    })
+    .unwrap()
+    .base_mint;
+    let rpc_calls = Arc::new(AtomicUsize::new(0));
+    let calls = rpc_calls.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rpc_url = format!("http://{}", listener.local_addr().unwrap());
     let rpc_task = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
+            calls.fetch_add(1, Ordering::SeqCst);
             let bank = bank.clone();
             tokio::spawn(async move {
                 let input = request(&mut socket).await;
@@ -453,6 +482,78 @@ async fn entry_to_coherent_rpc_prediction_uses_real_workers_and_deduplicates_rec
         max_visited_bins: 256,
     };
     config.validate().unwrap();
+    let peer = history_peer::HistoryPeer::default();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_url = format!("http://{}", grpc_listener.local_addr().unwrap());
+    let grpc_server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(GeyserServer::new(peer.clone()))
+            .serve_with_incoming(TcpListenerStream::new(grpc_listener)),
+    );
+    let warm = PrewarmHandle::start(
+        PrewarmConfig {
+            enabled: true,
+            ..PrewarmConfig::default()
+        },
+        ConnectionConfig {
+            endpoint: grpc_url,
+            token: None,
+            timeout: Duration::from_secs(2),
+            update_interval: Duration::from_millis(250),
+        },
+        rpc.clone(),
+        CoveragePolicy::default(),
+        arb_contracts::SourceFreshnessPolicy {
+            max_age: Duration::from_secs(5),
+            max_lag_slots: 32,
+        },
+    )
+    .unwrap();
+    warm.enable_prediction_history(128).unwrap();
+    warm.hint(
+        MaterializationRequest {
+            scope: MaterializationScope::PumpAnchored {
+                target_mint: target,
+                pump_pool: pool,
+            },
+            meteora_pairs: vec![PairMaterializationRef {
+                address: Address::new([160; 32]),
+                swap_count_1m: 0,
+            }],
+            min_context_slot: 95,
+        },
+        false,
+    );
+    warm.hint_prediction(pool, &deps);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while rpc_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    peer.slot.store(99, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if warm
+                .prediction_view(
+                    &deps.iter().copied().collect(),
+                    None,
+                    100,
+                    std::time::Instant::now(),
+                    Duration::from_secs(2),
+                    32,
+                )
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let reads_before = rpc_calls.load(Ordering::SeqCst);
     let mut handle = spawn(
         config,
         rpc,
@@ -460,6 +561,7 @@ async fn entry_to_coherent_rpc_prediction_uses_real_workers_and_deduplicates_rec
             minimum_quote_lamports: 1,
             minimum_price_move_bps: 1,
         },
+        Some(warm.clone()),
     );
     let mut event = tokio::time::timeout(Duration::from_secs(2), handle.intents.recv())
         .await
@@ -478,6 +580,12 @@ async fn entry_to_coherent_rpc_prediction_uses_real_workers_and_deduplicates_rec
         signal.evidence,
         arb_contracts::TriggerEvidence::Predicted { state_slot: 99, .. }
     ));
+    assert_eq!(
+        rpc_calls.load(Ordering::SeqCst),
+        reads_before,
+        "prediction must not request any RPC"
+    );
+    assert_eq!(handle.stats.local_state_hits.load(Ordering::Relaxed), 1);
     // The proxy closes after each frame; transport reconnects, parser must not retrigger.
     assert!(
         tokio::time::timeout(Duration::from_millis(700), handle.intents.recv())
@@ -485,6 +593,25 @@ async fn entry_to_coherent_rpc_prediction_uses_real_workers_and_deduplicates_rec
             .is_err()
     );
     assert_eq!(handle.stats.snapshot().predicted_material, 1);
+    peer.disconnect.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while warm
+            .prediction_view(
+                &deps.iter().copied().collect(),
+                None,
+                100,
+                std::time::Instant::now(),
+                Duration::from_secs(2),
+                32,
+            )
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    grpc_server.abort();
     server.abort();
     rpc_task.abort();
 }
@@ -610,4 +737,159 @@ async fn raw_queue_full_is_counted_without_waiting_or_decoding_dropped_batches()
     assert_eq!(stats["counters"]["raw-batch-received"], 3);
     assert_eq!(stats["counters"]["raw-batch-enqueued"], 1);
     server.abort();
+}
+
+#[derive(Clone)]
+struct ColdAltProxy {
+    original: Vec<u8>,
+    later: Vec<u8>,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+#[tonic::async_trait]
+impl ShredstreamProxy for ColdAltProxy {
+    type SubscribeEntriesStream = ReceiverStream<Result<Entry, Status>>;
+    async fn subscribe_entries(
+        &self,
+        _: Request<SubscribeEntriesRequest>,
+    ) -> Result<Response<Self::SubscribeEntriesStream>, Status> {
+        let count = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Ok(Entry {
+            slot: 100,
+            entries: if count < 2 {
+                self.original.clone()
+            } else {
+                self.later.clone()
+            },
+        }))
+        .await
+        .unwrap();
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Verify real parser identity across cold RPC repair and gRPC reconnect.
+async fn cold_alt_repair_serves_a_new_signature_but_never_retries_the_original() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sol_arb_searcher::{
+        config::SnapshotRpcMode,
+        material_event::MaterialEventPolicy,
+        rpc::RpcReconciler,
+        shred::{
+            config::{ShredConfig, SignalMode},
+            runtime::spawn,
+        },
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::AsyncWriteExt;
+    let (mut original, _) = pricing_fixture();
+    let VersionedMessage::Legacy(message) = original.message else {
+        unreachable!()
+    };
+    let table_key = Pubkey::new_from_array([77; 32]);
+    original.message = VersionedMessage::V0(v0::Message {
+        header: message.header,
+        account_keys: message.account_keys,
+        recent_blockhash: message.recent_blockhash,
+        instructions: message.instructions,
+        address_table_lookups: vec![v0::MessageAddressTableLookup {
+            account_key: table_key,
+            writable_indexes: vec![0],
+            readonly_indexes: vec![],
+        }],
+    });
+    let table = AddressLookupTable {
+        meta: LookupTableMeta {
+            last_extended_slot: 90,
+            ..LookupTableMeta::default()
+        },
+        addresses: Cow::Owned(vec![Pubkey::new_from_array([78; 32])]),
+    };
+    let bytes = table.serialize_for_tests().unwrap();
+    let account = AccountSnapshot {
+        address: Address::new(table_key.to_bytes()),
+        owner: Address::new(solana_address_lookup_table_interface::program::id().to_bytes()),
+        slot: 95,
+        local_sequence: 0,
+        data: bytes.clone(),
+    };
+    let keys = transaction::resolve_keys(&original, 100, &[account]).unwrap();
+    assert!(transaction::extract(&original, &keys).is_ok());
+    let mut later = original.clone();
+    later.signatures = vec![Signature::from([81; 64])];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let queries = calls.clone();
+    let rpc_server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let bytes = bytes.clone();
+            let queries = queries.clone();
+            tokio::spawn(async move {
+                let input = request(&mut socket).await;
+                assert_eq!(input["method"], "getMultipleAccounts");
+                queries.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let body=serde_json::json!({"jsonrpc":"2.0","id":input["id"],"result":{"context":{"slot":95},"value":[{"owner":solana_address_lookup_table_interface::program::id().to_string(),"lamports":1,"executable":false,"data":[STANDARD.encode(bytes),"base64"]}]}}).to_string();
+                let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let entry_url = format!("http://{}", listener.local_addr().unwrap());
+    let proxy = ColdAltProxy {
+        original: wire::fixture_batch(&[original.clone()]),
+        later: wire::fixture_batch(&[later.clone()]),
+        calls: Arc::default(),
+    };
+    let subscriptions = proxy.calls.clone();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(ShredstreamProxyServer::new(proxy))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let rpc = RpcReconciler::new(
+        rpc_url.clone(),
+        rpc_url,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        SnapshotRpcMode::Standard,
+        5000,
+    )
+    .unwrap();
+    let mut handle = spawn(
+        ShredConfig {
+            mode: SignalMode::Shadow,
+            diagnostics_enabled: true,
+            entry_url: Some(entry_url),
+            max_age: Duration::from_secs(1),
+            state_max_age: Duration::from_secs(2),
+            state_max_lag_slots: 32,
+            queue_capacity: 4,
+            cache_capacity: 128,
+            max_visited_bins: 256,
+        },
+        rpc,
+        MaterialEventPolicy {
+            minimum_quote_lamports: 1,
+            minimum_price_move_bps: 1,
+        },
+        None,
+    );
+    let event = tokio::time::timeout(Duration::from_secs(3), handle.intents.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.signature, later.signatures[0].to_string());
+    assert_ne!(event.signature, original.signatures[0].to_string());
+    assert!(subscriptions.load(Ordering::SeqCst) >= 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.stats.snapshot().intents, 1);
+    server.abort();
+    rpc_server.abort();
 }

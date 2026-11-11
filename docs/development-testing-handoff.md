@@ -27,8 +27,10 @@ reject; unavailable state skips that event permanently while background repair
 serves later independent events. Baselines acquired after receipt cannot rescue
 it. Both positive and negative local results require current epoch/context proof.
 Real-provider acceptance is recorded with exact limits in `work-status.md`.
-Shred's existing
-pre-target RPC cohort path remains separate; no historical local bank is claimed.
+Shred modes require this full-account plane and consume bounded immutable
+pre-target views (ADR-088); see `shred-history-prewarm.md`. Prediction and
+predicted materialization are local-only; missing state skips that event.
+Real-provider acceptance remains separate from generated/loopback tests.
 
 Executor wallet prewarm is a separate opt-in control plane (ADR-086), described
 in `executor-account-prewarm.md`. Its preparation directory shares the existing
