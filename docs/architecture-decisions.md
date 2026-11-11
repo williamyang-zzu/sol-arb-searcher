@@ -2505,3 +2505,28 @@ historical account-reference demand. Per-run resource experiments may size both
 within explicit bounds without changing defaults. Four-slot history, byte bounds,
 execution-first admission and epoch recovery remain independent safeguards.
 Evidence and limitations:shred-cohort-wallet-repair-2026-11-11.md.
+
+## ADR-091: Evidence-backed omitted tail for old Pump exact-quote buys
+
+Date:2026-11-11. Status:accepted bounded implementation after operator-authorized
+fixed-deployment/same-bank local execution. See pump-legacy24-svm-2026-11-11.md
+for exact deployment slot,code hash,snapshot,local overrides and limitations.
+
+The public IDL's one-bool wrapper alone did not establish omission semantics.
+Loaded actual Pump bytecode and dependent programs execute saved old exact-quote
+instructions with24bytes identically to explicit25-byte false in eight paired
+tests:post-account bytes,events and simulated fees agree. No historical universal
+compatibility or full pool-mode claim follows from this current controlled state.
+
+Accept exactly24or25bytes only for old `buy_exact_quote_in`;validate the explicit
+Boolean0/1 when present. Preserve original bytes and complete u64 arguments;the
+flag does not become a quote input. Retain old `buy`25bytes and other layouts.
+Do not accept arbitrary tails just because the captured Program tolerates one
+extra-zero form. Existing state/extension/relationship/coverage/age/profit guards,
+CPI/multi-Swap/v1/v2 exclusions and local-only prediction proofs remain unchanged.
+
+This is an empirically identified existing deployment encoding,not a new official
+IDL definition. Preserve protocol/Executor pins,Program and SDK/toolchain baselines.
+The isolated engine is test tooling only. No new RPC on event paths,spending,
+real send,fees,amounts,concurrency or strategy change. Numeric/major/client/live
+acceptance still require their own evidence;this ADR does not authorize Smoke.

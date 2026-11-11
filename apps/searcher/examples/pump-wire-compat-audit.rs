@@ -94,7 +94,7 @@ fn inspect(row: &Value) -> Result<Value> {
         "original_data_base64":STANDARD.encode(&ix.data),
         "provider_reported_executed_successfully":inspection["executed_successfully"],
         "variants":variants,"rpc_or_simulation_requests":0,
-        "proof_limit":"local parser boundaries only; hypothetical variants have invalid original signatures and are never sent; omitted trailing field semantics remain unknown"}),
+        "proof_limit":"local parser boundaries only; hypothetical variants have invalid original signatures and are never sent; deployed semantics require the separate bytecode comparison"}),
     )
 }
 

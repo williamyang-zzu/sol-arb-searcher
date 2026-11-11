@@ -1,5 +1,11 @@
 # PumpSwap legacy 24-byte instruction audit — 2026-11-11
 
+Subsequent verification:the operator-authorized [fixed-deployment local execution
+comparison](pump-legacy24-svm-2026-11-11.md) resolves the tested current-deployment
+old exact-quote omission behavior and adds a bounded adapter repair (ADR-091).
+The uncertainty recorded below remains the historical outcome of this earlier
+source/parser-only audit,not the latest implementation status.
+
 Base HEAD `27d04dffb01e935aa69689aebf3a1592d48c847e`, initially clean. The user
 paused the proxy and requested compatibility verification. No proxy or application
 was started. No operator configuration, signing wallet, RPC credential or wallet

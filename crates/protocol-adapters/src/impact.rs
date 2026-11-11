@@ -179,10 +179,22 @@ impl SwapIntent {
         } else {
             return Err(ImpactError::Unsupported);
         };
-        if accounts.len() < minimum_accounts || accounts.len() > 64 || data.len() != maximum_data {
+        // ADR-091: identified deployed Pump bytecode accepts omitted trailing
+        // track_volume for old exact-quote buys. Only this verified 24-byte
+        // variant is added; other instructions and arbitrary tails stay closed.
+        let omitted_quote_volume = program == pump::program_id()
+            && discriminator == PUMP_BUY_EXACT_QUOTE
+            && data.len() == 24;
+        if accounts.len() < minimum_accounts
+            || accounts.len() > 64
+            || (data.len() != maximum_data && !omitted_quote_volume)
+        {
             return Err(ImpactError::Unsupported);
         }
-        if program == pump::program_id() && discriminator != PUMP_SELL && data[24] > 1 {
+        if program == pump::program_id()
+            && discriminator != PUMP_SELL
+            && data.get(24).is_some_and(|flag| *flag > 1)
+        {
             return Err(ImpactError::Unsupported);
         }
         let amount = read_u64(data, 8)?;

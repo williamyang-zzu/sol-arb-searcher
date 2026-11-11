@@ -1,5 +1,40 @@
 # Current work status
 
+## Fixed Pump deployment24/25-byte execution and repair — 2026-11-11 (complete)
+
+Base62c19dcd4dbaddf9b2d348d880a83022d4b98846,initially clean. User authorized fixed
+deployment/same-bank local execution then minimal repair;separately approved only
+the isolated hash-checked solders0.29.0 engine plus2fixed dependencies. No global
+install/workspace dependency change. [Detailed result](pump-legacy24-svm-2026-11-11.md).
+Evidence `/root/mev/arb-runtime/runs/pump24-svm-20261111T145210Z-a843a7/attempt-3`.
+
+One confirmed bank468164149,52accounts,5actual deployed program images. Pump
+deployment slot458921517,code-capacitySHA256
+`6a7ad34596d83b4c435b32f458a56e718e9f82eb4ad38e4316616d15d24d8ff7`.
+8readonlyRPC calls across3capture attempts;first2stopped at collector loader/byte
+assumptions,then successful atomiccapture. No provider fallback/retry,mainnet
+simulate/send,operatorwalletread/accountoperation or productionservice startup.
+Proxy remains operator-paused. Actual loader metadata,Clock/Rent are frozen;
+local public payer funding floor50SOL applies identically and only insideSVM.
+
+48offline nativeSVM simulations:4savedtemplates×2amountscenarios×6wirevariants.
+32expected successes,16expected custom102 failures(invalidbool/truncated). All8
+24-vs-false pairs match full post-account bytes,event bytes and simulated fees.
+True event differs atbyte360(0→1);poststate matches in this specific ordinary
+legacyToken pool. No activevolume/allpoolmode or historicalreplay claim. Every
+simulation preserves the common prestate hash.26extra-zero bytes execute here,
+but remain unsupported by Searcher. No actual fee,rent,tip or profit was paid.
+
+ADR-091 adds ONLY oldbuy_exact_quote_in24-byte omission;existing25-bytebool0/1,
+otherinstructions,extensions/cohorts/pricing/freshness/dedup and local-only event
+path unchanged. No padding/byte insertion or guessed pricing value. No Program,
+Executor ABI,IDL/pin,shared schema,amount/fee/TPS or newenvvar change. Legacy/v0
+Entry regression preserves multiSwap rejection;malformed/unrelated shapes remain
+closed. Rust/Cargo1.89.0;full locked/offline workspace515passed,0failed,3external
+Surfpool ignored. StrictworkspacealltargetClippy,fmt and all3Release apps/examples
+passed. Runtime source-data observation/majorprediction→normalclient simulation
+gate remainsOPEN;this targeted controlled gate is passed. No commit/push.
+
 ## PumpSwap legacy24-byte verification — 2026-11-11 (audit complete; semantics OPEN)
 
 Base27d04dffb01e935aa69689aebf3a1592d48c847e,initially clean. User paused proxy;

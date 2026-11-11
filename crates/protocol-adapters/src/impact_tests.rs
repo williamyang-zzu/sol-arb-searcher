@@ -429,6 +429,50 @@ fn proactive_pump_dependencies_match_pinned_global_and_instruction_pricing_keys(
 }
 
 #[test]
+fn old_exact_quote_omitted_volume_preserves_intent_and_impact() {
+    let (explicit, accounts) = pump_fixture(PUMP_BUY_EXACT_QUOTE, 100_000_000, 1);
+    let mut bytes = PUMP_BUY_EXACT_QUOTE.to_vec();
+    bytes.extend_from_slice(&explicit.amount.to_le_bytes());
+    bytes.extend_from_slice(&explicit.limit.to_le_bytes());
+    for tail in [vec![], vec![0], vec![1]] {
+        let mut data = bytes.clone();
+        data.extend(tail);
+        let decoded =
+            SwapIntent::decode(pump::program_id(), explicit.accounts.clone(), &data).unwrap();
+        assert_eq!(decoded.amount, explicit.amount);
+        assert_eq!(decoded.limit, explicit.limit);
+        assert_eq!(decoded.dependencies(), explicit.dependencies());
+        let expected = explicit.predict(&accounts, 0, 256).unwrap();
+        let actual = decoded.predict(&accounts, 0, 256).unwrap();
+        assert_eq!(actual.quote_lamports, expected.quote_lamports);
+        assert_eq!(
+            format!("{:?}", actual.movement),
+            format!("{:?}", expected.movement)
+        );
+    }
+}
+
+#[test]
+fn omitted_volume_does_not_relax_other_pump_or_malformed_encodings() {
+    let (intent, _) = pump_fixture(PUMP_BUY_EXACT_QUOTE, 100, 1);
+    let mut data = PUMP_BUY_EXACT_QUOTE.to_vec();
+    data.extend_from_slice(&100_u64.to_le_bytes());
+    data.extend_from_slice(&1_u64.to_le_bytes());
+    for bad in [
+        data[..23].to_vec(),
+        [data.as_slice(), &[2]].concat(),
+        [data.as_slice(), &[0, 0]].concat(),
+    ] {
+        assert!(SwapIntent::decode(pump::program_id(), intent.accounts.clone(), &bad).is_err());
+    }
+    data[..8].copy_from_slice(&PUMP_BUY);
+    assert!(SwapIntent::decode(pump::program_id(), intent.accounts.clone(), &data).is_err());
+    data[..8].copy_from_slice(&PUMP_SELL);
+    data.push(0);
+    assert!(SwapIntent::decode(pump::program_id(), intent.accounts.clone(), &data).is_err());
+}
+
+#[test]
 fn impact_diagnostics_preserve_errors_and_identify_missing_or_invalid_state() {
     let (intent, accounts) = pump_fixture(PUMP_SELL, 100_000_000, 1);
     let expected = intent.predict(&accounts, 0, 256).unwrap();

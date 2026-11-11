@@ -54,6 +54,41 @@ fn transaction() -> VersionedTransaction {
     }
 }
 
+#[test]
+fn omitted_exact_quote_volume_survives_entry_wire_for_legacy_and_v0() {
+    use arb_protocol_adapters::impact::PUMP_BUY_EXACT_QUOTE;
+    let mut legacy = transaction();
+    let VersionedMessage::Legacy(message) = &mut legacy.message else {
+        unreachable!()
+    };
+    let ix = &mut message.instructions[0];
+    ix.accounts = (1..=23).collect();
+    ix.data[..8].copy_from_slice(&PUMP_BUY_EXACT_QUOTE);
+    let modern = VersionedTransaction {
+        signatures: legacy.signatures.clone(),
+        message: VersionedMessage::V0(v0::Message {
+            header: message.header,
+            account_keys: message.account_keys.clone(),
+            recent_blockhash: message.recent_blockhash,
+            instructions: message.instructions.clone(),
+            address_table_lookups: vec![],
+        }),
+    };
+    let bytes = wire::fixture_batch(&[legacy, modern]);
+    let decoded = wire::decode_entries(&bytes).unwrap();
+    assert_eq!(decoded.len(), 2);
+    for mut tx in decoded {
+        let keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
+        assert!(transaction::extract(&tx, &keys).is_ok());
+        let instruction = tx.message.instructions()[0].clone();
+        match &mut tx.message {
+            VersionedMessage::Legacy(message) => message.instructions.push(instruction),
+            VersionedMessage::V0(message) => message.instructions.push(instruction),
+        }
+        assert!(transaction::extract(&tx, &keys).is_err());
+    }
+}
+
 #[derive(Clone)]
 struct Proxy {
     bytes: Vec<u8>,

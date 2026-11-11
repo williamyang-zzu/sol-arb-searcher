@@ -27,6 +27,7 @@ targets, sign transactions, or broadcast.
 - Mirrored pure integer/layout primitives have recorded source hashes in
   `docs/shred-integration.md`. Keep their rounding vectors and IDL checks; do not
   reintroduce the Program's smaller search-policy caps into target prediction.
+- ADR-091 allows the evidenced24-byte omitted tail only for old exact-quote Pump buys;explicit tails remain Boolean0/1 and overlong/other instructions stay closed. Preserve the fixed-deployment comparison limits;do not infer broader optional-field or pool-mode compatibility.
 
 ## Verification
 
