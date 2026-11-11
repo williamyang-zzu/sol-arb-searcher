@@ -5,6 +5,14 @@ ordinary supported estimate comparisons and a real full-account reconnect observ
 (2026-11-11). Major prediction→Trigger→client and useful material lead gates remain OPEN.
 See `work-status.md` for the exact checkpoint and remaining gates.
 
+The [post-24-byte ten-minute no-send observation](shred24-client-sim-2026-11-11.md)
+now includes an executed-fallback Trigger through continuous local wallet readiness,
+normal Burst construction and461actual Program simulation responses. It includes
+no major prediction or predicted Trigger, so the predicted-major/client gate
+remains OPEN.198ordinary numeric pairs,76effective-window intent rejections,
+wallet admission limits and50background minimum-slot failures are separate evidence;
+the executed sample and ordinary lead distribution do not authorize live Shred Smoke.
+
 The earlier [legacy24-byte audit](pump-legacy24-compat-2026-11-11.md) isolated an
 old Pump `buy_exact_quote_in` encoding gap:successful24-byte instructions failed
 the then25-byte parser guard. Its local parser variants and public SDK definitions

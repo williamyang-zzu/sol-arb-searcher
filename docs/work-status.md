@@ -1,5 +1,41 @@
 # Current work status
 
+## Post-24-byte early no-send observation — 2026-11-11 (complete; predicted gate OPEN)
+
+Base02901f2dff11461cdf739ca11b35c4315231643c,initially clean. User restarted proxy
+and continued the authorized600-second禁发client acceptance;ATA create/close also
+independently false. [Detailed report](shred24-client-sim-2026-11-11.md).
+Run `/root/mev/arb-runtime/runs/shred24-client-sim-10m-20261111T151737Z-26b431`.
+Effective23:21:00.753–23:31:01.086Asia/Shanghai,600.3s after readiness stabilization.
+Rust/Cargo1.89.0;all3Release locked/offline builds,fmt/diff passed. No new full
+workspace/Clippy/Surfpool run. Temporary1024subscription/4096history-reference
+profile from prior survey;64scopes/64MiB,code defaults and all event guards unchanged.
+
+102MaterialEvents/94unique signatures:77outsideintersection,13Searchercoldskips,
+1emptyreserve,1emptyquotewindow,10published/receivedTriggers. All10executed:
+8wallet entry-not-admitted skips,1Burst,1same-target contextrefresh without restart.
+477builds;16capacity skips before simulation,461actualProgramsimulation rollbacks
+(460NoProfitableDirection,1QuoteIncomplete),all461knownCU,median63941. This closes
+an executed-fallback production-client sample,NOT predicted-major/client gate.
+Concrete first sample timing/signatures retained in report;simulation identity
+was never broadcast. Wallet47READY/50catalog,last24admissiondeferred;0creations/
+closures/RPCerrors,managementjournal hashunchanged.0broadcasts,fees/tips/rent spent.
+
+198ordinary numeric pairs,errorP50=0/P95=1bps,estimate-ready leadP50=11.778ms/
+P95=46.632ms,195positive/3nonpositive,0materialpairs. Unique major traces69v1skip,
+9notdirect,5outsideintersection,6ALTcold,1extractunsupported,4Unknown. Periodic
+lane counterwindow starts4.818s before effective:37763batches/1242336wiretx,
+0decode rejection,318stateMiss/885impactfail(PumpQuote arithmetic),283nonmaterial/
+0material. Exactwindow76intentrejects(full166,90startup),no observed rawfull,
+disconnect/429/frame errors. Best-effort diagnostic contention remains;nozero-loss
+or per-signature cause claim. Background630baseline reads/50minimum-slotfailures,
+eventRPCfallback0. Four historicalviews,max3116references;sampledSearcherRSS347.38MiB.
+121/121source-readysamples. Executor exited0,allownedapps stopped23:31:01.690,
+operatorproxy left running. ReleaseMonitor exports passed,DBquick_check=ok.
+No productioncode/ABI/dependency/fundpermission change,commit/push. Next remains
+new supported majorprediction→Trigger→continuouswalletREADY→normalclientsimulation;
+do not treat this executed fallback success as Shred live-Smoke acceptance.
+
 ## Fixed Pump deployment24/25-byte execution and repair — 2026-11-11 (complete)
 
 Base62c19dcd4dbaddf9b2d348d880a83022d4b98846,initially clean. User authorized fixed
