@@ -24,6 +24,13 @@ unknown; new typed ingress/validation diagnostics preserve all readiness and fun
 guards. A separate existing-account candidate is available for further checks,
 not yet a positive major-prediction or transaction-simulation result.
 
+Subsequent [current-route diagnostics](candidate-route-simulation-2026-11-11.md)
+obtained fixed/dynamic unsigned RPC simulations for one existing-account ordinary
+route. Dynamic minimum-input quotes were complete in both directions and the
+Program rejected for no profit. No real event/Trigger/continuous-wallet-READY or
+production signing/Swap-CPI acceptance was obtained; the major prediction/client
+gate remains OPEN. Negative-reserve and new-mode compatibility remain deferred.
+
 The 2026-11-11 post-run exclusion audit found a protocol-coverage gap: real
 Legacy/v0 major events include Pump `buy_exact_quote_in_v2` / `sell_v2`, absent
 from the current protocol pin and estimator. Pump instruction `_v2` is independent

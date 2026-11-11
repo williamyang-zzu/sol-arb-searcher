@@ -196,3 +196,12 @@ is not itself proof publication. Transition state is bounded by admitted records
 Periodic diagnostics add `required_targets` and `admission_deferred_targets`.
 `capacity_deferred` remains cumulative admission attempts, not distinct Tokens,
 Triggers, RPC requests or failed transactions.
+
+The separate `route-state-audit`/`route-unsigned-sim` examples can inspect one
+current exact route and simulate its pinned instruction without loading a signing
+key. Their finite RPC bank/snapshot checks and direct current wallet validation
+are diagnostic evidence, not proof that the live wallet actor had a pre-ingress
+certificate or that a Trigger passed the production Feed. See the
+[2026-11-11 sample and its limits](candidate-route-simulation-2026-11-11.md).
+`--accounts-only` makes no simulation and checks ABI metadata in batches<=8;
+empty unchecked/optional PDAs require interpretation, not automatic creation.

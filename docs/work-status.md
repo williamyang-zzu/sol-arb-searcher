@@ -1,5 +1,44 @@
 # Current work status
 
+## Current-route fee/coverage and no-fund simulation — 2026-11-11 (sample quote gate exercised)
+
+Basec8d87b71e81ec50b84a118fd9337791e333a9421,initially clean;user committed prior
+wallet repair. [Detailed report](candidate-route-simulation-2026-11-11.md),run
+`/root/mev/arb-runtime/runs/candidate-route-sim-20261111T093307Z-311ec9`.
+Only diagnostics/docs changed;no production parser/wallet/strategy,Program,pins,
+IDL/schema,actual runtime settings,new envvars,operator-key read or live send.
+
+One existing-ATA ordinary route:3bounded current preflights,each using13known
+cohort keys(12exist/1unneeded bitmap PDA absent). Same-confirmed-bank production
+Materializer passes output-window+coverage with2BinArrays. Signed/unsigned effective
+reserve agrees;selected Pump fees2/93/30bps;new-mode flags false. These are RPC
+bank checks,NOT Yellowstone continuity/prior-Entry/READY evidence or a new event.
+
+2fresh unsigned mainnet RPC simulations viaEXECUTOR_RPC_URL;independent SEND=false,
+SIMULATE_ONLY=true,ATA preparation/create/close=false,no readiness bypass,no signer
+or actor instantiated. Production ALT loading and pinned RouteRequest instruction,
+v0+one placeholder signature/sigVerify=false. Fixed0.005WSOL/300kCU then previously
+used dynamic0.005..0.25/350kCU;price300,tip5000,minprofit10000 unchanged.
+Both enter deployed Program and returnNoProfitableDirection6017. CU53938/64708,
+RPC34/45ms;contexts468076047/468076644. Dynamic logs both minimum-input quotes
+complete,outputs4781728/4847930<5000000. No actualSwapCPIs/full-fill/profit or
+production signer/Memo/Feed/Burst/wallet-certificate path was tested. Simulation
+fee5090/5105is not paid expenditure;no actual signature/landedslot/index exists.
+
+One later38-key metadata batch failed transport-or-timeout at configured3s;
+0observed429,provider causeUnknown. Retained separately from simulation outcome.
+New metadata-only attempt splits8keys/1s,6RPC calls/0new simulations;36/38entries
+exist. Empty creator-vault authority andpool_v2PDAs have correct derived keys;
+unchecked-account presence alone is not proof they must be created or CPI-safe.
+Downstream successfulCPI remainsunrun;no account mutation or substitution.
+
+Rust/Cargo1.89.0.4existing diagnostic tests+1new unsigned safety test,strict
+workspace all-targetClippy,fmt,all3Release apps+diagnostic builds pass. Prior508
+workspace tests/3ignored externalSurfpool not rerun this diagnostic-only round.
+No processes started,commit/push. Full supported majorShred prediction→Trigger→
+continuouswalletREADY→productionclient simulation remainsOPEN;no prior Trigger
+rescue,threshold relaxation or new liveSmoke authorization. Pumpv2 stays deferred.
+
 ## Pool scope and wallet miss follow-up — 2026-11-11 (diagnosed; no fund actions)
 
 Base9f190374289a4e976a25ed62250ebf7c61434b15,initially clean. User committed prior
