@@ -1,5 +1,54 @@
 # Current work status
 
+## Typed Entry amount exploratory live Smoke — completed 2026-11-12
+
+User explicitly renewed the bounded live/account authorization after the completed
+Shadow/no-send stages. Code HEAD `5ca20bde62795dfadb2f229da414a01ef29921b4`
+was clean at preparation. All3 Release binaries were rebuilt with project-selected
+Rust/Cargo1.89.0 and `--locked --offline`; their SHA256 values still match the
+measured no-send release. No production-code, dependency, Program or threshold
+change is part of this preparation.
+
+Run directory:
+`/root/mev/arb-runtime/runs/shred-amount-live-10m-20261112T094037Z-aae0ce`.
+Monitor then Searcher started at17:41:48Asia/Shanghai. At17:44:50Asia/Shanghai,
+the explicit readiness check accepted Synced/source-ready,Entry/history ready,
+24READY scopes and60.9seconds continuous route/source stability. The operator
+manually started this run's Executor script at17:46:07; the production trading
+window began17:46:30Asia/Shanghai after wallet startup. Actual startup confirms
+Send/mainnet,authorized signer,600s/30000,Burst10s/500,SWQoS and independent ATA
+create=true/close=false. The first amount-origin Burst was observed,including
+52ACK/52QuoteIncomplete reverts and protected context-failure termination. This
+is a real activation sample,not proof of complete amount-origin quotes. Two
+executed-fallback Bursts subsequently appeared,including one successful trade.
+Final600s window17:46:30.705–17:56:30.705Asia/Shanghai:982unique broadcasts/all
+ACK,1success/978reverts/3expired/0unknown. All979landed details,financial metrics
+and indexes complete;Executor/tee/export/completeness exits0.3Triggers/3Bursts/
+3Tokens:1directLegacy amount(52QuoteIncomplete),2executed fallback(466/464).
+The second eligible amount was locally rejected for an empty quote window.
+Amount sample target468480417,prior468480416/version1316,first own468480418;
+receipt/valuation-ready lead9.853/9.269ms,observation→submit4ms,submit→ACK17ms.
+Sole success is fallbackBurst2's108thbroadcast,not amount-origin profitability.
+Fees4997795,actualtip5000,grossWSOL618565,net−4384230lamports.15newATA/0close,
+maintenance75000/rent22707600 separately;no pending account operation.
+120/120source-ready,READY31–62;42intentdrops,0observeddecode/HTTP429/frame/
+disconnect errors,42204diagnostictry-lockmisses. Background604baseline reads/
+185minimum-slot failures,eventRPCfallback0. All owned3processes stopped17:56:34.
+Real direct-Legacy amount→Trigger→wallet→build→Sender→chain closure demonstrated;
+complete amount-origin quote/fill,real v1/router activation and lossless coverage
+remain OPEN. No restart,threshold/fee/Program change,commit or push.
+Existing manual proxy is retained. Its pin/hash,existing Entry access guard and
+NTP synchronization were checked.
+Exact authorized envelope and test limitations are recorded in
+[shred-amount-live-2026-11-12.md](shred-amount-live-2026-11-12.md).
+
+Native production configuration parsing passed without signer/RPC/send; Bash
+syntax and four isolated wrapper exit/tee/duplicate-launch fixtures passed.
+The repository's separate old zsh wrapper fixture could not run because zsh is
+absent; no software was installed. This is not counted as a passing check.
+Current complete-quote and real v1/router activation gaps remain explicitly OPEN;
+the user accepted an exploratory live trial with all existing guards retained.
+
 ## Shred typed large-trade intents and bounded router support — implemented; quote gate OPEN
 
 User approved implementation after review: Entry amount admission, preserved
@@ -90,8 +139,9 @@ manualproxy retained. No realbroadcast/ACK/accountoperation/Programchange or
 commit/push. Complete quote/fill,real v1/CPI activation,all fault/recovery coverage,
 ALTindependent hit rate and complete per-Entry stage traces remain unverified.
 
-This task authorized the completed offline/Shadow/no-send stages only. Any real
-Smoke requires a new exact sending/account/fund boundary authorization.
+That implementation/acceptance task authorized only its offline/Shadow/no-send
+stages. The subsequently renewed live authorization/results are recorded in the
+newer completed Smoke checkpoint above; they do not authorize another run.
 
 ## Solana message-v1 Shred business adapter — 2026-11-12 (implemented; real major gate OPEN)
 

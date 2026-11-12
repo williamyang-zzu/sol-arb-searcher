@@ -7,7 +7,9 @@ Program 升级。不能把模拟返回、名义金额或历史盈利样本作为
 
 ## 代码与构建
 
-基线 `c82ce49a9c037a4674cb80cc211b39d93160e271`，开始时工作区干净；本轮修改未提交。
+基线 `c82ce49a9c037a4674cb80cc211b39d93160e271`，开始时工作区干净；测量完成时修改未提交。
+随后用户已提交为 `5ca20bde62795dfadb2f229da414a01ef29921b4`；另行授权的
+[受限实盘 Smoke](shred-amount-live-2026-11-12.md) 使用该提交，不能与本页禁发窗口混算。
 项目实际选择 Rust/Cargo1.89.0，未修改全局默认、SDK/Cargo 锁或代理工具链。
 新增 Jupiter 协议 IDL 与版本锁记录；Executor ABI、Pump/Meteora 原有 pin 不变。
 

@@ -1,5 +1,14 @@
 # Optional Entry-derived signals
 
+Latest bounded live result:
+[typed Entry amount Smoke2026-11-12](shred-amount-live-2026-11-12.md).
+One directLegacy amount intent activated a real Burst and52broadcasts;all52
+reverted QuoteIncomplete and context-failure protection stopped that Burst.
+The other2Bursts used executed fallback,including the sole profitable trade.
+Amount→Trigger→client→Sender→chain activation is demonstrated for that Legacy
+sample;complete amount-origin quotes and real v1/router activation remain OPEN.
+The exploratory live authorization was exact and expired with this600s run.
+
 Current Entry admission update: [typed large-trade intents](shred-large-trade-intents.md)
 (ADR-094). [2026-11-12 acceptance](shred-large-trade-acceptance-2026-11-12.md)
 records real Shadow and one amount-origin no-send Burst; all4simulations were
