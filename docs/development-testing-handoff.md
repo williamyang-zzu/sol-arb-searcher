@@ -52,6 +52,12 @@ Monitor schema v5 adds prediction/correlation/counter records and SQLite columns
 Old binaries must not be mixed. Real provider acceptance remains OPEN until the
 remote gates in `shred-integration.md` are explicitly completed.
 
+ADR-093 extends the existing direct single-Swap prediction subset to Solana
+message v1 via a read-only normalized view. Official v1 wire types remain isolated;
+the existing Legacy/v0 business SDK, trader v0 construction and Program ABI remain
+unchanged. This does not add Pump instruction-v2, aggregator CPI or multi-Swap
+prediction. Wire-version counters and downstream rejection stages are distinct.
+
 ```text
 Yellowstone accounts + successful transactions + slots
                     |

@@ -1,5 +1,5 @@
 //! Versioned-message resolution and conservative direct-swap extraction.
-use super::diagnostics::Diagnostics;
+use super::{diagnostics::Diagnostics, view::TransactionView};
 use crate::rpc::RpcReconciler;
 use arb_contracts::Address;
 use arb_protocol_adapters::AccountSnapshot;
@@ -7,8 +7,6 @@ use arb_protocol_adapters::{
     impact::{ImpactError, SwapIntent},
     meteora, pump,
 };
-use solana_message::VersionedMessage;
-use solana_transaction::versioned::VersionedTransaction;
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -32,13 +30,13 @@ impl LookupCache {
     /// Missing, stale, unactivated or malformed lookup tables are Unknown.
     pub async fn resolve(
         &mut self,
-        transaction: &VersionedTransaction,
+        transaction: &impl TransactionView,
         slot: u64,
         rpc: &RpcReconciler,
     ) -> Result<Vec<Address>, ImpactError> {
         let _timer = self.diagnostics.timer("lookup-total");
         let signature = if self.diagnostics.enabled() {
-            transaction.signatures.first().map(ToString::to_string)
+            transaction.signatures().first().map(ToString::to_string)
         } else {
             None
         };
@@ -54,12 +52,12 @@ impl LookupCache {
             "alt-cache-expired",
             before.saturating_sub(self.tables.len()),
         );
-        if let VersionedMessage::V0(message) = &transaction.message {
-            if message.address_table_lookups.len() > 8 {
+        if !transaction.lookups().is_empty() {
+            if transaction.lookups().len() > 8 {
                 point("lookup-table-budget");
                 return Err(ImpactError::Unsupported);
             }
-            for lookup in &message.address_table_lookups {
+            for lookup in transaction.lookups() {
                 self.diagnostics.count(
                     if self
                         .tables
@@ -71,8 +69,8 @@ impl LookupCache {
                     },
                 );
             }
-            let missing = message
-                .address_table_lookups
+            let missing = transaction
+                .lookups()
                 .iter()
                 .map(|l| Address::new(l.account_key.to_bytes()))
                 .filter(|a| !self.tables.contains_key(a))
@@ -108,18 +106,15 @@ impl LookupCache {
                 }
             }
         }
-        let tables = match &transaction.message {
-            VersionedMessage::Legacy(_) => Vec::new(),
-            VersionedMessage::V0(message) => message
-                .address_table_lookups
-                .iter()
-                .filter_map(|l| {
-                    self.tables
-                        .get(&Address::new(l.account_key.to_bytes()))
-                        .map(|(_, a)| a.clone())
-                })
-                .collect(),
-        };
+        let tables = transaction
+            .lookups()
+            .iter()
+            .filter_map(|l| {
+                self.tables
+                    .get(&Address::new(l.account_key.to_bytes()))
+                    .map(|(_, a)| a.clone())
+            })
+            .collect::<Vec<_>>();
         let result = resolve_keys(transaction, slot, &tables);
         if result.is_err() {
             point("lookup-state-invalid");
@@ -134,11 +129,10 @@ impl LookupCache {
 /// Cheap prefilter before any lookup RPC. Unknown CPI/program attribution stays
 /// on the executed path instead of causing whole-chain ALT hydration.
 #[must_use]
-pub fn is_direct_target(transaction: &VersionedTransaction) -> bool {
-    transaction.message.instructions().iter().any(|ix| {
+pub fn is_direct_target(transaction: &impl TransactionView) -> bool {
+    transaction.instructions().iter().any(|ix| {
         transaction
-            .message
-            .static_account_keys()
+            .keys()
             .get(usize::from(ix.program_id_index))
             .is_some_and(|p| {
                 p.to_bytes() == pump::program_id().to_bytes()
@@ -151,29 +145,23 @@ pub fn is_direct_target(transaction: &VersionedTransaction) -> bool {
 /// # Errors
 /// Never guess missing lookup addresses or accept malformed index/header data.
 pub fn resolve_keys(
-    transaction: &VersionedTransaction,
+    transaction: &impl TransactionView,
     slot: u64,
     tables: &[AccountSnapshot],
 ) -> Result<Vec<Address>, ImpactError> {
-    transaction
-        .sanitize()
-        .map_err(|_| ImpactError::Unsupported)?;
+    transaction.validate()?;
     let mut keys = transaction
-        .message
-        .static_account_keys()
+        .keys()
         .iter()
         .map(|p| Address::new(p.to_bytes()))
         .collect::<Vec<_>>();
-    if let VersionedMessage::V0(message) = &transaction.message {
-        if message.address_table_lookups.len() > 8 {
+    if !transaction.lookups().is_empty() {
+        if transaction.lookups().len() > 8 {
             return Err(ImpactError::Unsupported);
-        }
-        if message.address_table_lookups.is_empty() {
-            return Ok(keys);
         }
         let mut writable = Vec::new();
         let mut readonly = Vec::new();
-        for lookup in &message.address_table_lookups {
+        for lookup in transaction.lookups() {
             let table = tables
                 .iter()
                 .find(|a| a.address.to_bytes() == lookup.account_key.to_bytes())
@@ -216,16 +204,17 @@ pub fn resolve_keys(
     Ok(keys)
 }
 
-/// V1 admits exactly one direct protocol swap. Aggregator/CPI and multi-swap
+/// Prediction admits exactly one direct protocol swap across supported message versions. Aggregator/CPI and multi-swap
 /// transactions fall back to the executed decoder; no signature-wide guessing.
 /// # Errors
 /// Rejects unknown programs, duplicate swaps, malformed indexes and state mutations.
 pub fn extract(
-    transaction: &VersionedTransaction,
+    transaction: &impl TransactionView,
     keys: &[Address],
 ) -> Result<(u32, SwapIntent), ImpactError> {
+    transaction.validate()?;
     let mut found = None;
-    for (index, ix) in transaction.message.instructions().iter().enumerate() {
+    for (index, ix) in transaction.instructions().iter().enumerate() {
         let program = *keys
             .get(usize::from(ix.program_id_index))
             .ok_or(ImpactError::Unsupported)?;
@@ -254,15 +243,13 @@ pub fn extract(
     let dependencies = result.1.dependencies();
     // Auxiliary instructions must not mutate protocol pricing dependencies.
     // User funding/ATA setup can exist, but their success is not proven here.
-    for (index, ix) in transaction.message.instructions().iter().enumerate() {
+    for (index, ix) in transaction.instructions().iter().enumerate() {
         if u32::try_from(index).ok() == Some(result.0) {
             continue;
         }
         if ix.accounts.iter().any(|i| {
-            keys.get(usize::from(*i)).is_none_or(|a| {
-                dependencies.contains(a)
-                    && transaction.message.is_maybe_writable(usize::from(*i), None)
-            })
+            keys.get(usize::from(*i))
+                .is_none_or(|a| dependencies.contains(a) && transaction.writable(usize::from(*i)))
         }) {
             return Err(ImpactError::Unsupported);
         }

@@ -56,8 +56,10 @@ is contextual evidence only, not proof it contained that transaction.
 
 ## Stage interpretation
 
-- Wire: fully accepted legacy/v0/v1 observations; v1 is explicitly skipped for
-  business processing. No observation from a partially rejected batch escapes.
+- Wire: fully accepted Legacy/v0/v1 observations all record `wire-decoded` under
+  ADR-093. Historical `v1-skipped` traces describe the earlier business exclusion;
+  do not infer that disposition from the message version in new runs. No
+  observation from a partially rejected batch escapes.
 - Parser: non-direct target, duplicate, age expiry, lookup timeout/RPC failure/
   invalid state, extraction failure, or intent admission/rejection. A successful
   account RPC with a missing/unusable ALT is distinct from a failed RPC.
@@ -74,6 +76,13 @@ is contextual evidence only, not proof it contained that transaction.
   support guards and is not by itself proof of a specific instruction subtype.
 - Existing Monitor predicted/confirmed/failed events remain authoritative for
   prediction reconciliation; diagnostic traces cannot activate a Burst.
+- After a material prediction reaches the main lane, bounded stages distinguish
+  shadow-only suppression, unavailable route/immature pool, pending admission,
+  duplicate/known-executed/known-failed guards, replacement/eviction, local
+  rejection, waiting for route/context proof, publication and no subscriber.
+  The existing20-stage bound and contention/export-loss rules still apply;
+  missing terminal evidence remains Unknown. Queue admission is not publication,
+  and a completed estimate is not an executable-route readiness certificate.
 
 ## Acceptance
 

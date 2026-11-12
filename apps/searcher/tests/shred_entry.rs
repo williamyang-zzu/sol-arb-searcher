@@ -12,7 +12,9 @@ use sol_arb_searcher::shred::{
         Entry, SubscribeEntriesRequest,
     },
     runtime::{IntentEvent, StateVersion},
-    transaction, transport, wire,
+    transaction, transport,
+    view::{EntryTransaction, TransactionView},
+    wire,
 };
 use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta};
 use solana_message::{
@@ -80,8 +82,11 @@ fn omitted_exact_quote_volume_survives_entry_wire_for_legacy_and_v0() {
     for mut tx in decoded {
         let keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
         assert!(transaction::extract(&tx, &keys).is_ok());
-        let instruction = tx.message.instructions()[0].clone();
-        match &mut tx.message {
+        let EntryTransaction::LegacyOrV0(ref mut standard) = tx else {
+            panic!("expected older fixture");
+        };
+        let instruction = standard.message.instructions()[0].clone();
+        match &mut standard.message {
             VersionedMessage::Legacy(message) => message.instructions.push(instruction),
             VersionedMessage::V0(message) => message.instructions.push(instruction),
         }
@@ -142,12 +147,14 @@ async fn actual_grpc_service_path_carries_pinned_entry_bytes() {
     assert_eq!(batch.slot, 100);
     assert!(batch.received_at_unix_ms > 0);
     let decoded_batch = wire::decode_batch(&batch.bytes).unwrap();
-    assert_eq!(decoded_batch.counters.skipped_v1_transactions, 1);
+    assert_eq!(decoded_batch.counters.skipped_v1_transactions, 0);
     assert_eq!(decoded_batch.counters.padding_bytes, 155);
     let decoded = decoded_batch.transactions;
-    assert_eq!(decoded, vec![tx]);
-    let keys = transaction::resolve_keys(&decoded[0], 100, &[]).unwrap();
-    let (index, intent) = transaction::extract(&decoded[0], &keys).unwrap();
+    assert_eq!(decoded.len(), 2);
+    assert!(matches!(decoded[0], EntryTransaction::V1(_)));
+    assert_eq!(decoded[1], EntryTransaction::LegacyOrV0(tx));
+    let keys = transaction::resolve_keys(&decoded[1], 100, &[]).unwrap();
+    let (index, intent) = transaction::extract(&decoded[1], &keys).unwrap();
     assert_eq!(index, 0);
     assert_eq!(intent.pool(), Address::new([2; 32]));
     client.abort();
@@ -424,12 +431,25 @@ fn readonly_auxiliary_mint_reads_are_allowed_but_pricing_writes_are_not() {
         };
         let keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
         assert_eq!(transaction::extract(&tx, &keys).is_ok(), !writable);
+        let decoded = wire::decode_batch(&v1_batch(&tx, |_| {})).unwrap();
+        let v1 = &decoded.transactions[0];
+        let keys = transaction::resolve_keys(v1, 100, &[]).unwrap();
+        assert_eq!(transaction::extract(v1, &keys).is_ok(), !writable);
     }
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Keep baseline, real Entry workers and disconnect proof in one bounded fixture.
 async fn sealed_history_predicts_with_real_workers_without_event_time_rpc() {
+    history_prediction(false).await;
+}
+
+#[tokio::test]
+async fn v1_loopback_prediction_uses_prior_history_without_event_rpc() {
+    history_prediction(true).await;
+}
+
+#[allow(clippy::too_many_lines)] // End-to-end coherent account plane and Entry worker acceptance.
+async fn history_prediction(use_v1: bool) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use sol_arb_searcher::{
         config::SnapshotRpcMode,
@@ -492,7 +512,11 @@ async fn sealed_history_predicts_with_real_workers_without_event_time_rpc() {
     let server = tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(ShredstreamProxyServer::new(Proxy {
-                bytes: wire::fixture_batch(&[tx]),
+                bytes: if use_v1 {
+                    v1_batch(&tx, |_| {})
+                } else {
+                    wire::fixture_batch(&[tx])
+                },
             }))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
@@ -927,4 +951,165 @@ async fn cold_alt_repair_serves_a_new_signature_but_never_retries_the_original()
     assert_eq!(handle.stats.snapshot().intents, 1);
     server.abort();
     rpc_server.abort();
+}
+
+fn v1_batch(
+    tx: &VersionedTransaction,
+    change: impl FnOnce(&mut entry_wire_message::v1::Message),
+) -> Vec<u8> {
+    let mut message = entry_wire_message::v1::Message {
+        header: entry_wire_message::MessageHeader {
+            num_required_signatures: tx.message.header().num_required_signatures,
+            num_readonly_signed_accounts: tx.message.header().num_readonly_signed_accounts,
+            num_readonly_unsigned_accounts: tx.message.header().num_readonly_unsigned_accounts,
+        },
+        config: entry_wire_message::v1::TransactionConfig::empty()
+            .with_priority_fee(123)
+            .with_compute_unit_limit(350_000)
+            .with_loaded_accounts_data_size_limit(10_000_000)
+            .with_heap_size(32768),
+        lifetime_specifier: [17; 32].into(),
+        account_keys: tx
+            .message
+            .static_account_keys()
+            .iter()
+            .map(|k| k.to_bytes().into())
+            .collect(),
+        instructions: tx
+            .message
+            .instructions()
+            .iter()
+            .map(
+                |ix| entry_wire_message::compiled_instruction::CompiledInstruction {
+                    program_id_index: ix.program_id_index,
+                    accounts: ix.accounts.clone(),
+                    data: ix.data.clone(),
+                },
+            )
+            .collect(),
+    };
+    change(&mut message);
+    let encoded = wincode::serialize(&entry_wire_transaction::versioned::VersionedTransaction {
+        signatures: tx
+            .signatures
+            .iter()
+            .map(|s| <[u8; 64]>::try_from(s.as_ref()).unwrap().into())
+            .collect(),
+        message: entry_wire_message::VersionedMessage::V1(message),
+    })
+    .unwrap();
+    let mut bytes = wire::fixture_batch(&[]);
+    bytes[48..56].copy_from_slice(&1_u64.to_le_bytes());
+    bytes.extend(encoded);
+    bytes
+}
+
+#[test]
+fn v1_direct_swap_preserves_identity_instruction_and_existing_support_guards() {
+    let original = transaction();
+    let original_keys = transaction::resolve_keys(&original, 100, &[]).unwrap();
+    let (expected_index, expected) = transaction::extract(&original, &original_keys).unwrap();
+    let batch = wire::decode_batch(&v1_batch(&original, |_| {})).unwrap();
+    assert_eq!(batch.counters.v1_transactions, 1);
+    assert_eq!(batch.counters.skipped_v1_transactions, 0);
+    let tx = &batch.transactions[0];
+    assert!(matches!(tx, EntryTransaction::V1(_)));
+    assert_eq!(tx.signatures(), original.signatures.as_slice());
+    assert!(tx.lookups().is_empty());
+    assert_eq!(tx.instructions(), original.message.instructions());
+    let keys = transaction::resolve_keys(tx, 100, &[]).unwrap();
+    assert_eq!(keys, original_keys);
+    let (index, intent) = transaction::extract(tx, &keys).unwrap();
+    assert_eq!(index, expected_index);
+    assert_eq!(intent.pool(), expected.pool());
+    assert_eq!(intent.dependencies(), expected.dependencies());
+    for i in 0..keys.len() {
+        assert_eq!(tx.writable(i), original.message.is_maybe_writable(i, None));
+    }
+    for mutate in [
+        (|m: &mut entry_wire_message::v1::Message| m.instructions.push(m.instructions[0].clone()))
+            as fn(&mut entry_wire_message::v1::Message),
+        |m| m.account_keys[24] = [80; 32].into(),
+        |m| m.instructions[0].data[0] ^= 1,
+        |m| m.instructions[0].accounts[0] = 255,
+        |m| m.account_keys[2] = m.account_keys[1],
+    ] {
+        let decoded = wire::decode_batch(&v1_batch(&original, mutate)).unwrap();
+        let tx = &decoded.transactions[0];
+        assert!(transaction::resolve_keys(tx, 100, &[])
+            .and_then(|keys| transaction::extract(tx, &keys))
+            .is_err());
+    }
+}
+
+#[test]
+fn v1_signature_header_mismatch_is_a_structural_batch_rejection() {
+    assert_eq!(
+        wire::decode_batch(&v1_batch(&transaction(), |m| m
+            .header
+            .num_required_signatures =
+            2)),
+        Err(wire::WireError::Malformed)
+    );
+}
+
+#[test]
+fn v1_meteora_both_direct_exact_in_variants_preserve_canonical_direction() {
+    use arb_protocol_adapters::{
+        impact::{METEORA_SWAP, METEORA_SWAP2},
+        meteora,
+    };
+    use solana_instruction::{AccountMeta, Instruction};
+    for discriminator in [METEORA_SWAP, METEORA_SWAP2] {
+        for forward in [true, false] {
+            let mut accounts = (1..=17)
+                .map(|i| Pubkey::new_from_array([i; 32]))
+                .collect::<Vec<_>>();
+            let associated: Pubkey = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+                .parse()
+                .unwrap();
+            let direction = if forward { 6 } else { 7 };
+            let token = if forward { 11 } else { 12 };
+            accounts[4] = Pubkey::find_program_address(
+                &[
+                    accounts[10].as_ref(),
+                    accounts[token].as_ref(),
+                    accounts[direction].as_ref(),
+                ],
+                &associated,
+            )
+            .0;
+            let mut data = discriminator.to_vec();
+            data.extend_from_slice(&100_u64.to_le_bytes());
+            data.extend_from_slice(&1_u64.to_le_bytes());
+            if discriminator == METEORA_SWAP2 {
+                data.extend_from_slice(&0_u32.to_le_bytes());
+            }
+            let ix = Instruction {
+                program_id: Pubkey::new_from_array(meteora::program_id().to_bytes()),
+                accounts: accounts
+                    .iter()
+                    .map(|a| AccountMeta::new(*a, false))
+                    .collect(),
+                data,
+            };
+            let old = VersionedTransaction {
+                signatures: vec![Signature::from([9; 64])],
+                message: VersionedMessage::Legacy(Message::new(
+                    &[ix],
+                    Some(&Pubkey::new_from_array([99; 32])),
+                )),
+            };
+            let keys = transaction::resolve_keys(&old, 100, &[]).unwrap();
+            let (index, intent) = transaction::extract(&old, &keys).unwrap();
+            let batch = wire::decode_batch(&v1_batch(&old, |_| {})).unwrap();
+            let tx = &batch.transactions[0];
+            let v1_keys = transaction::resolve_keys(tx, 100, &[]).unwrap();
+            let (v1_index, v1_intent) = transaction::extract(tx, &v1_keys).unwrap();
+            assert_eq!(index, v1_index);
+            assert_eq!(keys, v1_keys);
+            assert_eq!(intent.pool(), v1_intent.pool());
+            assert_eq!(intent.dependencies(), v1_intent.dependencies());
+        }
+    }
 }

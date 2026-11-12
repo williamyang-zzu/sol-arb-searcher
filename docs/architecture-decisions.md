@@ -2378,6 +2378,8 @@ It intentionally omits proprietary candidate-selection and ranking logic.
   skip it. Convert only consumed legacy/v0 bytes to unchanged 2.x business types.
   Unknown formats, malformed content and budget exhaustion reject atomically;
   do not guess version lengths, scan for boundaries or emit partial results.
+- The v1 business skip is superseded by ADR-093; the official codec isolation,
+  bounds and atomic wire acceptance rules remain in force.
 - Validate all declared content before allowing all-zero trailing padding within
   the raw limit. Preserve raw2MiB, Entry4096 and transaction4096 caps; retain
   legacy/v0 1232 bytes, apply official v1 4096 bytes and64KiB sequence allocation
@@ -2556,3 +2558,43 @@ confirmed17newATAs within20creation reservations and performed no closures.
 Exact-manifest results are complete;the one matched major prediction produced
 no predicted Trigger. Live execution success does not supersede that remaining
 prediction-activation acceptance limitation or authorize another live run.
+
+## ADR-093: Read-only v1 transaction view for the existing Shred prediction subset
+
+- Status: accepted implementation, 2026-11-12; operator authorized development
+  and staged acceptance. Actual checks and provider evidence are in work-status.md.
+- Supersedes ADR-087/088's v1 business exclusion only. The completed trial's
+  five v1 Burst targets were skipped before estimation; this is a coverage gap,
+  not evidence of estimator arithmetic failure. Message v1 and Pump instruction
+  `_v2` are independent versions; protocol-v2/state expansion remains deferred.
+- Reuse the pinned official transaction/message/wincode codec. Keep modern SDK
+  types inside wire.rs. Export a separate owned read-only v1 view, retaining
+  original signatures, account/instruction order, data, official writability,
+  sanitization result and inline budget/lifetime metadata. Never forge an older
+  envelope or sign/serialize that view. Original Legacy/v0 business types and
+  ALT validation remain unchanged; v1 has no ALT reads.
+- Extract only the same supported direct single Swap. Unknown programs, CPI,
+  multiple Swaps, invalid headers/indices/configuration, dependency writes,
+  unsupported protocol instructions or Token extensions cannot authorize an
+  estimate. An estimate is not proof of transaction success or profitability;
+  inline budget/lifetime metadata does not turn the predictor into a local SVM.
+- Preserve local-only immutable pre-target history, original-ingress proof,
+  bounded queues/cache/decoding, executed fallback, cross-source deduplication,
+  failure cancellation and all route/wallet/publication checks. No event-time
+  RPC, new subscription, Program/IDL/ABI, dependency/toolchain or Sender change.
+- Keep Monitor v5/Trigger v3 fields unchanged. Wire v1 totals remain all decoded
+  messages; historical skipped-v1 remains readable, with zero wire skips in this
+  implementation. Business rejects retain their actual parser stages and message
+  version. Traversed transaction totals now include v1; do not compare old totals
+  as if the supported-version scope were identical.
+- Extend bounded observational diagnostics to route admission, pending selection,
+  executed replacement, local rejection, publication and no-subscriber outcome.
+  These diagnostics cannot change scheduling, rescue cold events or activate a
+  Burst; absent/contended traces remain Unknown. Shadow deliberately cannot
+  publish predictions, so absence of predicted Triggers is expected there.
+- Verify mixed versions, padding/truncation/budgets, original identity/permissions,
+  Pump/Meteora direct extraction, CPI/multi-Swap rejection, local-history estimate
+  with no event RPC, and existing dedup/scheduler/Monitor regressions. Follow with
+  bounded real Shadow version coverage/parity/resource observation. Neither
+  generated acceptance nor a historical profitable fallback closes the real
+  predicted-major→Trigger→client gate or grants live-send permission.

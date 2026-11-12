@@ -13,3 +13,5 @@ pub mod wire;
 pub mod pb {
     tonic::include_proto!("shredstream");
 }
+
+pub mod view;

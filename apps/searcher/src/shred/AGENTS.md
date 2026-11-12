@@ -4,9 +4,12 @@ Read `docs/shred-integration.md` and `docs/work-status.md` before changing this
 module. The default signal source remains Yellowstone. Shadow is a comparison
 mode, not permission to send; prediction cannot become an executed observation.
 
-- Modern official wire SDK types stay inside `wire.rs`; only validated original
-  legacy/v0 bytes cross into the existing business SDK. Known v1 is decoded and
-  skipped; no v1 business support. Validate all declared content before accepting
+- Modern official wire SDK types stay inside `wire.rs`; only original legacy/v0
+  bytes cross into the existing business SDK. V1 crosses as a read-only projection
+  retaining official validation, original signatures, account order, instruction
+  bytes, writability and budget/lifetime metadata (ADR-093). Never serialize that
+  projection as a legacy/v0 transaction. Apply the same conservative direct single
+  Swap support guards across all three versions. Validate all declared content before accepting
   bounded zero padding; never trim zeros or publish partial rejected batches.
 - Pin the proxy protobuf and Entry serialization together. Unknown versions,
   missing ALT entries and truncated accounts are Unknown, never guessed.

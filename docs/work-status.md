@@ -1,5 +1,71 @@
 # Current work status
 
+## Solana message-v1 Shred business adapter — 2026-11-12 (implemented; real major gate OPEN)
+
+User authorized extending the existing direct single-Swap prediction subset to
+messagev1 without a Program upgrade, plus bounded downstream publication diagnosis.
+Base1109c9e1d85d4be7009335a41aa97510256b5e05, initially clean. ADR-093 supersedes
+only the prior message-v1 business skip; Pump instruction-v2/CPI/multi-Swap support
+remains deferred. Official4.3.0/4.6.0/wincode0.6.2 decoder and Rust/Cargo1.89.0
+unchanged. New read-only view retains original identity, ordered accounts and
+instructions, official writability/validation and inline budget/lifetime fields.
+No legacy/v0 envelope fabrication or new event-time RPC. Existing prior-slot
+history, local route/wallet checks, deduplication and executed fallback retained.
+Monitorv5/Triggerv3 field shapes unchanged; historical skipped-v1 counter remains
+readable but current wire skips are0; traversed transactions now includev1.
+
+Final Searcher292tests and full workspace521tests passed,0failed;3external
+Surfpool scenarios explicitly ignored/not run. Includes v1 loopback worker estimate
+from immutable prior-slot history without event-time RPC, both Meteora directions
+and both supported exact-in layouts, permission/invalid-header/multi-Swap guards.
+The Monitor4000-attempt pressure regression completed,not interrupted.
+Strict workspace/all-target Clippy, fmt/diff and locked/offline rebuild of all3
+Release binaries/examples passed after cleanup. The first socket test attempt
+was denied by the sandbox; authorized loopback execution passed, not an external
+provider result. Offline production-parser replay accepts all9saved Entry files:
+40Legacy/97v0/52v1,3padded/57579padding bytes,0wire-v1 skips. All52v1 in those
+saved batches are non-direct targets; there is no historical prediction proof
+without historical account state. Original Legacy/v0 results remain63supported
+intents/3ALT-unavailable/71non-direct.
+
+Six additional readonly getTransaction(base64,maxSupportedTransactionVersion1)
+calls via internally loaded MONITOR_RPC_URL recover the original6Burst targets.
+Production decoding confirms5v1/1v0 and matching signatures/slots;ALL6remain
+not-direct-target after removing the v1 exclusion. Top-level Jupiter for1/3/4,
+other router programs for2/5/6. The successfulBurst5 original target is also an
+indirect call. V1 support alone cannot activate these historical targets under
+the unchanged direct-Swap policy. No historical account-state replay or execution.
+
+Completed no-Executor Shadow run:
+`/root/mev/arb-runtime/runs/shred-v1-shadow-10m-20261112T041512Z-5c1a1d`.
+[Full v1 acceptance report](shred-v1-acceptance-2026-11-12.md).
+Effective12:22:24.980–12:32:25.287Asia/Shanghai,600.307s after Synced/source-ready
+and warm-health stabilization60s.121/121source-readysamples,READY25–59;NTPsync
+and existing private Entry access guard verified. Source/all3binary hashes match,
+DBquick_checkok;ownedSearcher/Monitor stopped12:32:25.489,manualproxy left running.
+Same existing1024full-account/4096history-reference/64scope/64MiB/32queue profile.
+
+Periodic600.001s lane sample starts4.899s before effective window:30071batches,
+945497traversedtransactions (214918Legacy/362898v0/367681v1),0decode/0wire-v1skip,
+109168extractedintents,225stateMiss/3impactfail(PumpQuote arithmetic),204nonmaterial/
+0material. Exactwindow35intentqueue rejects;no observed rawfull,429,frameerror or
+disconnect. Diagnostic51757try-lockmisses remain lossy evidence,not zero loss.
+Background721baseline reconciler reads/183minimum-slotfailures,541ALTjobs allok;
+eventRPCfallback0. Resource peaksSearcher344.87MiB/Monitor9.61MiB/proxy913.46MiB;
+Searchermean20.04%ofonecore,not a controlled comparative benchmark.
+
+Exact207MaterialEvents/206signatures:152v1/48v0/6Legacy. Of152v1,150not-direct,
+1successfullyextractedintent outside targetintersection,1incompleteUnknown. The
+real v1 intent atslot468391259 is retained in v1-major-traces.json;version-aware
+recognition is observed,but not an eligible major estimate.146ordinary numeric
+pairs,errorP50/P950/0bps,readyLeadP50/P9510.740/40.424ms;ordinary exports lack a
+message-version field,so do not label those146asv1.0major pairs;real supported-v1
+majorprediction→Trigger→client remainsunverified. Shadow intentionally suppresses
+predicted activation;noExecutor/Feedsubscriber was started. No automatic window
+extension to seek a sample. No funds/accountoperation/Program/ABI/IDL/lock/
+dependency change,commit or push. Future coverage of the old6targets requires
+separately reviewed router/CPI support,not merely v1 envelope compatibility.
+
 ## Successful execution archived in Executor milestones — 2026-11-12
 
 User requested the completed live run's successful transaction be retained in

@@ -297,14 +297,7 @@ impl Diagnostics {
                 r.version = Some(version);
                 let steps = [
                     ("entry-received", received),
-                    (
-                        if version == "v1" {
-                            "v1-skipped"
-                        } else {
-                            "wire-decoded"
-                        },
-                        Instant::now(),
-                    ),
+                    ("wire-decoded", Instant::now()),
                 ];
                 let available = MAX_STEPS.saturating_sub(r.steps.len());
                 r.steps.extend(steps.into_iter().take(available));
@@ -507,7 +500,7 @@ mod tests {
                 .offset_us,
             -10_000
         );
-        assert!(late.steps.iter().any(|s| s.stage == "v1-skipped"));
+        assert!(late.steps.iter().any(|s| s.stage == "wire-decoded"));
         d.wire([9; 64], 100, earlier, "v1"); // duplicate must not rewrite first ingress
         assert!(rx.try_recv().is_err());
         let inner = d.0.as_ref().unwrap();

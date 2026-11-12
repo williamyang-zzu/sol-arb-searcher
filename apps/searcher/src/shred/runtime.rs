@@ -4,6 +4,7 @@ use super::{
     diagnostics::Diagnostics,
     transaction,
     transport::{self, EntryBatch},
+    view::TransactionView,
     wire,
 };
 use crate::{
@@ -372,6 +373,10 @@ async fn parse_loop(
         let mut remaining = transactions.into_iter();
         while let Some(tx) = remaining.next() {
             stats.transactions.fetch_add(1, Ordering::Relaxed);
+            if tx.validate().is_err() {
+                tx_point(diagnostics, &tx, batch.slot, "transaction-invalid");
+                continue;
+            }
             if !transaction::is_direct_target(&tx) {
                 tx_point(diagnostics, &tx, batch.slot, "not-direct-target");
                 continue;
@@ -385,7 +390,7 @@ async fn parse_loop(
                 }
                 break;
             }
-            let Some(signature) = tx.signatures.first().map(ToString::to_string) else {
+            let Some(signature) = tx.signatures().first().map(ToString::to_string) else {
                 continue;
             };
             if batch.slot <= retired_slot {
@@ -456,14 +461,9 @@ fn remember_intent(
     retired
 }
 
-fn tx_point(
-    diagnostics: &Diagnostics,
-    tx: &solana_transaction::versioned::VersionedTransaction,
-    slot: u64,
-    stage: &'static str,
-) {
+fn tx_point(diagnostics: &Diagnostics, tx: &impl TransactionView, slot: u64, stage: &'static str) {
     if diagnostics.enabled() {
-        if let Some(signature) = tx.signatures.first() {
+        if let Some(signature) = tx.signatures().first() {
             diagnostics.point(&signature.to_string(), slot, stage);
         }
     }
@@ -919,14 +919,14 @@ mod tests {
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.entry_batches, 4);
         assert_eq!(snapshot.decode_rejected, 3);
-        assert_eq!(snapshot.transactions, 1);
+        assert_eq!(snapshot.transactions, 2);
         assert_eq!(snapshot.intents, 0);
         assert!(receiver.recv().await.is_none());
         let wire = snapshot.wire.unwrap();
         assert_eq!(wire.decoded_batches, 1);
         assert_eq!(wire.legacy_transactions, 1);
         assert_eq!(wire.v1_transactions, 1);
-        assert_eq!(wire.skipped_v1_transactions, 1);
+        assert_eq!(wire.skipped_v1_transactions, 0);
         assert_eq!(wire.padding_bytes, 155);
         assert_eq!(
             (

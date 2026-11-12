@@ -150,7 +150,18 @@ struct ExecutedEvidence {
     confirmed: bool,
 }
 
+fn prediction_stage(
+    diagnostics: &sol_arb_searcher::shred::diagnostics::Diagnostics,
+    signal: &MaterialSignal,
+    stage: &'static str,
+) {
+    if signal.evidence.is_predicted() {
+        diagnostics.point(&signal.trigger_signature, signal.trigger_slot, stage);
+    }
+}
+
 struct MaterialRuntime {
+    prediction_diagnostics: sol_arb_searcher::shred::diagnostics::Diagnostics,
     prewarm: Option<PrewarmHandle>,
     detector: MaterialEventDetector,
     pending: VecDeque<PendingMaterialEvent>,
@@ -182,6 +193,11 @@ impl MaterialRuntime {
                 &pending.signal,
                 MonitorStage::AccountReadinessFailed,
             );
+            prediction_stage(
+                &self.prediction_diagnostics,
+                &pending.signal,
+                "prediction-local-rejected",
+            );
             payload.normalized_error = Some(reason.to_owned());
             let _ = self.monitor.try_emit(payload);
             self.diagnostics.local_events_skipped =
@@ -205,6 +221,7 @@ impl MaterialRuntime {
     }
     fn new(sender: broadcast::Sender<TriggerEnvelope>, epoch: u64, capacity: usize) -> Self {
         Self {
+            prediction_diagnostics: sol_arb_searcher::shred::diagnostics::Diagnostics::default(),
             prewarm: None,
             detector: MaterialEventDetector::default(),
             pending: VecDeque::with_capacity(capacity),
@@ -233,8 +250,13 @@ impl MaterialRuntime {
     }
 
     fn enqueue(&mut self, selection: MaterialRouteSelection, signal: MaterialSignal) {
+        let diagnostics = &self.prediction_diagnostics;
+        let trace = |signal: &MaterialSignal, stage: &'static str| {
+            prediction_stage(diagnostics, signal, stage);
+        };
         if signal.evidence.is_predicted() && self.failed_targets.contains(&signal.trigger_signature)
         {
+            trace(&signal, "prediction-known-failed");
             return;
         }
         if signal.evidence.is_predicted()
@@ -242,9 +264,11 @@ impl MaterialRuntime {
                 .executed_targets
                 .contains(&(signal.trigger_signature.clone(), signal.trigger_pool))
         {
+            trace(&signal, "prediction-executed-already-seen");
             return;
         }
         if !self.seen.insert(signal.trigger_id) {
+            trace(&signal, "prediction-duplicate");
             return;
         }
         self.seen_order.push_back(signal.trigger_id);
@@ -265,7 +289,11 @@ impl MaterialRuntime {
                 existing.signal.observed_at_unix_ms,
             );
             if incoming_order >= existing_order {
+                trace(&signal, "prediction-pending-admitted");
+                trace(&existing.signal, "prediction-pending-replaced");
                 *existing = PendingMaterialEvent { selection, signal };
+            } else {
+                trace(&signal, "prediction-coalesced-older");
             }
             self.pending.make_contiguous().sort_by(|left, right| {
                 right
@@ -283,6 +311,7 @@ impl MaterialRuntime {
             self.diagnostics.enqueued = self.diagnostics.enqueued.saturating_add(1);
             return;
         }
+        trace(&signal, "prediction-pending-admitted");
         self.pending
             .push_back(PendingMaterialEvent { selection, signal });
         self.pending.make_contiguous().sort_by(|left, right| {
@@ -298,7 +327,9 @@ impl MaterialRuntime {
                 })
         });
         if self.pending.len() > self.capacity {
-            self.pending.pop_back();
+            if let Some(evicted) = self.pending.pop_back() {
+                trace(&evicted.signal, "prediction-pending-evicted");
+            }
             self.diagnostics.queue_evicted = self.diagnostics.queue_evicted.saturating_add(1);
         }
         self.diagnostics.enqueued = self.diagnostics.enqueued.saturating_add(1);
@@ -425,9 +456,17 @@ impl MaterialRuntime {
                 confirmed: false,
             });
         self.pending.retain(|p| {
-            !(p.signal.evidence.is_predicted()
+            let replaced = p.signal.evidence.is_predicted()
                 && p.signal.trigger_signature == signature
-                && p.signal.trigger_pool == pool)
+                && p.signal.trigger_pool == pool;
+            if replaced {
+                prediction_stage(
+                    &self.prediction_diagnostics,
+                    &p.signal,
+                    "prediction-replaced-by-executed",
+                );
+            }
+            !replaced
         });
         if self.executed_targets.insert(key.clone()) {
             self.executed_order.push_back(key);
@@ -997,6 +1036,7 @@ async fn main() -> Result<()> {
         MaterialRuntime::new(trigger_sender, epoch, config.trigger_feed_capacity)
             .with_monitor(monitor);
     material_runtime.prewarm.clone_from(&prewarm);
+    material_runtime.prediction_diagnostics = shred.stats.diagnostics.clone();
     let (recovery_sender, mut recovery_receiver) = mpsc::channel(1);
     let (support_refresh_sender, mut support_refresh_receiver) = mpsc::channel(1);
     let (materialization_sender, mut materialization_receiver) =
@@ -1089,9 +1129,9 @@ async fn main() -> Result<()> {
                         if let Some(selection) = evaluation.selection {
                             if prewarm.as_ref().is_none_or(|warm|warm.event_allowed(selection.scope,signal.trigger_pool,signal.trigger_slot,signal.observed_at)) {
                                 material_runtime.enqueue(selection, signal);
-                            }
-                        }
-                    }
+                            } else { prediction_stage(&shred.stats.diagnostics, &signal, "prediction-pool-not-mature"); }
+                        } else { prediction_stage(&shred.stats.diagnostics, &signal, "prediction-route-unavailable"); }
+                    } else { prediction_stage(&shred.stats.diagnostics, &signal, "prediction-shadow-only"); }
                 }
             }
             Some(outcome) = target_outcome_receiver.recv(), if shred_enabled => {
@@ -2767,6 +2807,11 @@ fn publish_ready_material_triggers(
             continue;
         }
         if !event_window_checked(checked_triggers, &pending) {
+            prediction_stage(
+                &runtime.prediction_diagnostics,
+                &pending.signal,
+                "prediction-awaiting-route-check",
+            );
             retained.push_back(pending);
             continue;
         }
@@ -2786,10 +2831,20 @@ fn publish_ready_material_triggers(
         }
         pending.selection = current_selection;
         if !event_window_checked(checked_triggers, &pending) {
+            prediction_stage(
+                &runtime.prediction_diagnostics,
+                &pending.signal,
+                "prediction-awaiting-route-check",
+            );
             retained.push_back(pending);
             continue;
         }
         let Some(context) = registry.candidate_for_scope(pending.selection.scope) else {
+            prediction_stage(
+                &runtime.prediction_diagnostics,
+                &pending.signal,
+                "prediction-context-unavailable",
+            );
             retained.push_back(pending);
             continue;
         };
@@ -2811,6 +2866,11 @@ fn publish_ready_material_triggers(
         // Never publish that event with the older cached coverage: retain it
         // until the forced materialization is fenced at or after the event.
         if context.source_slot < signal_context_floor(&pending.signal) {
+            prediction_stage(
+                &runtime.prediction_diagnostics,
+                &pending.signal,
+                "prediction-context-before-baseline",
+            );
             retained.push_back(pending);
             continue;
         }
@@ -2882,6 +2942,11 @@ fn publish_ready_material_triggers(
             .is_predicted()
             .then(|| envelope.clone());
         if runtime.sender.send(envelope).is_ok() {
+            prediction_stage(
+                &runtime.prediction_diagnostics,
+                &signal,
+                "prediction-trigger-published",
+            );
             if let Some(envelope) = predicted_envelope {
                 runtime.predicted_published.push_back(envelope);
                 while runtime.predicted_published.len() > 128 {
@@ -2897,6 +2962,11 @@ fn publish_ready_material_triggers(
                 config.material_context_refresh_duration,
             );
         } else {
+            prediction_stage(
+                &runtime.prediction_diagnostics,
+                &signal,
+                "prediction-no-subscriber",
+            );
             runtime.diagnostics.no_subscriber = runtime.diagnostics.no_subscriber.saturating_add(1);
         }
     }
@@ -3508,11 +3578,14 @@ mod tests {
         )
     }
 
-    #[test]
-    fn executed_confirmation_replaces_unpublished_prediction_without_double_activation() {
+    #[tokio::test]
+    async fn executed_confirmation_replaces_unpublished_prediction_without_double_activation() {
         let (sender, _) = broadcast::channel(4);
         let mut runtime = MaterialRuntime::new(sender, 1, 4);
+        runtime.prediction_diagnostics =
+            sol_arb_searcher::shred::diagnostics::Diagnostics::new(true);
         let (mut signal, selection) = predicted_fixture();
+        signal.trigger_signature = bs58::encode([39; 64]).into_string();
         runtime.enqueue(selection, signal.clone());
         assert_eq!(runtime.minimum_context_slots()[&selection.scope], 98);
         assert!(!runtime.record_executed(
@@ -3521,6 +3594,9 @@ mod tests {
             Instant::now()
         ));
         assert!(runtime.pending.is_empty());
+        let counters = runtime.prediction_diagnostics.snapshot().unwrap();
+        assert_eq!(counters["counters"]["prediction-pending-admitted"], 1);
+        assert_eq!(counters["counters"]["prediction-replaced-by-executed"], 1);
         runtime.enqueue(selection, signal.clone());
         assert!(runtime.pending.is_empty());
         signal.trigger_id = TriggerId([8; 32]);

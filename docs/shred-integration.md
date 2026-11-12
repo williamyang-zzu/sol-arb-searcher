@@ -6,6 +6,14 @@ ordinary supported estimate comparisons and a real full-account reconnect observ
 exploratory live trial(2026-11-11/12);major prediction→Trigger→client remains OPEN.
 See `work-status.md` for the exact checkpoint and remaining gates.
 
+ADR-093 adds Solana message-v1 support for the existing direct single-Swap subset.
+[2026-11-12 acceptance](shred-v1-acceptance-2026-11-12.md): offline v1 prediction
+and real wire/intent recognition passed; no eligible real v1 major prediction
+was obtained in the bounded Shadow window. The previous six Burst targets all
+remain indirect calls after version decoding,including the profitable fallback's
+original target. V1 compatibility alone does not add router/CPI prediction.
+
+
 Operator update2026-11-11(ADR-092):the user explicitly authorized a bounded
 exploratory shred-early live trial without waiting for the missing positive
 predicted-major/client sample. [The completed trial](shred-early-live-2026-11-11.md)
@@ -44,9 +52,11 @@ prediction/client sample. One current missing-ATA target has a concrete unsigned
 rent/fee proposal; no account operation is authorized or performed by that audit.
 
 User scope update (2026-11-11):Pump v2 protocol compatibility implementation is
-deferred. Keep current supported Legacy/v0 instruction/pool-state scope and all
+deferred. Keep current supported protocol instruction/pool-state scope and all
 Unknown/fail-closed guards. Negative virtual-reserve compatibility and full major
 prediction/client acceptance remain unresolved;deferral is not live-Smoke authority.
+ADR-093 subsequently extends the same instruction subset to Solana message v1;
+it does not add Pump instruction-v2 support.
 
 The subsequent [read-only deployment/pool audit](program-pool-audit-2026-11-11.md)
 verified deployed Program bytecode against the artifact lock and found six current
@@ -113,9 +123,24 @@ num_hashes, a 32-byte hash and a fixed-width-u64 transaction count. ADR-087 uses
 isolated official `solana-transaction=4.3.0`, `solana-message=4.6.0` and
 `wincode=0.6.2` types to decode known legacy/v0/v1 transaction boundaries. Only
 legacy/v0 original consumed bytes are strictly deserialized into the unchanged
-2.x business SDK. V1 is structurally decoded, counted and skipped; no v1 Swap
-recognition, prediction or execution is supported. Unknown future formats,
+2.x business SDK. ADR-093 supersedes the original v1 skip: the official decoder's
+v1 message is projected into a read-only view with original signatures, account
+order, instruction bytes, official account writability, validation outcome and
+inline budget/lifetime metadata. Modern SDK objects stay inside the wire adapter.
+V1 is not converted to, re-signed or serialized as Legacy/v0. It has no ALT lookups;
+Legacy/v0 retain their existing resolution and activation checks. All versions
+then share direct single-Swap extraction, immutable prior-slot state and impact
+estimation. Structurally decoded but invalid transactions cannot produce an intent;
+unsupported instructions/CPI/multi-Swap still use executed fallback. Unknown future formats,
 markers and corrupt transactions reject the whole batch, without partial results.
+
+Monitor v5 and Trigger v3 are unchanged. `wire.v1_transactions` counts decoded
+v1 transactions before business filtering. The existing `skipped_v1_transactions`
+field remains readable for historical records; this implementation no longer
+skips v1 at the wire boundary and reports zero there. Business rejection is
+reported separately by parser stages; zero wire skips does not mean every v1
+transaction is supported. `transactions` now includes traversed v1 views.
+Compare historical counter semantics using the recorded source/binary version.
 
 Limits: raw batch including padding 2 MiB; at most 4096 Entries and 4096 total
 transactions; legacy/v0 1232 bytes, v1 4096 bytes per transaction; each codec
@@ -267,7 +292,7 @@ history design for seal/acquisition/epoch and local route-materialization proofs
 
 Supported early intent subset: one direct Pump `buy`, `buy_exact_quote_in` or
 `sell`; one direct Meteora `swap` / `swap2` exact-in with empty remaining-hook
-descriptor. No aggregator CPI or multi-swap approximation. Legacy tokens and
+descriptor, in Legacy/v0/v1 message envelopes. No aggregator CPI or multi-swap approximation. Legacy tokens and
 the explicitly whitelisted metadata-only Token-2022 mint/immutable-account
 extensions are interpreted; transfer fees/hooks and unknown extensions fallback.
 Meteora V1 requires a canonical user input ATA to establish swap direction from

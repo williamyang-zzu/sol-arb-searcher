@@ -113,6 +113,22 @@ impact estimate. This message version is distinct from Pump instruction versions
 All six Burst targets were outside the current prediction extraction scope;
 these six are not examples of supported predictions losing a publication race.
 
+During ADR-093 verification on2026-11-12, six separate read-only
+`getTransaction(encoding=base64,maxSupportedTransactionVersion=1)` calls through
+the existing internally loaded `MONITOR_RPC_URL` recovered these exact original
+transactions. The production Entry decoder confirms5v1/1v0 and all six original
+identities/slots; all six are `not-direct-target` after the v1 skip is removed.
+Bursts1/3/4 have top-level Jupiter calls;Bursts2/6 use
+`proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u`;Burst5 uses
+`DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH`. None directly invokes Pump or
+Meteora at the top level. Thus version-v1 support alone cannot make these six
+targets eligible under the unchanged direct single-Swap policy. The original
+first observed v1 skip remains accurate; an additional call-scope exclusion is
+now established,not inferred from version or error names. No historical account
+state was fetched and no prediction/replay/execution was performed by this audit.
+Evidence is `original-burst-targets-v1-audit.json` in the ADR-093 Shadow run linked
+from work-status.md; the original live-run artifacts remain unchanged.
+
 One real Legacy major prediction has an executed counterpart:
 
 ```text

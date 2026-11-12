@@ -1,10 +1,8 @@
 //! Bounded asynchronous ALT preparation. Parsing never owns an RPC handle.
-use super::{diagnostics::Diagnostics, transaction::resolve_keys};
+use super::{diagnostics::Diagnostics, transaction::resolve_keys, view::TransactionView};
 use crate::rpc::RpcReconciler;
 use arb_contracts::Address;
 use arb_protocol_adapters::{impact::ImpactError, AccountSnapshot};
-use solana_message::VersionedMessage;
-use solana_transaction::versioned::VersionedTransaction;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
@@ -105,18 +103,18 @@ impl LocalLookup {
     }
     pub fn resolve(
         &self,
-        tx: &VersionedTransaction,
+        tx: &impl TransactionView,
         slot: u64,
         received: Instant,
     ) -> Result<Vec<Address>, ImpactError> {
-        let VersionedMessage::V0(message) = &tx.message else {
+        if tx.lookups().is_empty() {
             return resolve_keys(tx, slot, &[]);
-        };
-        if message.address_table_lookups.len() > 8 {
+        }
+        if tx.lookups().len() > 8 {
             return Err(ImpactError::Unsupported);
         }
-        let keys = message
-            .address_table_lookups
+        let keys = tx
+            .lookups()
             .iter()
             .map(|l| Address::new(l.account_key.to_bytes()))
             .collect::<BTreeSet<_>>();
@@ -164,9 +162,10 @@ impl LocalLookup {
 mod tests {
     use super::*;
     use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta};
-    use solana_message::{v0, MessageHeader};
+    use solana_message::{v0, MessageHeader, VersionedMessage};
     use solana_pubkey::Pubkey;
     use solana_signature::Signature;
+    use solana_transaction::versioned::VersionedTransaction;
     use std::borrow::Cow;
     fn fixture() -> (VersionedTransaction, AccountSnapshot) {
         let key = Pubkey::new_from_array([7; 32]);

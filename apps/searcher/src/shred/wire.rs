@@ -1,4 +1,5 @@
 //! Pinned `EntryBatch` decoder with byte/count limits and no ledger dependency.
+use super::view::{EntryTransaction, V1View};
 use std::io::{Cursor, Read};
 
 use arb_contracts::monitor::ShredWireCounters;
@@ -18,7 +19,7 @@ const MAX_SEQUENCE_ALLOCATION: usize = 64 * 1024;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct DecodedBatch {
-    pub transactions: Vec<VersionedTransaction>,
+    pub transactions: Vec<EntryTransaction>,
     pub counters: ShredWireCounters,
     pub observations: Vec<WireObservation>,
 }
@@ -29,7 +30,7 @@ pub struct WireObservation {
     pub version: &'static str,
 }
 
-type TransactionParts = (Option<VersionedTransaction>, u8, Option<[u8; 64]>);
+type TransactionParts = (EntryTransaction, u8, Option<[u8; 64]>);
 
 fn decode_transaction(cursor: &mut Cursor<&[u8]>) -> Result<TransactionParts, WireError> {
     let start = usize::try_from(cursor.position()).map_err(|_| WireError::Budget)?;
@@ -71,10 +72,57 @@ fn decode_transaction(cursor: &mut Cursor<&[u8]>) -> Result<TransactionParts, Wi
         .signatures
         .first()
         .map(|s| <[u8; 64]>::try_from(s.as_ref()).expect("official signature is 64 bytes"));
-    let version = match transaction.message {
+    // Structural wire acceptance is separate from business sanitization. An invalid
+    // instruction/header skips that transaction later, without losing valid peers.
+    let version = match &transaction.message {
         WireMessage::Legacy(_) => 0,
         WireMessage::V0(_) => 1,
-        WireMessage::V1(_) => return Ok((None, 2, signature)),
+        WireMessage::V1(message) => {
+            let valid = transaction.sanitize().is_ok();
+            let writable = (0..message.account_keys.len())
+                .map(|i| {
+                    message.is_maybe_writable_with_reserved_addresses(
+                        i,
+                        None::<&std::collections::HashSet<entry_wire_message::Address>>,
+                    )
+                })
+                .collect();
+            let view = V1View {
+                valid,
+                signatures: transaction
+                    .signatures
+                    .iter()
+                    .map(|s| {
+                        solana_signature::Signature::from(
+                            <[u8; 64]>::try_from(s.as_ref()).expect("official signature size"),
+                        )
+                    })
+                    .collect(),
+                keys: message
+                    .account_keys
+                    .iter()
+                    .map(|a| solana_pubkey::Pubkey::new_from_array(a.to_bytes()))
+                    .collect(),
+                instructions: message
+                    .instructions
+                    .iter()
+                    .map(
+                        |ix| solana_message::compiled_instruction::CompiledInstruction {
+                            program_id_index: ix.program_id_index,
+                            accounts: ix.accounts.clone(),
+                            data: ix.data.clone(),
+                        },
+                    )
+                    .collect(),
+                writable,
+                lifetime: message.lifetime_specifier.to_bytes(),
+                priority_fee: message.config.priority_fee,
+                compute_unit_limit: message.config.compute_unit_limit,
+                loaded_accounts_data_size_limit: message.config.loaded_accounts_data_size_limit,
+                heap_size: message.config.heap_size,
+            };
+            return Ok((EntryTransaction::V1(view), 2, signature));
+        }
     };
     // Only canonical, fully decoded legacy/v0 bytes cross back to the existing SDK.
     // Modern SDK objects never reach business logic, ALT resolution or contracts.
@@ -84,7 +132,7 @@ fn decode_transaction(cursor: &mut Cursor<&[u8]>) -> Result<TransactionParts, Wi
         .reject_trailing_bytes()
         .deserialize(&remaining[..consumed])
         .map_err(|_| WireError::Malformed)?;
-    Ok((Some(old), version, signature))
+    Ok((EntryTransaction::LegacyOrV0(old), version, signature))
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -108,7 +156,7 @@ fn u64_at(cursor: &mut Cursor<&[u8]>) -> Result<u64, WireError> {
 /// Decode the pinned nonempty `EntryBatch` format. Marker/future formats fail closed.
 /// # Errors
 /// Rejects unsupported versions, excessive budgets, truncation and trailing data.
-pub fn decode_entries(bytes: &[u8]) -> Result<Vec<VersionedTransaction>, WireError> {
+pub fn decode_entries(bytes: &[u8]) -> Result<Vec<EntryTransaction>, WireError> {
     decode_batch(bytes).map(|batch| batch.transactions)
 }
 
@@ -166,12 +214,10 @@ pub fn decode_observed_batch(bytes: &[u8], observe: bool) -> Result<DecodedBatch
                 1 => counters.v0_transactions += 1,
                 _ => {
                     counters.v1_transactions += 1;
-                    counters.skipped_v1_transactions += 1;
+                    // Retained for historical Monitor v5 compatibility: V1 is no longer wire-skipped.
                 }
             }
-            if let Some(transaction) = transaction {
-                transactions.push(transaction);
-            }
+            transactions.push(transaction);
         }
     }
     let end = usize::try_from(cursor.position()).map_err(|_| WireError::Budget)?;
@@ -227,7 +273,7 @@ mod tests {
             };
             assert_eq!(
                 decode_entries(&fixture_batch(std::slice::from_ref(&transaction))).unwrap(),
-                vec![transaction]
+                vec![EntryTransaction::LegacyOrV0(transaction)]
             );
         }
     }
@@ -252,17 +298,23 @@ mod tests {
             message: WireMessage::V1(entry_wire_message::v1::Message {
                 header: entry_wire_message::MessageHeader {
                     num_required_signatures: 1,
+                    num_readonly_unsigned_accounts: 1,
                     ..Default::default()
                 },
-                account_keys: vec![[3; 32].into()],
+                account_keys: vec![[3; 32].into(), [4; 32].into()],
+                config: entry_wire_message::v1::TransactionConfig::empty()
+                    .with_priority_fee(77)
+                    .with_compute_unit_limit(350_000)
+                    .with_loaded_accounts_data_size_limit(10_000_000)
+                    .with_heap_size(32_768),
+                lifetime_specifier: [5; 32].into(),
                 instructions: vec![
                     entry_wire_message::compiled_instruction::CompiledInstruction {
-                        program_id_index: 0,
+                        program_id_index: 1,
                         accounts: vec![0],
                         data: vec![0; data_len],
                     },
                 ],
-                ..Default::default()
             }),
         })
         .unwrap()
@@ -278,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn official_mixed_versions_skip_v1_without_losing_order_or_old_sdk_bytes() {
+    fn official_mixed_versions_retain_v1_without_losing_order_or_old_sdk_bytes() {
         use solana_message::{compiled_instruction::CompiledInstruction, MessageHeader};
         let legacy = VersionedTransaction {
             signatures: vec![solana_signature::Signature::from([4; 64])],
@@ -321,7 +373,20 @@ mod tests {
             ];
             txs.insert(position, large_v1.clone());
             let decoded = decode_batch(&raw_batch(&txs)).unwrap();
-            assert_eq!(decoded.transactions, vec![legacy.clone(), v0.clone()]);
+            assert_eq!(decoded.transactions.len(), 3);
+            assert!(matches!(
+                decoded.transactions[position],
+                EntryTransaction::V1(_)
+            ));
+            let standard = decoded
+                .transactions
+                .iter()
+                .filter_map(|tx| match tx {
+                    EntryTransaction::LegacyOrV0(tx) => Some(tx.clone()),
+                    EntryTransaction::V1(_) => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(standard, vec![legacy.clone(), v0.clone()]);
             assert_eq!(
                 (
                     decoded.counters.legacy_transactions,
@@ -329,15 +394,34 @@ mod tests {
                     decoded.counters.v1_transactions,
                     decoded.counters.skipped_v1_transactions
                 ),
-                (1, 1, 1, 1)
+                (1, 1, 1, 0)
             );
-            for tx in &decoded.transactions {
+            for tx in &standard {
                 assert!(txs.contains(&bincode::serialize(tx).unwrap()));
             }
         }
         let decoded = decode_batch(&raw_batch(&[large_v1])).unwrap();
-        assert!(decoded.transactions.is_empty());
-        assert_eq!(decoded.counters.skipped_v1_transactions, 1);
+        assert_eq!(decoded.transactions.len(), 1);
+        assert_eq!(decoded.counters.skipped_v1_transactions, 0);
+    }
+
+    #[test]
+    fn v1_projection_keeps_validated_budget_lifetime_and_account_permissions() {
+        use crate::shred::view::TransactionView;
+        let decoded = decode_batch(&raw_batch(&[v1(20)])).unwrap();
+        let tx = &decoded.transactions[0];
+        assert!(tx.validate().is_ok());
+        assert!(tx.writable(0));
+        assert!(!tx.writable(1));
+        assert!(!tx.writable(255));
+        let EntryTransaction::V1(view) = tx else {
+            panic!("expected V1 view");
+        };
+        assert_eq!(view.priority_fee, Some(77));
+        assert_eq!(view.compute_unit_limit, Some(350_000));
+        assert_eq!(view.loaded_accounts_data_size_limit, Some(10_000_000));
+        assert_eq!(view.heap_size, Some(32_768));
+        assert_eq!(view.lifetime, [5; 32]);
     }
 
     #[test]
@@ -352,7 +436,10 @@ mod tests {
             let mut bytes = canonical.clone();
             bytes.resize(bytes.len() + padding, 0);
             let decoded = decode_batch(&bytes).unwrap();
-            assert_eq!(decoded.transactions, vec![tx.clone()]);
+            assert_eq!(
+                decoded.transactions,
+                vec![EntryTransaction::LegacyOrV0(tx.clone())]
+            );
             assert_eq!(
                 decoded.counters.padding_bytes,
                 u64::try_from(padding).unwrap()
@@ -425,7 +512,9 @@ mod tests {
         let bytes = raw_batch(&[bincode::serialize(&old).unwrap(), v1(20)]);
         assert!(decode_batch(&bytes).unwrap().observations.is_empty());
         let observed = decode_observed_batch(&bytes, true).unwrap();
-        assert_eq!(observed.transactions, vec![old]);
+        assert_eq!(observed.transactions.len(), 2);
+        assert_eq!(observed.transactions[0], EntryTransaction::LegacyOrV0(old));
+        assert!(matches!(observed.transactions[1], EntryTransaction::V1(_)));
         assert_eq!(observed.observations.len(), 2);
         assert_eq!(observed.observations[0].signature, Some([7; 64]));
         assert_eq!(observed.observations[1].version, "v1");
