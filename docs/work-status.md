@@ -80,6 +80,14 @@ new-pool admission outcome was not recorded,do not guess a causal gate. Same
 signature executed fallback later cold-skipped.363numeric pairs total,errorP50=0/
 P95=1bps,readyLeadP50=12.579ms/P95=36.713ms;full predicted→send remains unverified.
 
+Post-run same-signature audit explains all6actualBurst prediction exclusions:
+Bursts1/2/3/5/6 original targets are Solana messagev1 (`v1-skipped`);Burst4 isv0
+`not-direct-target`. SuccessfulBurst5 originaltargetslot468184084 reachedEntry
+13.132ms before executed ingress,but was deliberately skipped at377us without
+cohort/estimate. It is a different transaction/token from the10.548msLegacy
+prediction. This is a supported-scope limitation,not evidence of an impact-math
+bug;the separateLegacy prediction's downstream nonpublication gate remainsUnknown.
+
 Periodic counterwindow23:56:02.188–00:06:02.187starts55.207s before actualtrading:
 43728batches/1472812wiretx,0decode reject,1062stateMiss/2659impactfail,
 447nonmaterial/1material. Exactwindow34intentrejects;no observed rawfull,

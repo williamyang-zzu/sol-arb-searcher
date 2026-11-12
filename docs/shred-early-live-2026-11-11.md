@@ -91,6 +91,28 @@ Publication→reception was0..1ms;Burst start→first submission0..1ms. Aggregat
 
 ## Actual major prediction and remaining coverage
 
+Post-run same-signature audit distinguishes the successful arbitrage's original
+target from the separate major prediction below. Saved `signature-traces.json`
+records the following for the original target of each activated Burst:
+
+| Burst | Original target slot | Solana message version | Entry disposition | Entry lead over executed ingress |
+| --- | ---: | --- | --- | ---: |
+|1|468182311|v1|`v1-skipped`|11.943ms|
+|2|468183749|v1|`v1-skipped`|11.410ms|
+|3|468183816|v1|`v1-skipped`|27.464ms|
+|4|468183957|v0|`not-direct-target`|9.640ms|
+|5|468184084|v1|`v1-skipped`|13.132ms|
+|6|468184102|v1|`v1-skipped`|10.052ms|
+
+Burst5 contains the successful arbitrage. Its original target signature is
+`5HYYzQFtvLGmQMrELpXkH3NDcV3Cco9c1Fv4W5EfgZFU2FpUqD8bvqXcK4b8S5rEZNPKMhJWdLSLzEKh4MZyw9a2`.
+Its trace is Entry receipt0us,`v1-skipped`377us,executed-material13132us;
+there is no cohort or estimate stage. Thus its missing predicted Trigger is
+explained by the deliberate Solana message-v1 business exclusion,not a failed
+impact estimate. This message version is distinct from Pump instruction versions.
+All six Burst targets were outside the current prediction extraction scope;
+these six are not examples of supported predictions losing a publication race.
+
 One real Legacy major prediction has an executed counterpart:
 
 ```text
