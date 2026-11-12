@@ -497,7 +497,8 @@ fn trigger_monitor_payload(trigger: &ExecutionTrigger, stage: MonitorStage) -> M
     payload.trigger_slot = Some(trigger.trigger_slot);
     payload.trigger_signature = Some(trigger.trigger_signature.clone());
     payload.trigger_trade_quote_lamports = Some(trigger.trigger_trade_quote_lamports);
-    payload.trigger_price_move_bps = Some(trigger.trigger_price_move_bps);
+    payload.trigger_price_move_bps = trigger.trigger_price_move_bps;
+    payload.trigger_reason = Some(trigger.reason);
     payload
 }
 
@@ -883,7 +884,8 @@ fn log_material_trigger_ready(trigger: &ExecutionTrigger) {
         pump_pool = %trigger.candidate.key.pump_pool,
         meteora_pool = %trigger.candidate.key.meteora_pool,
         trigger_trade_quote_lamports = trigger.trigger_trade_quote_lamports,
-        trigger_price_move_bps = trigger.trigger_price_move_bps,
+        trigger_price_move_bps = ?trigger.trigger_price_move_bps,
+        trigger_reason = ?trigger.reason,
         observed_route_telemetry = trigger.observed_route.is_some(),
         candidate_age_ms,
         "material execution trigger ready for burst scheduling"
@@ -2701,6 +2703,7 @@ mod tests {
             meteora_pool: Address::new([3; 32]),
         };
         ExecutionTrigger {
+            reason: arb_contracts::TriggerReason::PriceMovement,
             evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([4; 32]),
             execution_profile_id: ExecutionProfileId(1),
@@ -2709,7 +2712,7 @@ mod tests {
             observed_at_unix_ms,
             trigger_signature: "public-signature".to_owned(),
             trigger_trade_quote_lamports: 1,
-            trigger_price_move_bps: 1,
+            trigger_price_move_bps: Some(1),
             observed_route: None,
             valid_until_slot,
             candidate: CandidateUpdate {

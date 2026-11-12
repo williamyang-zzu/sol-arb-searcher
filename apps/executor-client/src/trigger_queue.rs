@@ -177,6 +177,7 @@ pub(crate) mod tests {
             meteora_pool: Address::new([3; 32]),
         };
         ExecutionTrigger {
+            reason: arb_contracts::TriggerReason::PriceMovement,
             evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([byte; 32]),
             execution_profile_id: ExecutionProfileId(1),
@@ -185,7 +186,7 @@ pub(crate) mod tests {
             observed_at_unix_ms: 1,
             trigger_signature: format!("signature-{byte}"),
             trigger_trade_quote_lamports: 50_000_000,
-            trigger_price_move_bps: 700,
+            trigger_price_move_bps: Some(700),
             observed_route: None,
             valid_until_slot: 15,
             candidate: CandidateUpdate {

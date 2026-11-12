@@ -332,6 +332,7 @@ async fn material_event_to_trigger_feed_simulation() -> Result<()> {
     }
     let valid_until_slot = candidate.valid_until_slot;
     let trigger = ExecutionTrigger {
+        reason: arb_contracts::TriggerReason::PriceMovement,
         evidence: arb_contracts::TriggerEvidence::Executed,
         trigger_id: signal.trigger_id,
         execution_profile_id: ExecutionProfileId(1),

@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::{Address, AttemptId, CandidateId, TriggerId, TriggerVenue};
 
 pub const MIN_SUPPORTED_MONITOR_SCHEMA_VERSION: u16 = 1;
-pub const CURRENT_MONITOR_SCHEMA_VERSION: u16 = 5;
+pub const CURRENT_MONITOR_SCHEMA_VERSION: u16 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -289,7 +289,17 @@ pub struct ShredWireCounters {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LargeTradeCounters {
+    pub valued: u64,
+    pub below_threshold: u64,
+    pub amount_pass: u64,
+    pub routed_intents: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ShredCounters {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub large_trade: Option<LargeTradeCounters>,
     /// Additive Monitor v5 extension; absence in older records means unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire: Option<ShredWireCounters>,
@@ -306,6 +316,14 @@ pub struct ShredCounters {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MonitorEventPayload {
+    #[serde(default)]
+    pub trigger_reason: Option<crate::TriggerReason>,
+    #[serde(default)]
+    pub executed_trade_quote_lamports: Option<u64>,
+    #[serde(default)]
+    pub shred_receipt_lead_us: Option<i64>,
+    #[serde(default)]
+    pub shred_intent_ready_lead_us: Option<i64>,
     #[serde(default)]
     pub shred_counters: Option<ShredCounters>,
     #[serde(default)]
@@ -377,6 +395,10 @@ impl MonitorEventPayload {
     pub const fn new(stage: MonitorStage) -> Self {
         Self {
             stage,
+            trigger_reason: None,
+            executed_trade_quote_lamports: None,
+            shred_receipt_lead_us: None,
+            shred_intent_ready_lead_us: None,
             shred_counters: None,
             trigger_evidence: None,
             shred_lead_ms: None,
@@ -464,6 +486,31 @@ impl MonitorEvent {
         {
             return Err(MonitorContractError::SenderRequiresSchemaVersionFour);
         }
+        if self.schema_version < 6
+            && (self.payload.trigger_reason.is_some()
+                || self.payload.executed_trade_quote_lamports.is_some()
+                || self.payload.shred_receipt_lead_us.is_some()
+                || self.payload.shred_intent_ready_lead_us.is_some()
+                || self
+                    .payload
+                    .shred_counters
+                    .as_ref()
+                    .is_some_and(|c| c.large_trade.is_some()))
+        {
+            return Err(MonitorContractError::IntentRequiresSchemaVersionSix);
+        }
+        if self
+            .payload
+            .trigger_reason
+            .is_some_and(crate::TriggerReason::is_large_trade)
+            && (self.payload.trigger_price_move_bps.is_some()
+                || !self
+                    .payload
+                    .trigger_evidence
+                    .is_some_and(crate::TriggerEvidence::is_predicted))
+        {
+            return Err(MonitorContractError::IncompleteMaterialEventIdentity);
+        }
         if self.boot_id == [0; 16] || self.sequence == 0 || self.observed_at_unix_ms == 0 {
             return Err(MonitorContractError::ZeroEnvelopeIdentity);
         }
@@ -516,7 +563,11 @@ impl MonitorEvent {
                     .payload
                     .trigger_trade_quote_lamports
                     .is_none_or(|amount| amount == 0)
-                || self.payload.trigger_price_move_bps.is_none())
+                || (self.payload.trigger_price_move_bps.is_none()
+                    && !self
+                        .payload
+                        .trigger_reason
+                        .is_some_and(crate::TriggerReason::is_large_trade)))
         {
             return Err(MonitorContractError::IncompleteMaterialEventIdentity);
         }
@@ -547,6 +598,8 @@ impl MonitorEvent {
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum MonitorContractError {
+    #[error("large-trade intent fields require Monitor schema six")]
+    IntentRequiresSchemaVersionSix,
     #[error("prediction evidence requires Monitor schema version five")]
     EvidenceRequiresSchemaVersionFive,
     #[error("Sender monitor telemetry requires schema version 4")]

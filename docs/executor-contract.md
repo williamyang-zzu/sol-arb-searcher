@@ -205,3 +205,14 @@ fixed-amount best-direction success paths. The pinned dynamic forward/reverse
 artifact has also completed isolated real-protocol execution within this limit;
 future artifact changes must repeat that acceptance before being treated as
 production-ready.
+
+## Off-chain activation reason (ADR-094)
+
+Trigger schema v4 separates PriceMovement from LargeTradeIntent; the latter is
+pre-execution nominal amount evidence with an explicit valuation basis and no
+fabricated price bps. This is an off-chain activation interface only. Candidate
+accounts, Program arguments, execution modes, amount search and final profit
+checks are unchanged. Amount and mixed-kind pending work cannot preempt Active;
+existing movement-to-movement rules remain. All source/blockhash/wallet guards
+and exact-target cancellation of unsent work still apply. See
+`shred-large-trade-intents.md` for supported attribution and fallback boundaries.

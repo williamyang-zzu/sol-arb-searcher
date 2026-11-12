@@ -219,6 +219,33 @@ impl SwapIntent {
         self.accounts[0]
     }
 
+    pub(crate) fn pool_intent(&self) -> Result<crate::large_trade::PoolIntent, ImpactError> {
+        use crate::large_trade::PoolIntent;
+        if self.program == pump::program_id() {
+            Ok(PoolIntent {
+                pool: self.pool(),
+                venue: TriggerVenue::Pump,
+                mints: [self.accounts[3], self.accounts[4]],
+                vaults: [self.accounts[7], self.accounts[8]],
+                programs: [self.accounts[11], self.accounts[12]],
+                input_index: usize::from(self.discriminator != PUMP_SELL),
+                amount: self.amount,
+                amount_is_output: self.discriminator == PUMP_BUY,
+            })
+        } else {
+            Ok(PoolIntent {
+                pool: self.pool(),
+                venue: TriggerVenue::Meteora,
+                mints: [self.accounts[6], self.accounts[7]],
+                vaults: [self.accounts[2], self.accounts[3]],
+                programs: [self.accounts[11], self.accounts[12]],
+                input_index: usize::from(!self.meteora_direction()?),
+                amount: self.amount,
+                amount_is_output: false,
+            })
+        }
+    }
+
     /// A cheap conclusive upper-bound filter, never a guessed quote for sells.
     #[must_use]
     pub fn quote_budget_below(&self, minimum: u64) -> bool {
@@ -738,7 +765,7 @@ fn extensions(account: &AccountSnapshot, base: usize, allowed: &[u16]) -> Result
     }
     Ok(())
 }
-fn validate_mint(account: &AccountSnapshot) -> Result<(), ImpactError> {
+pub(crate) fn validate_mint(account: &AccountSnapshot) -> Result<(), ImpactError> {
     extensions(account, 82, &[18, 19])?;
     if account.data.get(45) != Some(&1) {
         return Err(ImpactError::State);
@@ -752,7 +779,7 @@ fn validate_token_account(account: &AccountSnapshot) -> Result<(), ImpactError> 
     }
     Ok(())
 }
-fn vault_amount(
+pub(crate) fn vault_amount(
     account: &AccountSnapshot,
     mint: Address,
     owner: Address,

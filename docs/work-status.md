@@ -1,5 +1,98 @@
 # Current work status
 
+## Shred typed large-trade intents and bounded router support — implemented; quote gate OPEN
+
+User approved implementation after review: Entry amount admission, preserved
+Yellowstone movement fallback, local nominal sell valuation, same-event known
+below-threshold suppression in Early only, and no amount/cross-kind preemption.
+Base c82ce49a9c037a4674cb80cc211b39d93160e271; initially clean. Router support
+requires pinned schemas and exact single-hop amount/account attribution. Unknown
+custom programs remain unsupported. Trigger/Monitor upgrades must be coordinated;
+the on-chain Program/ABI and transaction envelope policy remain unchanged.
+
+Implementation now includes typed LargeTradeIntent with absent movement,
+minimal prior-slot nominal valuation, current Jupiter route_v2 attribution,
+Early-only negative admission and no amount/cross-kind preemption. Old impact
+arithmetic remains tested but is not the amount trigger gate. Trigger4/Monitor6
+are coordinated, with additive nullable persistence and public receive-vs-ready
+lead fields. No event-time RPC, new external subscription or Program change.
+ADR-094 and shred-large-trade-intents.md describe the precise support boundary.
+
+Offline production decoder replay of original6: only Burst3's fee-free Jupiter
+route is attributable now; Burst1/4 have nonzero platform fees,2/5/6 custom ABIs
+remain unknown (Burst2 execution contains multiple AMM Swaps). No historical
+cohort/valuation/activation proof follows from extraction. Current router IDL
+comes from public on-chain Anchor metadata at468439910; it is not executable
+identity evidence. Existing Pump/Meteora/Executor pins are unchanged.
+
+Final full workspace536passed/0failed;3external Surfpool scenarios explicitly
+ignored/not run. Monitor4000-attempt pressure regression completed. Includes the
+v1 Jupiter→actual loopback Entry/state workers→sealed prior nominal valuation
+with no event RPC, and both reasons through Feed/wallet/Burst/build/simulation.
+Strict workspace/all-target Clippy,fmt/diff,IDL hashes and all3locked/offline
+Release builds passed. Rust/Cargo1.89.0 remain project-selected;no SDK/dependency/
+toolchain change. After real windows only one test file was extended;production
+source and all3Release hashes are identical to both measured runs. See each
+final-verification.json. Initial socket denial/stale impact-counter assertions
+were explicitly fixed/retested,not counted as passing evidence.
+
+Partial Shadow at `shred-amount-shadow-10m-20261112T075149Z-1f6d65` was stopped
+by the agent after145.1effective seconds to correct an observability gap: ordinary
+below-threshold known values were not entering amount/executed correlation. Its
+artifacts remain, and it is NOT a completed600s acceptance. No trigger threshold
+or strategy guard was changed. Correlation now journals every qualified positive
+nominal observation independently from amount admission. A new regression proves
+this does not activate work or suppress Shadow executed fallback; Searcher binary
+20tests, strict Clippy, fmt/diff and all3Release rebuild passed afterward.
+
+Corrected Shadow completed16:05:10.670–16:15:11.072Asia/Shanghai,600.4s:
+`/root/mev/arb-runtime/runs/shred-amount-shadow-10m-20261112T080301Z-7e91f2`.
+121/121source-ready samples,READY19–61,strict prior/version proof for all11674
+positive nominal observations.276successful-execution correspondences,11398
+explicitly known target failures,0unmatched in this positive-valued cohort;
+parser/state-miss cohorts remain separately Unknown.7above-threshold observations,
+all7matched successful execution. Seven bounded post-window readonly getTransaction
+calls verify these7are direct Legacy transactions,not v1/router samples. No
+historical state replay. Entry receipt leadP50/P95130.529/249.105ms;nominal-ready
+lead129.452/248.698ms;receipt-through-valuation0.724/1.730ms (276matched samples).
+Declared input is a nominal budget;Token marks are not realized-output forecasts.
+
+Separate600.001s periodic lane window:23510batches/740265traversedtx,
+242793v1,103633intents/77routed,11968valued/7amount-pass,485state misses,
+0decode/0post-cohort valuation rejects. Exact effective-window16intentdrops;
+no observed raw-full/429/frame/disconnect;47309diagnostictry-lockmisses mean
+lossy trace evidence.707background baselines/173minimum-slot failures,696ALTjobs
+allok,eventRPCfallback0. Searcherpeak170.24MiB/mean18.20%onecore,Monitor11.53MiB,
+proxy867.08MiB;not a controlled comparative benchmark. DBquick_checkok,source/
+all3binary hashes match,ownedSearcher/Monitor stopped;manualproxy retained.
+
+Early production-client no-send completed16:21:38.842–16:31:39.142Asia/Shanghai,
+600.3s,121/121source-ready samples,READY15–60:
+`/root/mev/arb-runtime/runs/shred-amount-early-sim-10m-20261112T081929Z-979e4f`.
+3794positive nominal observations:131success counterparts/3663known target
+failures/0unmatched in that cohort.13amount-pass:10success counterparts/3failed.
+12published/12received Triggers (8amount/4executed movement),1actual amount Burst,
+4built/4simulated,ALL4QuoteIncomplete;249context-wait skips,then protected
+execution-context-failure end. This proves no-send chain closure,NOT complete
+quotes or profitability.11clientwallet-readiness rejects remain;do not infer all
+are newly missing ATAs. Wallet68READY/80catalog,519queries/0RPCerrors/0mutations;
+15946capacity-deferred retries are not distinct targets or RPC calls.
+Exact39intentdrops;no observedraw-full/429/frame/disconnect. Background889baselines/
+159minimum-slotfailures,590ALTjobs allok,eventRPCfallback0. Receipt-through-value
+P50/P950.720/1.596ms;ready-lead13.814/29.584ms (131matched,129positive). This
+window's source receipt lead differs from Shadow;not an extra serial-RPC proof.
+
+Full report and exact sample/timeline/limitations:
+[shred-large-trade-acceptance-2026-11-12.md](shred-large-trade-acceptance-2026-11-12.md).
+Actual activated target is direct Legacy,not real v1/CPI. Whole source/binary
+closure hashes and database checks passed;clientexit0,all owned3processes stopped,
+manualproxy retained. No realbroadcast/ACK/accountoperation/Programchange or
+commit/push. Complete quote/fill,real v1/CPI activation,all fault/recovery coverage,
+ALTindependent hit rate and complete per-Entry stage traces remain unverified.
+
+This task authorized the completed offline/Shadow/no-send stages only. Any real
+Smoke requires a new exact sending/account/fund boundary authorization.
+
 ## Solana message-v1 Shred business adapter — 2026-11-12 (implemented; real major gate OPEN)
 
 User authorized extending the existing direct single-Swap prediction subset to

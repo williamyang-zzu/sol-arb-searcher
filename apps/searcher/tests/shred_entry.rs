@@ -222,7 +222,7 @@ fn duplicate_swap_aggregator_and_bad_instruction_index_fall_back() {
     message.instructions.pop();
     message.instructions[0].program_id_index = 254;
     assert!(transaction::extract(&tx, &keys).is_err());
-    assert!(!transaction::is_direct_target(&tx));
+    assert!(!transaction::is_entry_target(&tx));
 }
 
 #[test]
@@ -319,6 +319,7 @@ fn pricing_fixture() -> (
     let mut mint = vec![0; 82];
     mint[45] = 1;
     mint[36..44].copy_from_slice(&1_000_000_000_u64.to_le_bytes());
+    bank.insert(keys[4], (token::legacy_program_id(), mint.clone()));
     bank.insert(keys[3], (token::legacy_program_id(), mint));
     for (key, mint) in [(keys[7], keys[3]), (keys[8], keys[4])] {
         let mut vault = vec![0; 165];
@@ -361,6 +362,76 @@ fn pricing_fixture() -> (
         },
         bank,
     )
+}
+
+/// The same controlled pool/cohort under a schema-pinned Jupiter V4 sell forwarding shape.
+/// This is a generated fixture, not an execution replay of a historical target.
+fn routed_pricing_transaction(direct: &VersionedTransaction) -> VersionedTransaction {
+    use arb_protocol_adapters::{router, token};
+    use solana_instruction::{AccountMeta, Instruction};
+    let keys = transaction::resolve_keys(direct, 100, &[]).unwrap();
+    let source = direct.message.instructions()[0]
+        .accounts
+        .iter()
+        .map(|i| keys[usize::from(*i)])
+        .collect::<Vec<_>>();
+    let mut a = vec![Address::new([200; 32]); 31];
+    for (index, value) in [
+        (0, source[1]),
+        (1, source[5]),
+        (2, source[6]),
+        (3, source[3]),
+        (4, source[4]),
+        (5, token::legacy_program_id()),
+        (6, token::legacy_program_id()),
+        (7, router::program_id()),
+        (
+            8,
+            "D8cy77BBepLMngZx6ZukaTff5hCt1HrWyKk3Hnd9oitf"
+                .parse()
+                .unwrap(),
+        ),
+        (9, router::program_id()),
+        (11, pump::program_id()),
+        (12, source[0]),
+        (13, source[1]),
+        (14, source[2]),
+        (15, source[3]),
+        (16, source[4]),
+        (17, source[5]),
+        (18, source[6]),
+        (19, source[7]),
+        (20, source[8]),
+        (21, token::legacy_program_id()),
+        (22, token::legacy_program_id()),
+        (28, pump::program_id()),
+    ] {
+        a[index] = value;
+    }
+    let mut data = router::ROUTE_V2.to_vec();
+    data.extend_from_slice(&100_000_000_u64.to_le_bytes());
+    data.extend_from_slice(&1_u64.to_le_bytes());
+    data.extend_from_slice(&0_u16.to_le_bytes());
+    data.extend_from_slice(&0_u16.to_le_bytes());
+    data.extend_from_slice(&0_u16.to_le_bytes());
+    data.extend_from_slice(&1_u32.to_le_bytes());
+    data.extend_from_slice(&[194, 0]);
+    data.extend_from_slice(&10_000_u16.to_le_bytes());
+    data.extend_from_slice(&[0, 1]);
+    let payer = Pubkey::new_from_array(a[0].to_bytes());
+    let ix = Instruction {
+        program_id: Pubkey::new_from_array(router::program_id().to_bytes()),
+        accounts: a
+            .iter()
+            .enumerate()
+            .map(|(i, k)| AccountMeta::new(Pubkey::new_from_array(k.to_bytes()), i == 0))
+            .collect(),
+        data,
+    };
+    VersionedTransaction {
+        signatures: direct.signatures.clone(),
+        message: VersionedMessage::Legacy(Message::new(&[ix], Some(&payer))),
+    }
 }
 
 async fn request(socket: &mut tokio::net::TcpStream) -> serde_json::Value {
@@ -448,8 +519,17 @@ async fn v1_loopback_prediction_uses_prior_history_without_event_rpc() {
     history_prediction(true).await;
 }
 
-#[allow(clippy::too_many_lines)] // End-to-end coherent account plane and Entry worker acceptance.
 async fn history_prediction(use_v1: bool) {
+    history_prediction_kind(use_v1, false).await;
+}
+
+#[tokio::test]
+async fn v1_router_loopback_uses_sealed_nominal_state_without_event_rpc() {
+    history_prediction_kind(true, true).await;
+}
+
+#[allow(clippy::too_many_lines)] // End-to-end coherent account plane and Entry worker acceptance.
+async fn history_prediction_kind(use_v1: bool, routed: bool) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use sol_arb_searcher::{
         config::SnapshotRpcMode,
@@ -471,7 +551,10 @@ async fn history_prediction(use_v1: bool) {
     };
     use tokio::io::AsyncWriteExt;
     use yellowstone_grpc_proto::geyser::geyser_server::GeyserServer;
-    let (tx, bank) = pricing_fixture();
+    let (mut tx, bank) = pricing_fixture();
+    if routed {
+        tx = routed_pricing_transaction(&tx);
+    }
     let tx_keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
     let (_, intent) = transaction::extract(&tx, &tx_keys).unwrap();
     let deps = intent.dependencies();
@@ -530,6 +613,7 @@ async fn history_prediction(use_v1: bool) {
     )
     .unwrap();
     let config = ShredConfig {
+        minimum_trade_quote_lamports: if use_v1 { 100_000_001 } else { 100_000_000 },
         diagnostics_enabled: true,
         mode: SignalMode::Early,
         entry_url: Some(entry_url),
@@ -634,7 +718,8 @@ async fn history_prediction(use_v1: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(epoch, 7);
-    assert!(signal.price_move_bps > 1000);
+    assert_eq!(signal.price_move_bps, None);
+    assert!(signal.reason.is_large_trade());
     assert!(matches!(
         signal.evidence,
         arb_contracts::TriggerEvidence::Predicted { state_slot: 99, .. }
@@ -651,7 +736,15 @@ async fn history_prediction(use_v1: bool) {
             .await
             .is_err()
     );
-    assert_eq!(handle.stats.snapshot().predicted_material, 1);
+    let counts = handle.stats.snapshot();
+    assert_eq!(
+        counts.predicted_material, 0,
+        "amount observations are not price-impact predictions"
+    );
+    let amount = counts.large_trade.unwrap();
+    assert_eq!(amount.valued, 1);
+    assert_eq!(amount.amount_pass, u64::from(!use_v1));
+    assert_eq!(amount.below_threshold, u64::from(use_v1));
     peer.disconnect.notify_one();
     tokio::time::timeout(Duration::from_secs(2), async {
         while warm
@@ -923,6 +1016,7 @@ async fn cold_alt_repair_serves_a_new_signature_but_never_retries_the_original()
     .unwrap();
     let mut handle = spawn(
         ShredConfig {
+            minimum_trade_quote_lamports: 5_000_000_000,
             mode: SignalMode::Shadow,
             diagnostics_enabled: true,
             entry_url: Some(entry_url),
@@ -1112,4 +1206,71 @@ fn v1_meteora_both_direct_exact_in_variants_preserve_canonical_direction() {
             assert_eq!(intent.dependencies(), v1_intent.dependencies());
         }
     }
+}
+
+#[test]
+fn routed_amount_intents_survive_legacy_v0_v1_and_reject_second_swap() {
+    use arb_protocol_adapters::{large_trade::TargetIntent, router};
+    use solana_instruction::{AccountMeta, Instruction};
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/jupiter-route-v2.json"
+    ))
+    .unwrap();
+    let row = &vectors["rows"][1];
+    let keys: Vec<Pubkey> = row["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().parse().unwrap())
+        .collect();
+    let ix = Instruction {
+        program_id: Pubkey::new_from_array(router::program_id().to_bytes()),
+        accounts: keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| AccountMeta::new(*k, i == 0))
+            .collect(),
+        data: row["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| u8::try_from(b.as_u64().unwrap()).unwrap())
+            .collect(),
+    };
+    let legacy = VersionedTransaction {
+        signatures: vec![Signature::from([12; 64])],
+        message: VersionedMessage::Legacy(Message::new(&[ix], Some(&keys[0]))),
+    };
+    let VersionedMessage::Legacy(m) = &legacy.message else {
+        unreachable!()
+    };
+    let v0 = VersionedTransaction {
+        signatures: legacy.signatures.clone(),
+        message: VersionedMessage::V0(v0::Message {
+            header: m.header,
+            account_keys: m.account_keys.clone(),
+            recent_blockhash: m.recent_blockhash,
+            instructions: m.instructions.clone(),
+            address_table_lookups: vec![],
+        }),
+    };
+    for batch in [
+        wire::fixture_batch(&[legacy.clone(), v0]),
+        v1_batch(&legacy, |_| {}),
+    ] {
+        for tx in wire::decode_batch(&batch).unwrap().transactions {
+            assert!(transaction::is_entry_target(&tx));
+            let resolved = transaction::resolve_keys(&tx, 468_183_816, &[]).unwrap();
+            let (_, intent) = transaction::extract(&tx, &resolved).unwrap();
+            assert!(matches!(intent, TargetIntent::Routed(_)));
+            assert_eq!(intent.pool(), Address::new(keys[12].to_bytes()));
+        }
+    }
+    let mut duplicate = legacy;
+    let VersionedMessage::Legacy(m) = &mut duplicate.message else {
+        unreachable!()
+    };
+    m.instructions.push(m.instructions[0].clone());
+    let resolved = transaction::resolve_keys(&duplicate, 468_183_816, &[]).unwrap();
+    assert!(transaction::extract(&duplicate, &resolved).is_err());
 }

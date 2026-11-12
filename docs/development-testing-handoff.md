@@ -45,10 +45,11 @@ Optional Entry work (2026-10-25) is tracked in `work-status.md` and
 `SEARCHER_INGESTION_TRANSPORT`: the latter remains Yellowstone in every supported
 production mode. Default `yellowstone` retains the executed path below;
 `shred-shadow` compares without predicted activation; opt-in `shred-early` adds
-explicitly predicted single-swap signals. Unsupported/cold cases retain executed
-fallback. This is not a cross-pool profit engine and never replaces Program
-quotes. Trigger schema v3 requires coordinated Searcher/Executor upgrades;
-Monitor schema v5 adds prediction/correlation/counter records and SQLite columns.
+typed nominal large-trade intents, including the bounded known-router subset
+(ADR-094). Unsupported/cold cases retain executed movement fallback. This is not a cross-pool profit engine and never replaces Program
+quotes. Trigger schema v4 requires coordinated Searcher/Executor upgrades;
+Monitor schema v6 adds typed reason/valuation/correlation fields with nullable
+historical evidence. See `shred-large-trade-intents.md` for the current boundary.
 Old binaries must not be mixed. Real provider acceptance remains OPEN until the
 remote gates in `shred-integration.md` are explicitly completed.
 

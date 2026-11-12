@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::{CandidateUpdate, ContractError, ExecutionProfileId};
 
-pub const CURRENT_TRIGGER_SCHEMA_VERSION: u16 = 3;
+pub const CURRENT_TRIGGER_SCHEMA_VERSION: u16 = 4;
 
 /// Evidence origin, independent of the eventual on-chain transaction envelope.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -26,6 +26,47 @@ impl TriggerEvidence {
     #[must_use]
     pub const fn is_predicted(self) -> bool {
         matches!(self, Self::Predicted { .. })
+    }
+}
+
+/// Admission semantics; an Entry intent is not an executed swap or a profit quote.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TriggerReason {
+    #[default]
+    PriceMovement,
+    LargeTradeIntent {
+        valuation: TradeValuation,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TradeValuation {
+    DeclaredWsolInput,
+    LocalTokenInput,
+    LocalTokenOutput,
+}
+
+impl TriggerReason {
+    #[must_use]
+    pub const fn is_large_trade(self) -> bool {
+        matches!(self, Self::LargeTradeIntent { .. })
+    }
+
+    /// Total ordering for pending work; never compare SOL amounts with bps.
+    #[must_use]
+    pub const fn priority(self, quote_lamports: u64, movement: Option<u32>) -> (u8, u64) {
+        match self {
+            Self::LargeTradeIntent { .. } => (1, quote_lamports),
+            Self::PriceMovement => (
+                0,
+                match movement {
+                    Some(v) => v as u64,
+                    None => 0,
+                },
+            ),
+        }
     }
 }
 
@@ -71,6 +112,7 @@ pub struct ObservedRouteTelemetry {
 /// attempt identity, submission nonce, message, and signature.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionTrigger {
+    pub reason: TriggerReason,
     pub evidence: TriggerEvidence,
     pub trigger_id: TriggerId,
     pub execution_profile_id: ExecutionProfileId,
@@ -79,7 +121,7 @@ pub struct ExecutionTrigger {
     pub observed_at_unix_ms: u64,
     pub trigger_signature: String,
     pub trigger_trade_quote_lamports: u64,
-    pub trigger_price_move_bps: u32,
+    pub trigger_price_move_bps: Option<u32>,
     pub observed_route: Option<ObservedRouteTelemetry>,
     pub valid_until_slot: u64,
     pub candidate: CandidateUpdate,
@@ -113,7 +155,14 @@ impl ExecutionTrigger {
         }
         if self.trigger_signature.is_empty()
             || self.trigger_trade_quote_lamports == 0
-            || self.trigger_price_move_bps == 0
+            || match self.reason {
+                TriggerReason::PriceMovement => self.trigger_price_move_bps.is_none_or(|v| v == 0),
+                TriggerReason::LargeTradeIntent { .. } => {
+                    !self.evidence.is_predicted()
+                        || self.trigger_price_move_bps.is_some()
+                        || self.observed_route.is_some()
+                }
+            }
             || self
                 .observed_route
                 .is_some_and(|route| route.observed_gap_bps < route.required_gap_bps)
@@ -196,6 +245,7 @@ mod tests {
             meteora_pool: Address::new([3; 32]),
         };
         ExecutionTrigger {
+            reason: crate::TriggerReason::PriceMovement,
             evidence: TriggerEvidence::Executed,
             trigger_id: TriggerId([9; 32]),
             execution_profile_id: ExecutionProfileId(7),
@@ -204,7 +254,7 @@ mod tests {
             observed_at_unix_ms: 10,
             trigger_signature: "signature".to_owned(),
             trigger_trade_quote_lamports: 50_000_000,
-            trigger_price_move_bps: 700,
+            trigger_price_move_bps: Some(700),
             observed_route: None,
             valid_until_slot: 105,
             candidate: CandidateUpdate {
@@ -310,10 +360,36 @@ mod tests {
     #[test]
     fn rejects_zero_material_price_move() {
         let mut value = trigger();
-        value.trigger_price_move_bps = 0;
+        value.trigger_price_move_bps = Some(0);
         assert_eq!(
             value.validate(104),
             Err(TriggerContractError::InvalidTelemetry)
         );
+    }
+    #[test]
+    fn large_intent_has_typed_amount_evidence_and_no_fake_movement() {
+        let mut value = trigger();
+        value.reason = TriggerReason::LargeTradeIntent {
+            valuation: TradeValuation::LocalTokenInput,
+        };
+        value.evidence = TriggerEvidence::Predicted {
+            state_slot: 99,
+            state_version: 1,
+            instruction_index: 2,
+        };
+        value.trigger_price_move_bps = None;
+        assert!(value.validate(100).is_ok());
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ExecutionTrigger>(&bytes).unwrap(),
+            value
+        );
+        value.trigger_price_move_bps = Some(1);
+        assert!(value.validate(100).is_err());
+        value.trigger_price_move_bps = None;
+        value.evidence = TriggerEvidence::Executed;
+        assert!(value.validate(100).is_err());
+        value.reason = TriggerReason::PriceMovement;
+        assert!(value.validate(100).is_err());
     }
 }

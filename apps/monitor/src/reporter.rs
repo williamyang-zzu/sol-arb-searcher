@@ -46,9 +46,17 @@ pub fn summary(path: &Path, since_ms: u64) -> Result<()> {
 
 pub fn material_events(path: &Path, since_ms: u64, limit: usize) -> Result<()> {
     let connection = Connection::open(path).context("failed to open Monitor database")?;
-    let mut events = connection.prepare(
-        "SELECT observed_at_ms, trigger_id, target_mint, trigger_venue, trigger_pool, trigger_slot, trigger_trade_side, trigger_trade_quote_lamports, trigger_price_move_bps, stage, trigger_evidence, shred_lead_ms, executed_price_move_bps FROM events WHERE observed_at_ms >= ?1 AND stage IN ('material-event-detected','shred-predicted','shred-confirmed','shred-target-failed') ORDER BY observed_at_ms DESC, id DESC LIMIT ?2",
-    )?;
+    // Read-only reporting must also work against archived pre-v6 databases.
+    let has_reason = connection
+        .prepare("PRAGMA table_info(events)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == "trigger_reason");
+    let reason_column = if has_reason { "trigger_reason" } else { "NULL" };
+    let mut events = connection.prepare(&format!(
+        "SELECT observed_at_ms, trigger_id, target_mint, trigger_venue, trigger_pool, trigger_slot, trigger_trade_side, trigger_trade_quote_lamports, trigger_price_move_bps, stage, trigger_evidence, shred_lead_ms, executed_price_move_bps, {reason_column} FROM events WHERE observed_at_ms >= ?1 AND stage IN ('material-event-detected','shred-predicted','shred-confirmed','shred-target-failed') ORDER BY observed_at_ms DESC, id DESC LIMIT ?2"
+    ))?;
     let mut routes = connection.prepare(
         "SELECT stage, COALESCE(pump_pool,''), COALESCE(meteora_pool,''), COALESCE(route_rejection_reason,'') FROM events WHERE trigger_id = ?1 AND stage IN ('cross-venue-route-rejected','cross-venue-route-selected') ORDER BY observed_at_ms, id",
     )?;
@@ -62,11 +70,12 @@ pub fn material_events(path: &Path, since_ms: u64, limit: usize) -> Result<()> {
             row.get::<_, u64>(5)?,
             row.get::<_, String>(6)?,
             row.get::<_, u64>(7)?,
-            row.get::<_, u32>(8)?,
+            row.get::<_, Option<u32>>(8)?,
             row.get::<_, String>(9)?,
             row.get::<_, Option<String>>(10)?,
             row.get::<_, Option<i64>>(11)?,
             row.get::<_, Option<u32>>(12)?,
+            row.get::<_, Option<String>>(13)?,
         ))
     })?;
     for row in rows {
@@ -84,9 +93,10 @@ pub fn material_events(path: &Path, since_ms: u64, limit: usize) -> Result<()> {
             evidence,
             lead,
             executed_movement,
+            reason,
         ) = row?;
         println!(
-            "material_event observed_at_ms={observed} trigger_id={trigger_id} target_mint={target} trigger_venue={venue} trigger_pool={trigger_pool} trigger_slot={slot} side={side} quote_lamports={quote} price_move_bps={price_move} stage={stage} evidence={evidence:?} shred_lead_ms={lead:?} executed_price_move_bps={executed_movement:?}"
+            "material_event observed_at_ms={observed} trigger_id={trigger_id} target_mint={target} trigger_venue={venue} trigger_pool={trigger_pool} trigger_slot={slot} side={side} quote_lamports={quote} price_move_bps={price_move:?} reason={reason:?} stage={stage} evidence={evidence:?} shred_lead_ms={lead:?} executed_price_move_bps={executed_movement:?}"
         );
         let route_rows = routes.query_map(params![&trigger_id], |row| {
             Ok((
@@ -142,7 +152,7 @@ pub fn attempts(path: &Path, since_ms: u64, successful_only: bool) -> Result<()>
 pub fn bursts(path: &Path, since_ms: u64) -> Result<()> {
     let connection = Connection::open(path).context("failed to open Monitor database")?;
     let mut statement = connection.prepare(
-        "SELECT trigger_id,COALESCE(target_mint,''),COALESCE(pump_pool,''),COALESCE(meteora_pool,''),COALESCE(trigger_venue,''),COALESCE(trigger_trade_quote_lamports,0),COALESCE(trigger_price_move_bps,0),COALESCE(started_at_ms,0),COALESCE(ended_at_ms,0),COALESCE(end_reason,''),scheduled_count,submitted_count,landed_success_count,no_profit_reject_count,other_failure_count,realized_gross_wsol_lamports,realized_net_wsol_lamports FROM bursts WHERE last_observed_at_ms >= ?1 ORDER BY last_observed_at_ms DESC LIMIT 500",
+        "SELECT trigger_id,COALESCE(target_mint,''),COALESCE(pump_pool,''),COALESCE(meteora_pool,''),COALESCE(trigger_venue,''),trigger_trade_quote_lamports,trigger_price_move_bps,COALESCE(started_at_ms,0),COALESCE(ended_at_ms,0),COALESCE(end_reason,''),scheduled_count,submitted_count,landed_success_count,no_profit_reject_count,other_failure_count,realized_gross_wsol_lamports,realized_net_wsol_lamports FROM bursts WHERE last_observed_at_ms >= ?1 ORDER BY last_observed_at_ms DESC LIMIT 500",
     )?;
     let rows = statement.query_map(params![to_i64(since_ms)?], |row| {
         Ok((
@@ -151,8 +161,8 @@ pub fn bursts(path: &Path, since_ms: u64) -> Result<()> {
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
-            row.get::<_, u64>(5)?,
-            row.get::<_, u32>(6)?,
+            row.get::<_, Option<u64>>(5)?,
+            row.get::<_, Option<u32>>(6)?,
             row.get::<_, u64>(7)?,
             row.get::<_, u64>(8)?,
             row.get::<_, String>(9)?,
@@ -186,7 +196,7 @@ pub fn bursts(path: &Path, since_ms: u64) -> Result<()> {
             net,
         ) = row?;
         println!(
-            "burst={trigger_id} mint={mint} pump_pool={pump} meteora_pool={meteora} trigger_venue={venue} trigger_quote_lamports={amount} trigger_move_bps={move_bps} started_at_ms={started} ended_at_ms={ended} end_reason={reason} scheduled={scheduled} submitted={submitted} landed_success={landed} no_profit_rejects={no_profit} other_failures={other_failure} gross_wsol_delta_lamports={gross} net_after_tx_fee_lamports={net}"
+            "burst={trigger_id} mint={mint} pump_pool={pump} meteora_pool={meteora} trigger_venue={venue} trigger_quote_lamports={amount:?} trigger_move_bps={move_bps:?} started_at_ms={started} ended_at_ms={ended} end_reason={reason} scheduled={scheduled} submitted={submitted} landed_success={landed} no_profit_rejects={no_profit} other_failures={other_failure} gross_wsol_delta_lamports={gross} net_after_tx_fee_lamports={net}"
         );
         let (paid_tip,net_all):(u64,i64)=connection.query_row(
             "SELECT realized_paid_tip_lamports,realized_net_all_fees_lamports FROM bursts WHERE trigger_id=?1",
@@ -292,6 +302,12 @@ mod tests {
             .unwrap();
         drop(connection);
         material_events(&path, 0, 5).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("ALTER TABLE events DROP COLUMN trigger_reason")
+            .unwrap();
+        drop(connection);
+        material_events(&path, 0, 5).unwrap(); // Pre-v6 archive: reason remains Unknown, no migration write.
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));

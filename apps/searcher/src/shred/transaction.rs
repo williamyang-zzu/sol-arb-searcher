@@ -1,11 +1,12 @@
-//! Versioned-message resolution and conservative direct-swap extraction.
+//! Versioned-message resolution and conservative direct/known-router intent extraction.
 use super::{diagnostics::Diagnostics, view::TransactionView};
 use crate::rpc::RpcReconciler;
 use arb_contracts::Address;
 use arb_protocol_adapters::AccountSnapshot;
 use arb_protocol_adapters::{
     impact::{ImpactError, SwapIntent},
-    meteora, pump,
+    large_trade::TargetIntent,
+    meteora, pump, router,
 };
 use std::{
     collections::BTreeMap,
@@ -129,13 +130,15 @@ impl LookupCache {
 /// Cheap prefilter before any lookup RPC. Unknown CPI/program attribution stays
 /// on the executed path instead of causing whole-chain ALT hydration.
 #[must_use]
-pub fn is_direct_target(transaction: &impl TransactionView) -> bool {
+pub fn is_entry_target(transaction: &impl TransactionView) -> bool {
     transaction.instructions().iter().any(|ix| {
         transaction
             .keys()
             .get(usize::from(ix.program_id_index))
             .is_some_and(|p| {
-                p.to_bytes() == pump::program_id().to_bytes()
+                (p.to_bytes() == router::program_id().to_bytes()
+                    && router::is_supported_plan(&ix.data))
+                    || p.to_bytes() == pump::program_id().to_bytes()
                     || p.to_bytes() == meteora::program_id().to_bytes()
             })
     })
@@ -204,21 +207,24 @@ pub fn resolve_keys(
     Ok(keys)
 }
 
-/// Prediction admits exactly one direct protocol swap across supported message versions. Aggregator/CPI and multi-swap
-/// transactions fall back to the executed decoder; no signature-wide guessing.
+/// Admit exactly one direct Swap or one schema-pinned single-hop router instruction.
+/// Arbitrary CPI, multi-hop and multi-Swap calls remain unsupported; no signature-wide guessing.
 /// # Errors
 /// Rejects unknown programs, duplicate swaps, malformed indexes and state mutations.
 pub fn extract(
     transaction: &impl TransactionView,
     keys: &[Address],
-) -> Result<(u32, SwapIntent), ImpactError> {
+) -> Result<(u32, TargetIntent), ImpactError> {
     transaction.validate()?;
     let mut found = None;
     for (index, ix) in transaction.instructions().iter().enumerate() {
         let program = *keys
             .get(usize::from(ix.program_id_index))
             .ok_or(ImpactError::Unsupported)?;
-        if program == pump::program_id() || program == meteora::program_id() {
+        if program == pump::program_id()
+            || program == meteora::program_id()
+            || program == router::program_id()
+        {
             if found.is_some() {
                 return Err(ImpactError::Unsupported);
             }
@@ -233,14 +239,21 @@ pub fn extract(
                 .collect::<Result<Vec<_>, _>>()?;
             found = Some((
                 u32::try_from(index).map_err(|_| ImpactError::Unsupported)?,
-                SwapIntent::decode(program, accounts, &ix.data)?,
+                if program == router::program_id() {
+                    TargetIntent::Routed(Box::new(router::decode(program, &accounts, &ix.data)?))
+                } else {
+                    TargetIntent::Direct(SwapIntent::decode(program, accounts, &ix.data)?)
+                },
             ));
         } else if !benign_program(program) {
             return Err(ImpactError::Unsupported);
         }
     }
     let result = found.ok_or(ImpactError::Unsupported)?;
-    let dependencies = result.1.dependencies();
+    let dependencies = match &result.1 {
+        TargetIntent::Direct(v) => v.dependencies(),
+        TargetIntent::Routed(_) => result.1.dependencies(),
+    };
     // Auxiliary instructions must not mutate protocol pricing dependencies.
     // User funding/ATA setup can exist, but their success is not proven here.
     for (index, ix) in transaction.instructions().iter().enumerate() {

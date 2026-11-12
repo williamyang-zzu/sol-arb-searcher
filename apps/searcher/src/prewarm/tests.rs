@@ -1450,6 +1450,10 @@ fn ordinary_pricing_seeds_and_intent_hints_do_not_remove_each_others_dependencie
         .prediction_keys
         .clone();
     assert!(initial.contains(&a(140)) && initial.contains(&a(141)));
+    assert!(
+        initial.contains(&meteora::bin_array_address(a(3), 0)),
+        "active mark-price Bin must survive dynamic Entry hint replacement"
+    );
     // A Pump Entry previously replaced the shared seed and removed DLMM mints.
     h.hint_prediction(req.scope.pump_pool(), &[req.scope.pump_pool(), a(150)]);
     assert!(initial.is_subset(&h.state.read().unwrap().recipes[&req.scope].prediction_keys));

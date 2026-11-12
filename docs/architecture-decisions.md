@@ -2598,3 +2598,67 @@ prediction-activation acceptance limitation or authorize another live run.
   bounded real Shadow version coverage/parity/resource observation. Neither
   generated acceptance nor a historical profitable fallback closes the real
   predicted-major→Trigger→client gate or grants live-send permission.
+
+## ADR-094: Typed Entry amount intents with bounded known-router attribution
+
+Date:2026-11-12. Status:accepted implementation scope; verification status is in
+work-status.md. Operator reviewed the plan and explicitly accepted local nominal
+Token valuation, executed movement fallback, same-event known-below suppression
+in Early, and no amount/cross-kind preemption.
+
+Entry admission now measures a declared/locally valued nominal trade, rather than
+requiring a complete impact estimate. This does not establish target success,
+full fill, realized output or arbitrage profitability. Yellowstone-only retains
+its existing successful-event movement behavior. Shadow observes Entry amounts
+without activating them or changing executed admission. Early can activate a
+qualified Entry amount intent; unsupported/cold evidence retains the old executed
+movement fallback. A qualified below-threshold decision already processed before
+execution blocks that exact signature+pool+slot fallback in Early only. Never
+retroactively cancel an executed admission or blacklist a token. The bounded
+negative ledger retires ambiguous old slots under capacity overflow, fails closed
+for those slots and clears with the source epoch; later independent events remain
+eligible. Eviction is observable, not a fabricated negative valuation.
+
+Keep reason independent of evidence: PriceMovement has positive measured bps;
+LargeTradeIntent has an explicit valuation basis and no price-movement value.
+Use checked integer lamports, inclusive comparison and conservative floor for
+local Token mark valuations. Exact-base output is valued as output quantity;
+maximum spend/minimum output are not actual inputs. State, mint/vault relations,
+Token extension, strictly-prior slot, pre-ingress acquisition, epoch and age
+checks remain mandatory. Pool-state compatibility is not expanded by observing
+a newer router instruction.
+
+The same existing full-account stream maintains minimal valuation cohorts.
+Pump seeds need pool/mints/vaults, not a full target fee/quote cohort. DLMM Token
+inputs additionally read just the active price Bin from the identical sealed
+version, without a fill traversal. A missing price key can hint background repair
+for later events, never rescue the current event with RPC/newer state. Our own
+execution route still undergoes all existing structural/liquidity/Bin checks.
+A qualified Entry enqueue requests bounded local preparation immediately instead
+of waiting for the periodic scan tick; source/readiness checks still gate it.
+
+Router acceptance is format-specific, not Program allowlisting. Pin the public
+on-chain Jupiter IDL and official dex-interface schema together with the adapter.
+Initially admit only proven/supported single-hop, unsplit exact-input route_v2
+shapes with attributable fees and account relationships. Unknown enums, ledger,
+ExactOut, multi-hop/multi-Swap, unaccounted platform fees and custom programs stay
+unsupported. Pump V4 router forwarding only supplies nominal input/identity;
+it does not enable direct Pump instruction-v2 decoding or impact simulation.
+The on-chain IDL pin proves schema identity, not a deployed executable hash.
+
+Trigger schema4 rejects mixed peers; upgrade Searcher and Executor together.
+Monitor schema6 adds nullable reason/amount/receive-vs-ready lead fields, keeps
+historical unknowns null and migrates SQLite additively. Existing predicted stage
+labels describe pre-execution evidence; reason distinguishes amount from impact.
+Amount pending work compares nominal amounts, movement work retains its bps rule;
+use a total kind ordering for mixed pending work. Amount and mixed-kind work do
+not preempt Active; old movement-to-movement preemption and same-token context
+refresh deadlines remain unchanged. One Active/one Pending, cross-source dedup,
+known-target-failure unsent cancellation, wallet readiness and send protections
+remain intact. No Program/ABI, transaction construction, fees, spending budget,
+Sender, concurrency or dependency/toolchain change follows from this ADR.
+
+Verify parser/valuation/schema/dedup/scheduler plus old Yellowstone regressions,
+then bounded real Shadow and an independently no-send/no-ATA client observation.
+Historical routed captures do not supply prior account state or positive live
+activation evidence. Any real Smoke requires separate exact authorization.

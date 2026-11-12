@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sol_arb_searcher::shred::{
-    transaction::{extract, is_direct_target, resolve_keys},
+    transaction::{extract, is_entry_target, resolve_keys},
     view::{EntryTransaction, TransactionView},
     wire::{decode_batch, MAX_ENTRY_BYTES},
 };
@@ -28,8 +28,8 @@ fn inspect(path: &Path) -> Result<Value> {
         };
         let outcome = if tx.validate().is_err() {
             "invalid"
-        } else if !is_direct_target(tx) {
-            "not-direct-target"
+        } else if !is_entry_target(tx) {
+            "no-supported-target-program"
         } else {
             match resolve_keys(tx, 0, &[]).and_then(|keys| extract(tx, &keys)) {
                 Ok(_) => "supported-intent",

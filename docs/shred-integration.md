@@ -1,5 +1,14 @@
 # Optional Entry-derived signals
 
+Current Entry admission update: [typed large-trade intents](shred-large-trade-intents.md)
+(ADR-094). [2026-11-12 acceptance](shred-large-trade-acceptance-2026-11-12.md)
+records real Shadow and one amount-origin no-send Burst; all4simulations were
+QuoteIncomplete, so complete quote/fill and real v1/CPI activation remain open. It replaces the Entry movement
+threshold with nominal amount admission and adds bounded known-router attribution.
+Yellowstone-only movement behavior and unknown executed fallback remain. Trigger
+v4/Monitor v6 require coordinated binaries; older sections below describe the
+retained impact diagnostics/history and must not override this newer admission.
+
 Status: local regressions and pinned native wire repair accepted (2026-11-09);
 ordinary supported estimate comparisons and a real full-account reconnect observed
 (2026-11-11). One real major prediction/execution pair observed in the completed

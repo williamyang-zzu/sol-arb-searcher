@@ -505,3 +505,57 @@ fn impact_diagnostics_preserve_errors_and_identify_missing_or_invalid_state() {
     assert_eq!(failure.stage, ImpactStage::PumpBaseVault);
     assert_eq!(failure.error, ImpactError::State);
 }
+
+#[test]
+fn nominal_amount_uses_local_price_without_full_fill_or_fee_quote() {
+    use crate::large_trade::TargetIntent;
+    use arb_contracts::TradeValuation;
+    for (discriminator, basis) in [
+        (PUMP_BUY_EXACT_QUOTE, TradeValuation::DeclaredWsolInput),
+        (PUMP_SELL, TradeValuation::LocalTokenInput),
+        (PUMP_BUY, TradeValuation::LocalTokenOutput),
+    ] {
+        let (intent, mut state) = pump_fixture(discriminator, 5_000_000_000, u64::MAX);
+        state.push(mint(wsol()));
+        let target = TargetIntent::from(intent);
+        // Amount exceeds pool reserves. Nominal intent is known; complete fill is not claimed.
+        let value = target.nominal(&state).unwrap();
+        assert_eq!(value.quote_lamports, 5_000_000_000);
+        assert_eq!(value.valuation, basis);
+        assert!(target.dependencies().len() <= 5);
+        state.retain(|a| a.owner != pump::program_id() || a.address == target.pool());
+        assert!(
+            target.nominal(&state).is_ok(),
+            "no global fee config required for nominal valuation"
+        );
+        state
+            .iter_mut()
+            .find(|a| a.address == target.pool())
+            .unwrap()
+            .data[245..261]
+            .copy_from_slice(&(-1_i128).to_le_bytes());
+        assert!(
+            target.nominal(&state).is_err(),
+            "do not expand negative virtual-reserve pool support"
+        );
+    }
+}
+#[test]
+fn nominal_dlmm_uses_one_active_bin_without_fill_walk_and_checks_extensions() {
+    use crate::large_trade::TargetIntent;
+    for swap_for_y in [false, true] {
+        let (intent, mut state) = meteora_fixture(-1, swap_for_y);
+        let p = intent.pool_intent().unwrap();
+        state.push(vault(p.vaults[0], p.mints[0], p.pool, 1000));
+        state.push(vault(p.vaults[1], p.mints[1], p.pool, 1000));
+        let target = TargetIntent::from(intent);
+        let extra = target.valuation_dependencies(&state).unwrap();
+        assert_eq!(extra.len(), if swap_for_y { 6 } else { 5 });
+        assert_eq!(target.nominal(&state).unwrap().quote_lamports, 50);
+        state.retain(|a| a.owner != meteora::program_id() || a.address == p.pool);
+        assert_eq!(target.nominal(&state).is_ok(), !swap_for_y);
+    }
+    assert_eq!(crate::large_trade::floor_value(3, 1, 2).unwrap(), 1);
+    assert!(crate::large_trade::floor_value(u64::MAX, u128::MAX, 1).is_err());
+    assert!(crate::large_trade::floor_value(1, 1, 0).is_err());
+}

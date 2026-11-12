@@ -232,6 +232,7 @@ pub fn initialize(path: &Path, retention_days: u64) -> Result<()> {
         &connection,
         "bursts",
         &[
+            "trigger_reason TEXT",
             "realized_paid_tip_lamports INTEGER NOT NULL DEFAULT 0",
             "realized_net_all_fees_lamports INTEGER NOT NULL DEFAULT 0",
         ],
@@ -465,11 +466,15 @@ fn ensure_columns(connection: &Connection, table: &str, definitions: &[&str]) ->
     Ok(())
 }
 
-fn event_column_definitions() -> [&'static str; 22] {
+fn event_column_definitions() -> [&'static str; 26] {
     [
         "trigger_evidence TEXT",
         "shred_lead_ms INTEGER",
         "shred_counters TEXT",
+        "trigger_reason TEXT",
+        "executed_trade_quote_lamports INTEGER",
+        "shred_receipt_lead_us INTEGER",
+        "shred_intent_ready_lead_us INTEGER",
         "executed_price_move_bps INTEGER",
         "trigger_venue TEXT",
         "trigger_pool TEXT",
@@ -592,6 +597,20 @@ fn insert_event(transaction: &Transaction<'_>, event: &MonitorEvent) -> Result<(
             payload.configured_tip_lamports, payload.paid_tip_lamports, payload.broadcast_ack_latency_ms,
             payload.net_wsol_delta_after_all_fees_lamports, producer, event.boot_id.as_slice(), to_i64(event.sequence)?],
     )?;
+    transaction.execute(
+        "UPDATE events SET trigger_reason=?1 WHERE producer=?2 AND boot_id=?3 AND sequence=?4",
+        params![
+            payload
+                .trigger_reason
+                .map(|r| serde_json::to_string(&r))
+                .transpose()?,
+            producer,
+            event.boot_id.as_slice(),
+            to_i64(event.sequence)?
+        ],
+    )?;
+    transaction.execute("UPDATE events SET executed_trade_quote_lamports=?1,shred_receipt_lead_us=?2,shred_intent_ready_lead_us=?3 WHERE producer=?4 AND boot_id=?5 AND sequence=?6",
+        params![payload.executed_trade_quote_lamports,payload.shred_receipt_lead_us,payload.shred_intent_ready_lead_us,producer,event.boot_id.as_slice(),to_i64(event.sequence)?])?;
     upsert_burst(
         transaction,
         event,
@@ -722,6 +741,16 @@ fn upsert_burst(
             other_failure,
             payload.gross_wsol_delta_lamports.unwrap_or_default(),
             payload.net_wsol_delta_after_tx_fee_lamports.unwrap_or_default(),
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE bursts SET trigger_reason=COALESCE(?1,trigger_reason) WHERE trigger_id=?2",
+        params![
+            payload
+                .trigger_reason
+                .map(|r| serde_json::to_string(&r))
+                .transpose()?,
+            trigger_id
         ],
     )?;
     transaction.execute(
@@ -1258,5 +1287,49 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite3-wal"));
         let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+    #[test]
+    fn amount_intent_persists_null_movement_and_public_receive_leads() {
+        let path = std::env::temp_dir().join(format!(
+            "intent-journal-{}-{}.sqlite3",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        initialize(&path, 14).unwrap();
+        let mut connection = open(&path).unwrap();
+        let mut item = material_event(1, MonitorStage::ShredConfirmed);
+        item.payload.trigger_evidence = Some(arb_contracts::TriggerEvidence::Predicted {
+            state_slot: 98,
+            state_version: 7,
+            instruction_index: 2,
+        });
+        item.payload.trigger_reason = Some(arb_contracts::TriggerReason::LargeTradeIntent {
+            valuation: arb_contracts::TradeValuation::LocalTokenInput,
+        });
+        item.payload.trigger_price_move_bps = None;
+        item.payload.executed_trade_quote_lamports = Some(123);
+        item.payload.shred_receipt_lead_us = Some(10_548);
+        item.payload.shred_intent_ready_lead_us = Some(-3_793);
+        assert!(item.validate().is_ok());
+        write_batch(
+            &mut connection,
+            &[WriteRequest {
+                event: item,
+                acknowledgement: oneshot::channel().0,
+            }],
+        )
+        .unwrap();
+        let row:(String,Option<u32>,u64,i64,i64)=connection.query_row("SELECT trigger_reason,trigger_price_move_bps,executed_trade_quote_lamports,shred_receipt_lead_us,shred_intent_ready_lead_us FROM events",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+        assert!(row.0.contains("large-trade-intent"));
+        assert_eq!((row.1, row.2, row.3, row.4), (None, 123, 10_548, -3_793));
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        drop(connection);
+        crate::reporter::material_events(&path, 0, 10).unwrap();
+        let _ = std::fs::remove_file(path);
     }
 }

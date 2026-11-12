@@ -39,6 +39,9 @@ message ExecutionTrigger {
   uint64 impact_state_slot = 17;
   uint64 impact_state_version = 18;
   uint32 instruction_index = 19;
+  uint32 reason_kind = 20;
+  uint32 valuation_basis = 21;
+  bool has_price_movement = 22;
 }
 
 message CandidateUpdate {

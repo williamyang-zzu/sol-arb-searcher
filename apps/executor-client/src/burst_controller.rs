@@ -447,12 +447,32 @@ fn trigger_age(now_unix_ms: u64, observed_at_unix_ms: u64) -> Duration {
 }
 
 fn stronger_than(left: &ExecutionTrigger, right: &ExecutionTrigger) -> bool {
-    (left.trigger_price_move_bps, left.observed_at_unix_ms)
-        > (right.trigger_price_move_bps, right.observed_at_unix_ms)
+    (
+        left.reason.priority(
+            left.trigger_trade_quote_lamports,
+            left.trigger_price_move_bps,
+        ),
+        left.observed_at_unix_ms,
+    ) > (
+        right.reason.priority(
+            right.trigger_trade_quote_lamports,
+            right.trigger_price_move_bps,
+        ),
+        right.observed_at_unix_ms,
+    )
 }
 
 fn can_preempt(active: &ExecutionTrigger, pending: &ExecutionTrigger, margin_bps: u32) -> bool {
-    pending.trigger_price_move_bps >= active.trigger_price_move_bps.saturating_add(margin_bps)
+    if active.reason.is_large_trade() || pending.reason.is_large_trade() {
+        return false;
+    }
+    match (
+        active.trigger_price_move_bps,
+        pending.trigger_price_move_bps,
+    ) {
+        (Some(active), Some(pending)) => pending >= active.saturating_add(margin_bps),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -698,6 +718,7 @@ mod tests {
             meteora_pool: Address::new([mint.saturating_add(2); 32]),
         };
         ExecutionTrigger {
+            reason: arb_contracts::TriggerReason::PriceMovement,
             evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([id; 32]),
             execution_profile_id: ExecutionProfileId(1),
@@ -706,7 +727,7 @@ mod tests {
             observed_at_unix_ms: observed_ms,
             trigger_signature: format!("signature-{id}"),
             trigger_trade_quote_lamports: amount,
-            trigger_price_move_bps: move_bps,
+            trigger_price_move_bps: Some(move_bps),
             observed_route: None,
             valid_until_slot: 200,
             candidate: CandidateUpdate {
@@ -856,7 +877,7 @@ mod tests {
         );
         let active = controller.active_trigger().unwrap();
         assert_eq!(active.trigger_id, TriggerId([1; 32]));
-        assert_eq!(active.trigger_price_move_bps, 700);
+        assert_eq!(active.trigger_price_move_bps, Some(700));
         assert_eq!(active.candidate.snapshot.source_slot, 110);
         assert_eq!(active.valid_until_slot, 240);
         assert_eq!(
@@ -1072,6 +1093,48 @@ mod tests {
             controller.poll(now + Duration::from_secs(20), 30_000, 150),
             BurstAction::Ended {
                 reason: BurstEndReason::Timeout,
+                ..
+            }
+        ));
+    }
+    fn amount_trigger(id: u8, mint: u8, amount: u64) -> ExecutionTrigger {
+        let mut v = trigger(id, mint, 0, amount, 1000);
+        v.reason = arb_contracts::TriggerReason::LargeTradeIntent {
+            valuation: arb_contracts::TradeValuation::DeclaredWsolInput,
+        };
+        v.evidence = arb_contracts::TriggerEvidence::Predicted {
+            state_slot: 99,
+            state_version: 1,
+            instruction_index: 0,
+        };
+        v.trigger_price_move_bps = None;
+        v
+    }
+    #[tokio::test(start_paused = true)]
+    async fn amount_candidates_are_ordered_without_preemption_or_unit_comparison() {
+        let small = amount_trigger(1, 1, 5_000_000_000);
+        let large = amount_trigger(2, 2, 10_000_000_000);
+        let price = trigger(3, 3, u32::MAX, 50_000_000, 1000);
+        assert!(stronger_than(&large, &small));
+        assert!(stronger_than(&small, &price));
+        assert!(!can_preempt(&small, &large, 0));
+        assert!(!can_preempt(&price, &large, 0));
+        assert!(!can_preempt(&large, &price, 0));
+        let mut c = BurstController::new(policy(), Duration::from_millis(20));
+        let now = Instant::now();
+        assert_eq!(c.offer_ready(small, now, 1000, 100), OfferOutcome::Started);
+        c.offer_ready(large, now, 1000, 100);
+        assert!(
+            matches!(c.poll(now,1000,100),BurstAction::Send{trigger,..} if trigger.trigger_id==TriggerId([1;32]))
+        );
+        assert_eq!(c.active_id(), Some(TriggerId([1; 32])));
+        c.revoke(TriggerId([2; 32]));
+        assert_eq!(c.active_id(), Some(TriggerId([1; 32])));
+        c.revoke(TriggerId([1; 32]));
+        assert!(matches!(
+            c.poll(now, 1000, 100),
+            BurstAction::Ended {
+                reason: BurstEndReason::TargetFailed,
                 ..
             }
         ));

@@ -1050,8 +1050,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // One controlled Feed/lease/build/RPC-simulation seam, no operator configuration.
     async fn predicted_feed_wallet_lease_build_and_simulation_never_send_or_rescue_cold_event() {
+        predicted_feed_simulation(false).await;
+        predicted_feed_simulation(true).await;
+    }
+
+    #[allow(clippy::too_many_lines)] // One controlled Feed/lease/build/RPC-simulation seam, no operator configuration.
+    async fn predicted_feed_simulation(amount_intent: bool) {
         use crate::{
             broadcaster::RpcTransport,
             burst_controller::{BurstAction, BurstController, OfferOutcome},
@@ -1118,6 +1123,13 @@ mod tests {
         .await
         .unwrap();
         let trigger = ExecutionTrigger {
+            reason: if amount_intent {
+                arb_contracts::TriggerReason::LargeTradeIntent {
+                    valuation: arb_contracts::TradeValuation::DeclaredWsolInput,
+                }
+            } else {
+                arb_contracts::TriggerReason::PriceMovement
+            },
             evidence: TriggerEvidence::Predicted {
                 state_slot: 99,
                 state_version: 1,
@@ -1129,8 +1141,8 @@ mod tests {
             trigger_slot: 100,
             observed_at_unix_ms: unix_ms(),
             trigger_signature: "controlled-prediction".into(),
-            trigger_trade_quote_lamports: 1,
-            trigger_price_move_bps: 1,
+            trigger_trade_quote_lamports: 5_000_000_000,
+            trigger_price_move_bps: if amount_intent { None } else { Some(1) },
             observed_route: None,
             valid_until_slot: candidate.valid_until_slot,
             candidate: candidate.clone(),
@@ -1148,6 +1160,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(received.evidence, trigger.evidence);
+        assert_eq!(received.reason, trigger.reason);
+        assert_eq!(
+            received.trigger_price_move_bps,
+            trigger.trigger_price_move_bps
+        );
         assert!(received.wallet_lease.is_some());
         let mut controller = BurstController::new(
             BurstPolicy {

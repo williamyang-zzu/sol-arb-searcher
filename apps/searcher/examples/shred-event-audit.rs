@@ -12,7 +12,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bincode::Options;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sol_arb_searcher::shred::transaction::{extract, is_direct_target};
+use sol_arb_searcher::shred::transaction::{extract, is_entry_target};
 use sol_arb_searcher::{config::SnapshotRpcMode, rpc::RpcReconciler};
 use solana_message::VersionedMessage;
 use solana_signature::Signature;
@@ -239,7 +239,7 @@ fn inspect(request: &Request, result: &Value) -> Result<Value> {
         }
     }
     Ok(
-        json!({"version":result["version"],"executed_successfully":result.pointer("/meta/err").is_some_and(Value::is_null),"direct_prefilter":is_direct_target(&tx),"lookups":lookups,"instructions":instructions,"extraction":extraction,"removing_instruction_allows_extraction":removals,"transaction_base64":encoded,"resolved_execution_keys":keys.iter().map(ToString::to_string).collect::<Vec<_>>(),"proof_scope":"post-run executed bytes/loaded keys only; no historical ALT/cache/READY proof"}),
+        json!({"version":result["version"],"executed_successfully":result.pointer("/meta/err").is_some_and(Value::is_null),"direct_prefilter":is_entry_target(&tx),"lookups":lookups,"instructions":instructions,"extraction":extraction,"removing_instruction_allows_extraction":removals,"transaction_base64":encoded,"resolved_execution_keys":keys.iter().map(ToString::to_string).collect::<Vec<_>>(),"proof_scope":"post-run executed bytes/loaded keys only; no historical ALT/cache/READY proof"}),
     )
 }
 

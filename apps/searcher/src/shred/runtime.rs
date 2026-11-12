@@ -16,10 +16,7 @@ use crate::{
     rpc::RpcReconciler,
 };
 use arb_contracts::{Address, TriggerEvidence, TriggerId};
-use arb_protocol_adapters::{
-    impact::{ImpactMovement, SwapIntent},
-    AccountSnapshot,
-};
+use arb_protocol_adapters::{impact::ImpactMovement, large_trade::TargetIntent, AccountSnapshot};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -39,7 +36,7 @@ pub struct IntentEvent {
     pub instruction_index: u32,
     pub received_at: Instant,
     pub received_at_unix_ms: u64,
-    pub intent: SwapIntent,
+    pub intent: TargetIntent,
 }
 pub enum StateCommand {
     Predict(IntentEvent),
@@ -117,6 +114,10 @@ impl ShredHandle {
 #[derive(Default)]
 pub struct ShredStats {
     pub diagnostics: Diagnostics,
+    valued: AtomicU64,
+    below_threshold: AtomicU64,
+    amount_pass: AtomicU64,
+    routed_intents: AtomicU64,
     pub parity: super::parity::ParityDiagnostics,
     pub local_state_hits: AtomicU64,
     pub local_state_misses: AtomicU64,
@@ -210,6 +211,12 @@ impl ShredStats {
     #[must_use]
     pub fn snapshot(&self) -> arb_contracts::monitor::ShredCounters {
         arb_contracts::monitor::ShredCounters {
+            large_trade: Some(arb_contracts::monitor::LargeTradeCounters {
+                valued: self.valued.load(Ordering::Relaxed),
+                below_threshold: self.below_threshold.load(Ordering::Relaxed),
+                amount_pass: self.amount_pass.load(Ordering::Relaxed),
+                routed_intents: self.routed_intents.load(Ordering::Relaxed),
+            }),
             wire: self.wire.lock().ok().map(|wire| wire.clone()),
             entry_batches: self.entry_batches.load(Ordering::Relaxed),
             decode_rejected: self.decode_rejected.load(Ordering::Relaxed),
@@ -377,8 +384,8 @@ async fn parse_loop(
                 tx_point(diagnostics, &tx, batch.slot, "transaction-invalid");
                 continue;
             }
-            if !transaction::is_direct_target(&tx) {
-                tx_point(diagnostics, &tx, batch.slot, "not-direct-target");
+            if !transaction::is_entry_target(&tx) {
+                tx_point(diagnostics, &tx, batch.slot, "no-supported-target-program");
                 continue;
             }
             if batch.received_at.elapsed() > max_age {
@@ -423,6 +430,9 @@ async fn parse_loop(
                 }
             };
             stats.intents.fetch_add(1, Ordering::Relaxed);
+            if matches!(intent, TargetIntent::Routed(_)) {
+                stats.routed_intents.fetch_add(1, Ordering::Relaxed);
+            }
             let event = IntentEvent {
                 source_epoch: 0,
                 slot: batch.slot,
@@ -499,6 +509,7 @@ async fn state_loop(
     }
 }
 
+#[allow(clippy::too_many_lines)] // Keep immutable-view/epoch revalidation and nonblocking admission auditable.
 pub(crate) fn predict_local(
     event: &IntentEvent,
     warm: Option<&PrewarmHandle>,
@@ -517,14 +528,6 @@ pub(crate) fn predict_local(
     diagnostics.point(&event.signature, event.slot, "prediction-start");
     if event.received_at.elapsed() > config.max_age {
         diagnostics.point(&event.signature, event.slot, "prediction-expired");
-        return;
-    }
-    if event
-        .intent
-        .quote_budget_below(policy.minimum_quote_lamports)
-    {
-        diagnostics.point(&event.signature, event.slot, "policy-input-rejected");
-        stats.non_material.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let dependencies = event.intent.dependencies();
@@ -567,29 +570,62 @@ pub(crate) fn predict_local(
         event.slot,
         std::iter::once(selected.view.context_slot),
     );
-    let baseline = StateVersion {
+    let mut baseline = StateVersion {
         slot: selected.view.context_slot,
         version: selected.version,
         fetched_at: selected.sealed_at,
-        accounts: selected.view.accounts.into_values().flatten().collect(),
+        accounts: selected.view.accounts.values().flatten().cloned().collect(),
     };
+    let Ok(valuation_keys) = event.intent.valuation_dependencies(&baseline.accounts) else {
+        stats.unknown_state.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if valuation_keys
+        .iter()
+        .any(|key| !baseline.accounts.iter().any(|a| a.address == *key))
+    {
+        let Some(warm) = warm else {
+            return;
+        };
+        warm.hint_prediction(event.intent.pool(), &valuation_keys);
+        let Some(view) = warm.prediction_view(
+            &valuation_keys.into_iter().collect(),
+            Some(selected.version),
+            event.slot,
+            event.received_at,
+            config.state_max_age,
+            config.state_max_lag_slots,
+        ) else {
+            diagnostics.point(&event.signature, event.slot, "valuation-state-unavailable");
+            stats.unknown_state.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if view.epoch != selected.epoch {
+            return;
+        }
+        baseline.accounts = view.view.accounts.into_values().flatten().collect();
+    }
     diagnostics.point(&event.signature, event.slot, "estimate-start");
-    let _timer = diagnostics.timer("impact-estimate");
-    match predict_signal_detailed(
-        event,
-        &baseline,
-        policy,
-        config.max_visited_bins,
-        Some(&stats.parity),
-    ) {
+    let _timer = diagnostics.timer("intent-valuation");
+    let _ = policy; // Executed fallback still owns the movement policy.
+    match large_trade_signal(event, &baseline) {
         Ok(Some(signal)) => {
             if event.received_at.elapsed() > config.max_age
                 || warm.is_none_or(|w| !w.valid_epoch(selected.epoch))
             {
                 return;
             }
-            diagnostics.point(&event.signature, event.slot, "predicted-material");
-            stats.predicted_material.fetch_add(1, Ordering::Relaxed);
+            diagnostics.point(&event.signature, event.slot, "intent-valued");
+            stats.valued.fetch_add(1, Ordering::Relaxed);
+            if super::config::amount_admitted(
+                signal.trigger_trade_quote_lamports,
+                config.minimum_trade_quote_lamports,
+            ) {
+                stats.amount_pass.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stats.below_threshold.fetch_add(1, Ordering::Relaxed);
+                stats.non_material.fetch_add(1, Ordering::Relaxed);
+            }
             diagnostics.point(&event.signature, event.slot, "signal-enqueue-attempt");
             if output.try_send((event.source_epoch, signal)).is_err() {
                 diagnostics.point(&event.signature, event.slot, "signal-queue-rejected");
@@ -600,8 +636,61 @@ pub(crate) fn predict_local(
             diagnostics.point(&event.signature, event.slot, "impact-non-material");
             stats.non_material.fetch_add(1, Ordering::Relaxed);
         }
-        Err(failure) => stats.record_impact_failure(event, failure),
+        Err(failure) => {
+            diagnostics.point(&event.signature, event.slot, "valuation-unknown");
+            stats.record_impact_failure(event, failure.into());
+        }
     }
+}
+
+/// Build amount evidence without simulating a fill or inventing a price movement.
+/// Below-threshold decisions also reach the main lane for exact-event admission bookkeeping.
+/// # Errors
+/// A cohort must be immutable, versioned and strictly earlier than the target.
+pub fn large_trade_signal(
+    event: &IntentEvent,
+    state: &StateVersion,
+) -> Result<Option<MaterialSignal>, arb_protocol_adapters::impact::ImpactError> {
+    if state.slot == 0
+        || state.slot >= event.slot
+        || state.version == 0
+        || state.accounts.iter().any(|a| a.slot > state.slot)
+        || state.fetched_at > event.received_at
+    {
+        return Err(arb_protocol_adapters::impact::ImpactError::State);
+    }
+    let trade = event.intent.nominal(&state.accounts)?;
+    let mut hash = Sha256::new();
+    hash.update(b"shred-large-intent-v1");
+    hash.update(event.signature.as_bytes());
+    hash.update(event.instruction_index.to_le_bytes());
+    hash.update(trade.pool.to_bytes());
+    Ok(Some(MaterialSignal {
+        ready_at: Instant::now(),
+        reason: arb_contracts::TriggerReason::LargeTradeIntent {
+            valuation: trade.valuation,
+        },
+        evidence: TriggerEvidence::Predicted {
+            state_slot: state.slot,
+            state_version: state.version,
+            instruction_index: event.instruction_index,
+        },
+        trigger_id: TriggerId(hash.finalize().into()),
+        trigger_venue: trade.venue,
+        target_mint: trade.target_mint,
+        trigger_pool: trade.pool,
+        trigger_slot: event.slot,
+        observed_at: event.received_at,
+        observed_at_unix_ms: event.received_at_unix_ms,
+        trigger_signature: event.signature.clone(),
+        trigger_trade_quote_lamports: trade.quote_lamports,
+        trigger_trade_side: if trade.is_buy {
+            MaterialTradeSide::Buy
+        } else {
+            MaterialTradeSide::Sell
+        },
+        price_move_bps: None,
+    }))
 }
 
 /// Converts prediction evidence, never a fabricated executed `SwapObservation`.
@@ -684,6 +773,8 @@ fn predict_signal_detailed(
     hash.update(event.instruction_index.to_le_bytes());
     hash.update(impact.pool.to_bytes());
     Ok(Some(MaterialSignal {
+        ready_at: Instant::now(),
+        reason: arb_contracts::TriggerReason::PriceMovement,
         evidence: TriggerEvidence::Predicted {
             state_slot: state.slot,
             state_version: state.version,
@@ -703,7 +794,7 @@ fn predict_signal_detailed(
         } else {
             MaterialTradeSide::Sell
         },
-        price_move_bps,
+        price_move_bps: Some(price_move_bps),
     }))
 }
 
@@ -730,7 +821,10 @@ mod tests {
     }
 
     fn prediction_event(signature: &str) -> IntentEvent {
-        use arb_protocol_adapters::{impact::PUMP_SELL, pump};
+        use arb_protocol_adapters::{
+            impact::{SwapIntent, PUMP_SELL},
+            pump,
+        };
         let mut data = PUMP_SELL.to_vec();
         data.extend_from_slice(&100_u64.to_le_bytes());
         data.extend_from_slice(&1_u64.to_le_bytes());
@@ -746,7 +840,8 @@ mod tests {
                 (1..=21).map(|byte| Address::new([byte; 32])).collect(),
                 &data,
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
         }
     }
 

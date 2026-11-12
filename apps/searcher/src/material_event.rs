@@ -76,6 +76,8 @@ impl RationalPrice {
 
 #[derive(Clone, Debug)]
 pub struct MaterialSignal {
+    pub ready_at: Instant,
+    pub reason: arb_contracts::TriggerReason,
     pub evidence: arb_contracts::TriggerEvidence,
     pub trigger_id: TriggerId,
     pub trigger_venue: TriggerVenue,
@@ -87,7 +89,15 @@ pub struct MaterialSignal {
     pub trigger_signature: String,
     pub trigger_trade_quote_lamports: u64,
     pub trigger_trade_side: MaterialTradeSide,
-    pub price_move_bps: u32,
+    pub price_move_bps: Option<u32>,
+}
+
+impl MaterialSignal {
+    #[must_use]
+    pub fn priority(&self) -> (u8, u64) {
+        self.reason
+            .priority(self.trigger_trade_quote_lamports, self.price_move_bps)
+    }
 }
 
 #[derive(Default)]
@@ -97,6 +107,7 @@ pub struct MaterialEventDetector {
 
 #[derive(Debug, Default)]
 pub struct MaterialEventEvaluation {
+    pub quote_lamports: Option<u64>,
     pub amount_pass: bool,
     /// Price movement derived from this one event. `None` means the event did
     /// not carry enough valid protocol state to reconstruct a movement.
@@ -169,6 +180,8 @@ impl MaterialEventDetector {
             price_move_bps.is_some_and(|movement| movement >= policy.minimum_price_move_bps);
         let signal = if amount_pass && price_move_pass {
             price_move_bps.map(|movement| MaterialSignal {
+                ready_at: Instant::now(),
+                reason: arb_contracts::TriggerReason::PriceMovement,
                 evidence: arb_contracts::TriggerEvidence::Executed,
                 trigger_id: trigger_id(target_mint, observation.pool(), event.id),
                 trigger_venue: event.venue,
@@ -180,12 +193,13 @@ impl MaterialEventDetector {
                 trigger_signature: event.id.signature.clone(),
                 trigger_trade_quote_lamports: event.quote_lamports,
                 trigger_trade_side: event.side,
-                price_move_bps: movement,
+                price_move_bps: Some(movement),
             })
         } else {
             None
         };
         MaterialEventEvaluation {
+            quote_lamports: Some(event.quote_lamports),
             amount_pass,
             price_move_bps,
             price_move_pass,
@@ -466,7 +480,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(signal.trigger_venue, TriggerVenue::Pump);
-        assert_eq!(signal.price_move_bps, 816);
+        assert_eq!(signal.price_move_bps, Some(816));
     }
 
     #[test]
@@ -604,7 +618,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(strong.trigger_venue, TriggerVenue::Meteora);
-        assert_eq!(strong.price_move_bps, 721);
+        assert_eq!(strong.price_move_bps, Some(721));
     }
 
     #[test]

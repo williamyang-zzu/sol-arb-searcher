@@ -248,3 +248,16 @@ is not their coverage denominator. `entry_batches` also includes age-expired
 batches skipped before decoding. Read exact-run rows and compare recorded sample
 boundaries; periodic counters are not exact-window totals. Combine transport and
 queue logs: `queue_dropped=0` cannot prove lossless upstream/raw Entry ingestion.
+
+## Entry nominal-intent records (Monitor v6)
+
+ADR-094 / `shred-large-trade-intents.md` define current semantics. Upgrade all
+three binaries together. SQLite migration adds nullable `trigger_reason`,
+`executed_trade_quote_lamports`, `shred_receipt_lead_us` and
+`shred_intent_ready_lead_us`; old records retain Unknown rather than zero.
+LargeTradeIntent has no `trigger_price_move_bps`. Existing pre-execution stage
+names remain; use the reason/basis to distinguish nominal intent from impact.
+`shred_counters.large_trade` separately counts valued/below/amount-pass/routed
+intents. Amount pass is not Trigger publication, readiness or profitable fill.
+Signed leads compare original local monotonic ingress/evaluation instants with
+the matched executed observation, never block time or precise landing time.

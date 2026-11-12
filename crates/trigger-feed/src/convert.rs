@@ -1,7 +1,7 @@
 use arb_contracts::{
     Address, CandidateId, CandidateKey, CandidateUpdate, ExecutionProfileId, ExecutionTrigger,
-    MarketExecutionContext, ObservedRouteTelemetry, SnapshotRef, TriggerEnvelope, TriggerEvidence,
-    TriggerId, TriggerVenue,
+    MarketExecutionContext, ObservedRouteTelemetry, SnapshotRef, TradeValuation, TriggerEnvelope,
+    TriggerEvidence, TriggerId, TriggerReason, TriggerVenue,
 };
 use thiserror::Error;
 
@@ -66,7 +66,21 @@ impl From<ExecutionTrigger> for pb::ExecutionTrigger {
             candidate: Some(value.candidate.into()),
             trigger_signature: value.trigger_signature,
             trigger_trade_quote_lamports: value.trigger_trade_quote_lamports,
-            trigger_price_move_bps: value.trigger_price_move_bps,
+            trigger_price_move_bps: value.trigger_price_move_bps.unwrap_or(0),
+            has_price_movement: value.trigger_price_move_bps.is_some(),
+            reason_kind: if value.reason.is_large_trade() { 2 } else { 1 },
+            valuation_basis: match value.reason {
+                TriggerReason::PriceMovement => 0,
+                TriggerReason::LargeTradeIntent {
+                    valuation: TradeValuation::DeclaredWsolInput,
+                } => 1,
+                TriggerReason::LargeTradeIntent {
+                    valuation: TradeValuation::LocalTokenInput,
+                } => 2,
+                TriggerReason::LargeTradeIntent {
+                    valuation: TradeValuation::LocalTokenOutput,
+                } => 3,
+            },
             observed_gap_bps: observed_route.observed_gap_bps,
             pump_fee_bps: observed_route.pump_fee_bps,
             meteora_fee_bps: observed_route.meteora_fee_bps,
@@ -182,7 +196,24 @@ impl TryFrom<pb::ExecutionTrigger> for ExecutionTrigger {
             observed_at_unix_ms: value.observed_at_unix_ms,
             trigger_signature: value.trigger_signature,
             trigger_trade_quote_lamports: value.trigger_trade_quote_lamports,
-            trigger_price_move_bps: value.trigger_price_move_bps,
+            trigger_price_move_bps: if value.has_price_movement {
+                Some(value.trigger_price_move_bps)
+            } else if value.trigger_price_move_bps == 0 {
+                None
+            } else {
+                return Err(TriggerConversionError::InvalidEvidence);
+            },
+            reason: match (value.reason_kind, value.valuation_basis) {
+                (1, 0) => TriggerReason::PriceMovement,
+                (2, basis @ 1..=3) => TriggerReason::LargeTradeIntent {
+                    valuation: match basis {
+                        1 => TradeValuation::DeclaredWsolInput,
+                        2 => TradeValuation::LocalTokenInput,
+                        _ => TradeValuation::LocalTokenOutput,
+                    },
+                },
+                _ => return Err(TriggerConversionError::InvalidEvidence),
+            },
             observed_route,
             valid_until_slot: value.valid_until_slot,
             candidate: value
@@ -291,6 +322,7 @@ mod tests {
             meteora_pool: Address::new([3; 32]),
         };
         ExecutionTrigger {
+            reason: arb_contracts::TriggerReason::PriceMovement,
             evidence: arb_contracts::TriggerEvidence::Executed,
             trigger_id: TriggerId([4; 32]),
             execution_profile_id: ExecutionProfileId(5),
@@ -299,7 +331,7 @@ mod tests {
             observed_at_unix_ms: 20,
             trigger_signature: "signature".to_owned(),
             trigger_trade_quote_lamports: 50_000_000,
-            trigger_price_move_bps: 700,
+            trigger_price_move_bps: Some(700),
             observed_route: None,
             valid_until_slot: 15,
             candidate: CandidateUpdate {
@@ -419,5 +451,37 @@ mod tests {
             Err(TriggerConversionError::InvalidTriggerIdLength)
         );
         let _ = TriggerContractError::DefaultTriggerId;
+    }
+    #[test]
+    fn typed_large_intent_roundtrip_rejects_unknown_reason_and_old_schema() {
+        let mut value = trigger();
+        value.reason = TriggerReason::LargeTradeIntent {
+            valuation: TradeValuation::DeclaredWsolInput,
+        };
+        value.evidence = TriggerEvidence::Predicted {
+            state_slot: 9,
+            state_version: 3,
+            instruction_index: 1,
+        };
+        value.trigger_price_move_bps = None;
+        let wire = pb::ExecutionTrigger::from(value.clone());
+        assert_eq!(ExecutionTrigger::try_from(wire.clone()).unwrap(), value);
+        let mut unknown = wire.clone();
+        unknown.valuation_basis = 0;
+        assert!(ExecutionTrigger::try_from(unknown).is_err());
+        let mut unknown = wire;
+        unknown.reason_kind = 0;
+        assert!(ExecutionTrigger::try_from(unknown).is_err());
+        let old = TriggerEnvelope {
+            target_failed: false,
+            schema_version: 3,
+            stream_epoch: 1,
+            sequence: 1,
+            trigger: value,
+        };
+        assert_eq!(
+            old.validate(10),
+            Err(TriggerContractError::UnsupportedSchemaVersion(3))
+        );
     }
 }

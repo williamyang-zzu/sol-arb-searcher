@@ -24,3 +24,20 @@ idl_sha256 = "045c0f4af044be046b6a14b350077e4242e8ac026b64a855803dab30fcdd8b35"
 idl_name = "lb_clmm"
 idl_version = "0.12.0"
 verified_sdk_version = "@meteora-ag/dlmm 1.9.14"
+
+# Public on-chain Anchor IDL; this is schema evidence, not a deployed-code hash.
+[jupiter_aggregator]
+program_id = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+source = "on-chain-anchor-idl"
+captured_date = "2026-11-12"
+idl_account = "C88XWfp26heEmDkmfSzeXP7Fd7GQJ2j9dDTUsyiZbUTa"
+captured_context_slot = 468439910
+idl_path = "idl/jupiter_aggregator.json"
+idl_sha256 = "11e04af55c8b102ac4230b55cb77df7ab1ce30295f18e5cdb2432d8279e7b981"
+
+[jupiter_dex_interfaces]
+repository = "https://github.com/jup-ag/jupiter-amm-implementation"
+git_commit = "cc068c9d1df0060c62f9a8a4fc37ea13ea7b9b39"
+source_path = "idls/jupiter_dex_interfaces.json"
+idl_path = "idl/jupiter_dex_interfaces.json"
+idl_sha256 = "e737c2859dd4e656a92ea68e9d9165525bbbbfcd2d739c5de66051b1e5ff90af"

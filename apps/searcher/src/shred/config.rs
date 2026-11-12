@@ -33,6 +33,7 @@ impl SignalMode {
 #[derive(Clone)]
 pub struct ShredConfig {
     pub mode: SignalMode,
+    pub minimum_trade_quote_lamports: u64,
     pub diagnostics_enabled: bool,
     pub entry_url: Option<String>,
     pub max_age: Duration,
@@ -41,6 +42,31 @@ pub struct ShredConfig {
     pub queue_capacity: usize,
     pub cache_capacity: usize,
     pub max_visited_bins: usize,
+}
+
+/// Pure parser: Yellowstone ignores this Entry-only setting, including invalid values.
+/// # Errors
+/// Enabled Entry modes require a positive u64 integer; an explicit empty value is invalid.
+pub fn minimum_trade_quote(mode: SignalMode, value: Option<&str>) -> Result<u64> {
+    if mode == SignalMode::Yellowstone {
+        return Ok(5_000_000_000);
+    }
+    let amount = value
+        .unwrap_or("5000000000")
+        .parse::<u64>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "SEARCHER_SHRED_MIN_TRADE_QUOTE_LAMPORTS must be a positive u64 integer"
+            )
+        })?;
+    Ok(amount)
+}
+
+#[must_use]
+pub const fn amount_admitted(quote_lamports: u64, minimum: u64) -> bool {
+    minimum > 0 && quote_lamports >= minimum
 }
 
 impl ShredConfig {
@@ -62,7 +88,8 @@ impl ShredConfig {
                 bail!("Entry endpoint must use HTTP(S), without embedded credentials or query");
             }
         }
-        if self.max_age.is_zero()
+        if self.minimum_trade_quote_lamports == 0
+            || self.max_age.is_zero()
             || self.max_age > Duration::from_secs(10)
             || self.state_max_age.is_zero()
             || self.state_max_age > Duration::from_secs(10)
@@ -98,5 +125,35 @@ mod tests {
         assert!(!SignalMode::Yellowstone.publishes_predictions());
         assert!(!SignalMode::Shadow.publishes_predictions());
         assert!(SignalMode::Early.publishes_predictions());
+    }
+    #[test]
+    fn amount_setting_default_bounds_empty_and_yellowstone_isolation() {
+        assert_eq!(
+            minimum_trade_quote(SignalMode::Early, None).unwrap(),
+            5_000_000_000
+        );
+        for value in ["", "0", "-1", "5SOL", "18446744073709551616"] {
+            assert!(minimum_trade_quote(SignalMode::Early, Some(value)).is_err());
+            assert_eq!(
+                minimum_trade_quote(SignalMode::Yellowstone, Some(value)).unwrap(),
+                5_000_000_000
+            );
+        }
+        assert_eq!(
+            minimum_trade_quote(SignalMode::Shadow, Some("1")).unwrap(),
+            1
+        );
+        assert_eq!(
+            minimum_trade_quote(SignalMode::Early, Some("18446744073709551615")).unwrap(),
+            u64::MAX
+        );
+    }
+    #[test]
+    fn amount_comparison_is_inclusive_and_checked_in_integer_units() {
+        assert!(!amount_admitted(4_999_999_999, 5_000_000_000));
+        assert!(amount_admitted(5_000_000_000, 5_000_000_000));
+        assert!(amount_admitted(5_000_000_001, 5_000_000_000));
+        assert!(amount_admitted(u64::MAX, u64::MAX));
+        assert!(!amount_admitted(u64::MAX, 0));
     }
 }

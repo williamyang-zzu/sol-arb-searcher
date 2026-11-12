@@ -172,6 +172,7 @@ impl SearcherConfig {
             &env::var("SEARCHER_SELECTION_MODE").unwrap_or_else(|_| "material-event".to_owned()),
         )?;
         let shred = crate::shred::config::ShredConfig {
+            minimum_trade_quote_lamports: 5_000_000_000,
             mode: env::var("SEARCHER_SIGNAL_MODE")
                 .unwrap_or_else(|_| "yellowstone".to_owned())
                 .parse()?,
@@ -184,6 +185,13 @@ impl SearcherConfig {
             cache_capacity: parse("SEARCHER_SHRED_ACCOUNT_CACHE_CAPACITY", "512")?,
             max_visited_bins: parse("SEARCHER_SHRED_MAX_VISITED_BINS", "256")?,
         };
+        let mut shred = shred;
+        shred.minimum_trade_quote_lamports = crate::shred::config::minimum_trade_quote(
+            shred.mode,
+            env::var("SEARCHER_SHRED_MIN_TRADE_QUOTE_LAMPORTS")
+                .ok()
+                .as_deref(),
+        )?;
         shred.validate()?;
         if shred.mode != crate::shred::config::SignalMode::Yellowstone
             && selection_mode != SelectionMode::MaterialEvent

@@ -23,3 +23,7 @@ feed: distinct material events must not be silently coalesced by the transport.
 
 Test profile/schema mismatch, malformed addresses, lag signaling, event order,
 and the absence of latest-value coalescing.
+
+- Trigger v4 adds explicit reason/valuation and nullable movement. Reject absent
+  or unknown kinds; LargeTradeIntent is pre-execution evidence, never an executed
+  observation. Preserve schema negotiation and exact-target unsent revocation.

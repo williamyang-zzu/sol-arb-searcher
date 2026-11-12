@@ -9,7 +9,7 @@ use crate::{
     materializer::{self, AccountReader, MaterializationFailureClass, MaterializationRequest},
 };
 use arb_contracts::Address;
-use arb_protocol_adapters::{impact, meteora, pump};
+use arb_protocol_adapters::{large_trade, meteora, pump};
 use std::{
     collections::BTreeSet,
     time::{Duration, Instant},
@@ -245,7 +245,7 @@ impl PrewarmHandle {
                         view.accounts.get(&r.request.scope.pump_pool())?.as_ref()?,
                     )
                     .ok()?;
-                    let mut keys = impact::pump_prediction_dependencies(&pool);
+                    let mut keys = large_trade::pump_intent_dependencies(&pool);
                     // Mint ownership/extensions are part of the bounded DLMM estimator.
                     for pair in &r.request.meteora_pairs {
                         let set = [pair.address].into_iter().collect();
@@ -260,7 +260,14 @@ impl PrewarmHandle {
                                 view.accounts.get(&pair.address).and_then(Option::as_ref)
                             {
                                 if let Ok(pair) = meteora::parse_pair(account) {
-                                    keys.extend([pair.token_x_mint, pair.token_y_mint]);
+                                    keys.extend([
+                                        pair.token_x_mint,
+                                        pair.token_y_mint,
+                                        meteora::bin_array_address(
+                                            pair.address,
+                                            meteora::bin_array_index(pair.active_id),
+                                        ),
+                                    ]);
                                 }
                             }
                         }
