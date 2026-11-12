@@ -308,3 +308,18 @@ resource samples,new control receipts and`stopped.json`. The failed pre-window
 launch remains in `attempts/launch-1-config-rejected/`. All own processes stopped
 at12:46:19 after collection. No Shred acceptance ornew trading authorization
 follows from this record.
+
+## Shred-early exploratory run, executed-fallback samples — 2026-11-11/12
+
+Completed operator-manual10-minute mainnet run;all6activated Bursts carry executed evidence. One matched major Shred prediction did not publish a predicted Trigger. Do not attribute these submission timings to prediction activation. Full original/first-submission signatures,zero-based chain indexes,configuration and evidence paths are retained in [the detailed report](shred-early-live-2026-11-11.md#public-signature-pairs).
+
+| Burst | Detect→publish ms | Detect→first submit ms | First submit→ACK ms | Target slot/index | First tx slot/index |
+| --- | ---: | ---: | ---: | --- | --- |
+|1|187|188|17|468182311/151|468182312/340|
+|2|189|190|11|468183749/34|468183750/162|
+|3|127|128|13|468183816/243|468183817/206|
+|4|63|64|14|468183957/325|468183958/249|
+|5|211|213|15|468184084/142|468184086/326|
+|6|211|212|12|468184102/11|468184103/185|
+
+Base4507f7186d89b303179e83689f5ce8e214a8279c plus the bounded wallet-capacity patch,ReleaseRust1.89.0. Actual window2026-11-11 23:56:57.395–2026-11-12 00:06:57.395Asia/Shanghai. Configured50TPS;1169totalbroadcasts over600s. ACK is not execution. Exact chain execution milliseconds remain Unknown;Monitor terminal-observation delays must not be used as landing latency. Read-only original-target indexes matched in6getBlock queries.

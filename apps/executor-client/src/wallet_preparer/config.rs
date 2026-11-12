@@ -67,7 +67,7 @@ impl WalletConfig {
             ),
             legacy_file,
         };
-        if !(1..=50).contains(&c.max_targets)
+        if !(1..=80).contains(&c.max_targets)
             || !(5000..=300_000).contains(&c.validity.as_millis())
             || c.refresh.is_zero()
             || c.refresh >= c.validity
@@ -123,5 +123,23 @@ mod tests {
             })
             .is_err());
         }
+    }
+
+    #[test]
+    fn explicit_capacity_preserves_room_beyond_existing_catalog_without_spending() {
+        let config = |capacity: &'static str| {
+            WalletConfig::from_lookup(|key| match key {
+                "EXECUTOR_ACCOUNT_PREWARM_ENABLED" => Some("true".into()),
+                "ATA_PREPARER_MAX_TARGET_ATAS" => Some(capacity.into()),
+                _ => None,
+            })
+        };
+        let expanded = config("80").unwrap().unwrap();
+        assert_eq!(expanded.max_targets, 80);
+        assert!(!expanded.allow_create && !expanded.allow_close);
+        assert_eq!(expanded.rent_limit, 0);
+        assert_eq!(expanded.fee_limit, 0);
+        assert!(config("81").is_err());
+        assert!(config("0").is_err());
     }
 }

@@ -2,8 +2,18 @@
 
 Status: local regressions and pinned native wire repair accepted (2026-11-09);
 ordinary supported estimate comparisons and a real full-account reconnect observed
-(2026-11-11). Major prediction→Trigger→client and useful material lead gates remain OPEN.
+(2026-11-11). One real major prediction/execution pair observed in the completed
+exploratory live trial(2026-11-11/12);major prediction→Trigger→client remains OPEN.
 See `work-status.md` for the exact checkpoint and remaining gates.
+
+Operator update2026-11-11(ADR-092):the user explicitly authorized a bounded
+exploratory shred-early live trial without waiting for the missing positive
+predicted-major/client sample. [The completed trial](shred-early-live-2026-11-11.md)
+has1169broadcasts,1success/1168reverts,complete exact-manifest results,and17newATA
+created under separate authorization. All6activatedBursts used executed evidence.
+One Legacy major prediction matches execution with10.548ms main-loop lead but no
+predicted Trigger. Preserve that distinction;do not claim prediction activation
+was accepted or repeat the expired live authorization automatically.
 
 The [post-24-byte ten-minute no-send observation](shred24-client-sim-2026-11-11.md)
 now includes an executed-fallback Trigger through continuous local wallet readiness,

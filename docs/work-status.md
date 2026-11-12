@@ -1,5 +1,75 @@
 # Current work status
 
+## Operator-authorized Shred live trial — 2026-11-11/12 (complete; prediction activation unverified)
+
+User explicitly requested10-minute real shred-early Smoke without waiting for a
+positive predicted-major sample,and authorized up to30NEW target ATAs excluding
+existing accounts. This supersedes the prior test-stage sequencing for this trial;
+the predicted-major acceptance gate remains unverified,not silently passed.
+Runtime protections and manual operator Executor launch remain mandatory.
+Base4507f7186d89b303179e83689f5ce8e214a8279c,initially clean.
+Run `/root/mev/arb-runtime/runs/shred-early-live-10m-20261111T154458Z-be0702`.
+[Detailed results and six signature/latency pairs](shred-early-live-2026-11-11.md).
+
+The existing public management journal has50records;ADR-092 minimally permits
+explicit max80(default50 unchanged) so30additional targets can be admitted.
+This is directory capacity,not creation permission. Preserve ownership/history
+and all rent/fee/24h/per-run guards;no account closing. Update adjacent env comment
+and add80/81/0 boundary regression. No Program/ABI/strategy/send cadence change.
+Actual envelope600s/30000broadcast limit,Burst10s/500attempts/20ms,dynamic0.005..0.25
+WSOL,CU350000,price300micro-lamports,tip5000lamports,newATA30,rent0.2SOL,
+rolling24h100creations,cumulative maintenancefee0.2SOL,closefalse.
+Rust/Cargo1.89.0;39wallet regressions+13Executor binary tests passed,strict workspace
+all-targetClippy,fmt/diff and all3Release locked/offline builds passed. A new full
+workspace attempt was intentionally interrupted at the unrelated long-running
+Monitor4000-attempt pressure test;that attempt is incomplete,not passed. Prior
+baseline workspace evidence remains separately recorded. Logs retained in run.
+Current native configuration-only preflight passes600s/30000,Burst10s/500,newATA30,
+catalog80,closefalse;no signer/RPC/send performed by that helper.
+
+Startup wrapper/observer identity race was corrected before any Executor launch;
+first preparation logs/DB retained in `startup-attempt-1`. Monitor→Searcher then
+started with confirmed application process identity. At23:55:26.511Asia/Shanghai,
+readiness accepted:Synced/source-ready,full-accounthealthy,READY8,stable84.3s,
+Entry traffic/history ready and dependencies alive. User manually launched real
+Executor at23:56:38;wallet startup19.166s,51READY. Actual trading window2026-11-11
+23:56:57.395–2026-11-12 00:06:57.395Asia/Shanghai. Duration-limit stop,0exitcodes
+forExecutor/tee/report/completeness/latency;ownedapps stopped00:07:02.940,manual
+proxy left running then. On interrupted-report recovery,no app/proxy was running;
+none restarted. All artifacts retained;no extra send/account action on recovery.
+
+Exact600s:264MaterialEvents/260unique signatures,193outsideintersection,21local
+prewarm skips,1Pump-accountrejection,17published/received,32without terminalstage
+(Unknown). All17Triggers executed;11walletcertificate-missing skips,6Bursts/3tokens.
+1169builds/broadcasts/ACKs:1success,1168reverts(921NoProfitableDirection,
+245QuoteIncomplete,2ProgramFailedToComplete each350000CU),0expired/unresolved.
+All1169terminal/details/financial/index records complete,DBquick_check=ok,manifest
+identities exact. Gross+2909351lamports,fees5967745,actualtip5000,
+arbitrage net−3063394lamports. The success(Burst5)nets+2899246lamports individually.
+367tick skips correlate with context-refresh waiting,not Sender capacity;4Bursts
+endcontextfailure/2timeout. Actualwhole-windowrate1.95TPS,not sustained50TPS.
+
+20run creation reservations/17verified successful newATA,0closures/no pending;
+rent25735280lamports and maintenancefees85000separate from arbitrage costs.
+Finalcatalog80,READY66,capacitydeferred0;no ownership record cleanup. Netincluding
+maintenancefees−3148394lamports,excluding separately locked rent.
+
+One supportedLegacy major prediction:slot468182550,cohort468182549/version1845,
+prediction1096bps/executed1092bps,Entry→mainloop378us,rawreceiptlead10.926ms,
+prediction-ready lead10.548ms. It generated no predictedTrigger;original selection/
+new-pool admission outcome was not recorded,do not guess a causal gate. Same
+signature executed fallback later cold-skipped.363numeric pairs total,errorP50=0/
+P95=1bps,readyLeadP50=12.579ms/P95=36.713ms;full predicted→send remains unverified.
+
+Periodic counterwindow23:56:02.188–00:06:02.187starts55.207s before actualtrading:
+43728batches/1472812wiretx,0decode reject,1062stateMiss/2659impactfail,
+447nonmaterial/1material. Exactwindow34intentrejects;no observed rawfull,
+disconnect/429/frameerror. Background719baselinereads/177minimum-slotfailures,
+eventRPCfallback0.119/119source-readysamples. SixreadonlypostrungetBlock queries
+matched all originaltargetindexes;full signatures/slots/indexes/latencies saved.
+Detect→firstsubmit forBursts1..6:188/190/128/64/213/212ms;ACK adds17/11/13/14/15/12ms.
+Precise chain execution milliseconds remainUnknown. No commit/push or new trial.
+
 ## Post-24-byte early no-send observation — 2026-11-11 (complete; predicted gate OPEN)
 
 Base02901f2dff11461cdf739ca11b35c4315231643c,initially clean. User restarted proxy

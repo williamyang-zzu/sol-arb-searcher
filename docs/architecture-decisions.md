@@ -2530,3 +2530,29 @@ IDL definition. Preserve protocol/Executor pins,Program and SDK/toolchain baseli
 The isolated engine is test tooling only. No new RPC on event paths,spending,
 real send,fees,amounts,concurrency or strategy change. Numeric/major/client/live
 acceptance still require their own evidence;this ADR does not authorize Smoke.
+
+## ADR-092: Explicit wallet catalog headroom for additional Smoke accounts
+
+Date:2026-11-11. Status:accepted for the operator-authorized bounded live trial.
+
+The operator explicitly authorized up to30new target ATAs excluding existing
+accounts. The current journal retains50records;the previous configurable maximum
+of50would defer new targets despite the independent Smoke creation allowance.
+Permit an explicit directory capacity up to80 while retaining default50. Set80
+only for this run;this counts all ownership descriptors and is not30guaranteed
+creations. Preserve journal records,ownership proofs,finite readiness,rolling24h
+creation counts,cumulative maintenance fees,rent reservations and the independent
+Smoke30 limit. A fresh monotonic run epoch resets only the per-run creation count.
+No record deletion,automatic closure,spending permission or send follows from
+capacity alone. Existing separate mutation/budget/acknowledgement guards apply.
+
+The operator also explicitly elected a10-minute exploratory shred-early live
+Smoke despite the remaining real major-prediction/client acceptance gap. Record
+that gap unchanged;this changes the authorized test stage,not its evidence or
+the fail-closed runtime checks. Executor remains an operator manual launch.
+
+The [completed trial](shred-early-live-2026-11-11.md) retained80catalog descriptors,
+confirmed17newATAs within20creation reservations and performed no closures.
+Exact-manifest results are complete;the one matched major prediction produced
+no predicted Trigger. Live execution success does not supersede that remaining
+prediction-activation acceptance limitation or authorize another live run.
