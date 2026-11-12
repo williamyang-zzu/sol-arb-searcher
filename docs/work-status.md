@@ -1,5 +1,24 @@
 # Current work status
 
+## Successful execution archived in Executor milestones — 2026-11-12
+
+User requested the completed live run's successful transaction be retained in
+the sibling Executor milestone/test corpus. Executor base50266bc7d39b650586d8003965b21fcf9a161266,
+initially clean;no root/nestedAGENTS.md found there. One readonly getTransaction
+through the existing internally loaded MONITOR_RPC_URL verifies slot468184099,
+index271,330328CU,fee5105,tip5000,gross2909351/net2899246lamports,unchanged trader
+target-token balances. Public DynamicAmountSelected selects Meteora→Pump,
+actual27020682/output29930033,largestComplete27020682,visitedBins16,boundaries6.
+Raw capture/event evidence saved in the existing live run directory.
+
+Updated only sibling docs/mainnet-milestones.md,existing JSON success fixture,
+README milestone summary and integration README count.11success samples;old10
+and rollback unchanged. Offline JSON/event/amount/fee/balance consistency and
+gitdiff checks passed. Node/npm/node_modules absent;the npm offline/typecheck/
+archive suites were not run,no software installed. No Program/ABI/dependency
+change,send,account action,commit or push. This is historical transaction/event
+evidence,not complete historical prestate or deterministic replay.
+
 ## Operator-authorized Shred live trial — 2026-11-11/12 (complete; prediction activation unverified)
 
 User explicitly requested10-minute real shred-early Smoke without waiting for a
