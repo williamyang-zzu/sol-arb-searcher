@@ -1,5 +1,37 @@
 # Current work status
 
+## Official AMS Sender HTTP opt-in — implemented/offline verification passed
+
+User explicitly accepted plaintext API-key/signed-transaction transport to the
+official AMS endpoint and requested minimal compatibility development only.
+Base `e2a5a42436ce894545bda92744094842af686c4b`,initially clean. ADR-095 adds
+default-off `HELIUS_SENDER_ALLOW_AMS_HTTP`,restricted to official AMS HTTP port80;
+the existing HTTPS parser/default and all auth/routing/fee/cadence checks remain.
+No actual .env/wallet access,runtime configuration edit,production process start,
+real broadcast,ATA operation,Program/dependency/schema change or commit/push.
+
+New tests cover explicit opt-in,strict bool,origin/path/port/query rejection,
+redacted errors,HTTPS compatibility and actual loopback redirect non-forwarding.
+Initial restricted-sandbox lib run had118passed/10socket-permission failures;
+it is NOT a passing regression. The loopback-enabled full workspace rerun then
+passed541tests/0failed,with3external Surfpool scenarios explicitly ignored/not
+run. The existing Monitor4000-attempt pressure regression completed successfully.
+Ten separate native ExecutorConfig process cases with cleared environments and
+synthetic non-secret settings verify default/explicit AMS,HTTPS,malformed bool,
+FRA/nondefault-port rejection and ordinary-RPC ignore semantics;no dotenv/wallet/
+RPC/send was used. Strict workspace/all-target Clippy,fmt/diff and all3
+`--release --locked --offline` builds passed on project Rust/Cargo1.89.0.
+Existing persistent client,credential-free5s warmer,no redirects,retries,cadence,
+tip/envelope and send/account permissions are retained.
+
+Evidence: `/tmp/ams-http-workspace-tests.log`, `/tmp/ams-http-clippy.log`,
+`/tmp/ams-http-release.log`, `/tmp/ams-http-fmt.log`,
+`/tmp/ams-http-native-config-results.json` and `/tmp/ams-http-verification.json`.
+Only6intended files changed:Sender/config,.env.example and threehandoff/ADR/docs;
+no lock,toolchain,ABI/schema,Program,private runtime configuration or user changes
+were overwritten. Authenticated AMS `/fast`,regional quota,live ACK/landing
+comparison and any new mainnet trial remain unverified and unauthorised.
+
 ## Typed Entry amount exploratory live Smoke — completed 2026-11-12
 
 User explicitly renewed the bounded live/account authorization after the completed

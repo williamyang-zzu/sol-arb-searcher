@@ -55,6 +55,21 @@ impl SenderConfig {
     /// Rejects unknown modes, insecure/non-Helius URLs, missing authentication,
     /// conflicting routing parameters, insufficient tip or zero priority price.
     pub fn parse(mode: &str, endpoint: Option<&str>, tip: u64, price: u64) -> Result<Option<Self>> {
+        Self::parse_with_ams_http(mode, endpoint, tip, price, false)
+    }
+
+    /// Allows plaintext only for the explicitly authorized official AMS origin.
+    /// The default parser remains HTTPS-only; no automatic downgrade is attempted.
+    ///
+    /// # Errors
+    /// Rejects every other HTTP origin and preserves authentication/routing/fee guards.
+    pub fn parse_with_ams_http(
+        mode: &str,
+        endpoint: Option<&str>,
+        tip: u64,
+        price: u64,
+        allow_ams_http: bool,
+    ) -> Result<Option<Self>> {
         if mode == "rpc" {
             return Ok(None);
         }
@@ -81,19 +96,29 @@ impl SenderConfig {
             .query_pairs()
             .filter(|(key, _)| key == "api-key")
             .collect();
-        if url.scheme() != "https"
-            || !hosts.contains(&url.host_str().unwrap_or_default())
+        let permitted_origin = match url.scheme() {
+            "https" => {
+                hosts.contains(&url.host_str().unwrap_or_default())
+                    && url.port().is_none_or(|port| port == 443)
+            }
+            "http" => {
+                allow_ams_http
+                    && url.host_str() == Some("ams-sender.helius-rpc.com")
+                    && url.port().is_none_or(|port| port == 80)
+            }
+            _ => false,
+        };
+        if !permitted_origin
             || url.path() != "/fast"
             || !url.username().is_empty()
             || url.password().is_some()
             || url.fragment().is_some()
-            || url.port().is_some_and(|port| port != 443)
             || routing.len() != 1
             || routing[0].1 != "true"
             || keys.len() != 1
             || keys[0].1.trim().is_empty()
         {
-            bail!("HELIUS_SENDER_URL requires official HTTPS /fast, one api-key and swqos_only=true [endpoint redacted]");
+            bail!("HELIUS_SENDER_URL requires an allowed HTTPS origin or explicitly enabled AMS HTTP, /fast, one api-key and swqos_only=true [endpoint redacted]");
         }
         if !(MIN_SWQOS_TIP_LAMPORTS..=9_223_372_036_854_775_807).contains(&tip) || price == 0 {
             bail!("SWQoS-only requires tip >= 5000 lamports and nonzero CU price");
@@ -566,6 +591,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authenticated_http_never_follows_redirects() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = SenderTransport::new(
+            local_config(origin.local_addr().unwrap()),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let _ = read_body(&mut stream).await;
+            let location = format!(
+                "http://{}/fast?api-key=fixture-only&swqos_only=true",
+                destination.local_addr().unwrap()
+            );
+            stream
+                .write_all(
+                    format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), destination.accept())
+                    .await
+                    .is_err(),
+                "credentials/transaction must not be forwarded to a redirect target"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), origin.accept())
+                    .await
+                    .is_err(),
+                "a redirect must not cause a submission retry"
+            );
+        });
+        let error = transport.broadcast(&prepared(1)).await.unwrap_err();
+        assert_eq!(error.to_string(), "Sender returned HTTP 307");
+        assert!(!format!("{error:#}").contains("fixture-only"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn ten_tps_overlaps_slow_ack_and_rpc_control_stays_on_rpc() {
         let sender_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sender_config = local_config(sender_listener.local_addr().unwrap());
@@ -746,6 +812,121 @@ mod tests {
         assert!(SenderConfig::parse("helius-swqos", Some(good), 4_999, 300).is_err());
         assert!(SenderConfig::parse("helius-swqos", Some(good), 5_000, 0).is_err());
         assert!(SenderConfig::parse("helius-max", Some(good), 1_000_000, 300).is_err());
+    }
+
+    #[test]
+    fn ams_http_is_explicit_and_existing_https_remains_valid() {
+        let http = "http://ams-sender.helius-rpc.com/fast?api-key=fixture-only&swqos_only=true";
+        assert!(SenderConfig::parse("helius-swqos", Some(http), 5_000, 300).is_err());
+        for url in [
+            http,
+            "http://ams-sender.helius-rpc.com:80/fast?api-key=fixture-only&swqos_only=true",
+        ] {
+            let config =
+                SenderConfig::parse_with_ams_http("helius-swqos", Some(url), 5_000, 300, true)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(config.endpoint.scheme(), "http");
+            assert_eq!(config.tip_lamports, 5_000);
+            assert!(!format!("{config:?}").contains("fixture-only"));
+        }
+        for allow in [false, true] {
+            for host in [
+                "sender.helius-rpc.com",
+                "ams-sender.helius-rpc.com",
+                "fra-sender.helius-rpc.com",
+            ] {
+                let https = format!("https://{host}/fast?api-key=fixture-only&swqos_only=true");
+                assert!(SenderConfig::parse_with_ams_http(
+                    "helius-swqos",
+                    Some(&https),
+                    5_000,
+                    300,
+                    allow
+                )
+                .unwrap()
+                .is_some());
+            }
+        }
+        assert!(
+            SenderConfig::parse_with_ams_http("rpc", Some("ignored"), 0, 0, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ams_http_permission_cannot_escape_origin_path_or_port() {
+        for origin in [
+            "http://sender.helius-rpc.com",
+            "http://fra-sender.helius-rpc.com",
+            "http://127.0.0.1",
+            "http://ams-sender.helius-rpc.com.evil.example",
+            "http://ams-sender.helius-rpc.com.",
+            "http://ams-sender.helius-rpc.com:443",
+            "http://ams-sender.helius-rpc.com:8080",
+            "https://ams-sender.helius-rpc.com:80",
+            "http://user@ams-sender.helius-rpc.com",
+            "http://user:fixture-only@ams-sender.helius-rpc.com",
+            "ftp://ams-sender.helius-rpc.com",
+        ] {
+            let url = format!("{origin}/fast?api-key=fixture-only&swqos_only=true");
+            let error =
+                SenderConfig::parse_with_ams_http("helius-swqos", Some(&url), 5_000, 300, true)
+                    .unwrap_err();
+            assert!(!format!("{error:#}").contains("fixture-only"));
+        }
+        for tail in [
+            "/ping?api-key=fixture-only&swqos_only=true",
+            "/fast/extra?api-key=fixture-only&swqos_only=true",
+            "/fast?api-key=fixture-only&swqos_only=true#fragment",
+        ] {
+            let url = format!("http://ams-sender.helius-rpc.com{tail}");
+            assert!(SenderConfig::parse_with_ams_http(
+                "helius-swqos",
+                Some(&url),
+                5_000,
+                300,
+                true
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn ams_http_keeps_authentication_swqos_and_fee_requirements() {
+        let base = "http://ams-sender.helius-rpc.com/fast";
+        for query in [
+            "",
+            "?swqos_only=true",
+            "?api-key=&swqos_only=true",
+            "?api-key=%20&swqos_only=true",
+            "?api-key=fixture-only",
+            "?api-key=fixture-only&swqos_only=false",
+            "?api-key=fixture-only&api-key=another-fixture&swqos_only=true",
+            "?api-key=fixture-only&swqos_only=true&swqos_only=true",
+        ] {
+            let url = format!("{base}{query}");
+            let error =
+                SenderConfig::parse_with_ams_http("helius-swqos", Some(&url), 5_000, 300, true)
+                    .unwrap_err();
+            assert!(!format!("{error:#}").contains("fixture-only"));
+        }
+        let good = format!("{base}?api-key=fixture-only&swqos_only=true");
+        for (tip, price) in [(4_999, 300), (5_000, 0), (u64::MAX, 300)] {
+            assert!(SenderConfig::parse_with_ams_http(
+                "helius-swqos",
+                Some(&good),
+                tip,
+                price,
+                true
+            )
+            .is_err());
+        }
+        assert!(
+            SenderConfig::parse_with_ams_http("helius-max", Some(&good), 1_000_000, 300, true)
+                .is_err()
+        );
     }
 
     #[test]

@@ -12,10 +12,38 @@ HELIUS_SENDER_TIP_LAMPORTS=5000
 ```
 
 The key is a placeholder. Configure the real URL privately, never in Git,
-commands or logs. Require an official Helius HTTPS host, `/fast`, one nonempty
-`api-key` and one `swqos_only=true`. HTTP is deliberately rejected to avoid
-plaintext key transport. Regional HTTPS availability must be confirmed with
-the provider; do not infer it from regional HTTP examples.
+commands or logs. Default validation requires an official Helius HTTPS host on
+port443, `/fast`, one nonempty `api-key` and one `swqos_only=true`. Regional HTTPS
+availability must be confirmed; do not infer it from regional HTTP examples.
+
+ADR-095 adds one independently opt-in exception after the operator explicitly
+accepted plaintext API-key/signed-transaction transport to official AMS:
+
+```ini
+# Illustrative only; privately replace the placeholder. Does not enable sending.
+HELIUS_SENDER_ALLOW_AMS_HTTP=true
+HELIUS_SENDER_URL=http://ams-sender.helius-rpc.com/fast?api-key=YOUR_API_KEY&swqos_only=true
+```
+
+`HELIUS_SENDER_ALLOW_AMS_HTTP` is optional, defaults to false when unset, and
+accepts only `true`/`false`. Empty/malformed values fail startup in helius-swqos
+mode; rpc ignores this setting. It additionally permits only the exact AMS host
+over HTTP on default port80, with the same path/auth/routing/fee checks. Global,
+FRA, other HTTP hosts and nondefault ports remain rejected. It does not choose
+or rewrite the URL, disable HTTPS checks, follow redirects, downgrade on failure,
+or grant real-send/account-operation permissions. Existing mainnet acknowledgments
+and independent ATA budgets still apply. Simulation never uses this exception
+to submit to Sender. No actual private configuration is changed by adding it.
+
+Official documentation lists regional HTTP for backends and global HTTPS with
+automatic nearest-location routing. Public unauthenticated `/ping` probes from
+the operator's AMS machine on2026-11-12 returned small-sample warm medians of
+13.927ms(globalHTTPS),0.469ms(AMSHTTP),6.845ms(FRAHTTP);AMS/FRA HTTPS connections
+were refused in that probe. These are only three warm requests per endpoint,
+not `/fast` authentication,50TPS,forwarding or landing acceptance. Separate
+operator curl results included cold connections and must not be compared as if
+they measured the same path. Source:
+[official endpoints](https://www.helius.dev/docs/sending-transactions/sender#endpoints).
 
 `rpc` ignores Sender settings and adds no tip. `helius-swqos` requires at least
 5,000 lamports tip and a nonzero CU price. Current provider limits are 50
@@ -73,6 +101,8 @@ submissions do not make ordinary RPC monitoring reads credit-free.
 
 - Persistent Rust HTTP client, no redirects, base64 submission,
   `skipPreflight=true`, `maxRetries=0`; no new SDK dependency.
+- HTTPS-only by default; the independently acknowledged AMS HTTP exception is
+  narrowly allowlisted under ADR-095 and never selected automatically.
 - Reduce errors to HTTP status/RPC code/timeout labels; never retain raw
   response bodies or nested credential-bearing errors.
 - Preserve the original signed signature on uncertain ACK and monitor it.

@@ -2662,3 +2662,35 @@ Verify parser/valuation/schema/dedup/scheduler plus old Yellowstone regressions,
 then bounded real Shadow and an independently no-send/no-ATA client observation.
 Historical routed captures do not supply prior account state or positive live
 activation evidence. Any real Smoke requires separate exact authorization.
+
+## ADR-095: Explicit plaintext Sender permission restricted to official AMS
+
+Date:2026-11-12. Status:accepted minimal implementation scope. The operator
+explicitly accepted transmitting the API key and signed transaction over official
+AMS HTTP and authorized development/offline tests,not another real-send run.
+This supersedes ADR-069's unconditional HTTPS requirement only for that origin.
+
+Keep existing HTTPS validation as the default. The optional strict bool
+`HELIUS_SENDER_ALLOW_AMS_HTTP` defaults false when unset; empty/invalid values
+fail Sender configuration. With it true,add only HTTP origin
+`ams-sender.helius-rpc.com:80` and retain exact `/fast`,nonempty single API key,
+single `swqos_only=true`,no userinfo/fragment,tip/priority fee and cadence guards.
+Other plaintext origins,including global/FRA,and nondefault ports stay rejected.
+Ordinary RPC ignores the opt-in. The original public parser stays HTTPS-only;
+the runtime explicitly invokes the policy-aware parser. No URL rewrite,
+automatic downgrade,redirect,retry or fanout follows from accepting plaintext.
+
+Retain the persistent client and credential-free same-origin5s `/ping` warmer.
+Read/control RPC,simulation,ATA permissions,budgets,real-send acknowledgments,
+Program/ABI,Trigger/Monitor schemas,amounts,fees and concurrency are unchanged.
+Private configuration must be changed by the operator;never inspect/copy the
+real key or wallet as part of compatibility verification.
+
+Rationale:official Helius backend guidance lists regional HTTP,and read-only
+small-sample probes from this AMS host found a faster local `/ping` response.
+This is evidence for an endpoint experiment,not proof of faster authenticated
+`/fast`,ACK-to-Leader propagation or same-slot landing. Do not broaden to every
+regional HTTP endpoint or silently drop authentication to evade plaintext risk.
+Test default rejection,explicit admission,origin/path/port/query attacks,
+redacted errors,unchanged HTTPS/fee guards and loopback redirect non-forwarding.
+Actual regional authenticated/live acceptance requires separate authorization.
