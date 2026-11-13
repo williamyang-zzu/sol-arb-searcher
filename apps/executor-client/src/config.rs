@@ -384,8 +384,8 @@ fn validate_smoke_limits(
     if !(1..=30_000).contains(&max_broadcasts) {
         bail!("SMOKE_MAX_BROADCASTS must be between 1 and 30000");
     }
-    if max_new_target_atas > 50 {
-        bail!("SMOKE_MAX_NEW_TARGET_ATAS must not exceed 50");
+    if max_new_target_atas > 60 {
+        bail!("SMOKE_MAX_NEW_TARGET_ATAS must not exceed 60");
     }
     if report_file.as_os_str().is_empty() {
         bail!("SMOKE_REPORT_FILE must not be empty");
@@ -538,7 +538,7 @@ mod tests {
         let path = || PathBuf::from("target/smoke.json");
         assert!(validate_smoke_limits(0, 1, 0, path()).is_err());
         assert!(validate_smoke_limits(1, 0, 0, path()).is_err());
-        assert!(validate_smoke_limits(1, 1, 51, path()).is_err());
+        assert!(validate_smoke_limits(1, 1, 61, path()).is_err());
         assert!(validate_smoke_limits(1, 1, 0, PathBuf::new()).is_err());
     }
 
@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(smoke.max_broadcasts, 15_000);
         assert_eq!(smoke.duration, Duration::from_secs(300));
         assert_eq!(smoke.max_new_target_atas, 10);
-        assert!(validate_smoke_limits(300, 15_000, 51, path()).is_err());
+        assert!(validate_smoke_limits(300, 15_000, 61, path()).is_err());
         assert!(validate_smoke_limits(3_601, 15_000, 10, path()).is_err());
     }
 
@@ -573,8 +573,23 @@ mod tests {
         assert_eq!(smoke.max_broadcasts, 30_000);
         assert_eq!(smoke.max_new_target_atas, 10);
         assert!(validate_smoke_limits(600, 30_001, 10, path()).is_err());
-        assert!(validate_smoke_limits(600, 30_000, 51, path()).is_err());
+        assert!(validate_smoke_limits(600, 30_000, 61, path()).is_err());
         assert!(validate_smoke_limits(3_601, 30_000, 10, path()).is_err());
+    }
+
+    #[test]
+    fn twenty_minute_smoke_accepts_sixty_new_atas_with_one_second_bursts() {
+        let path = || PathBuf::from("target/smoke.json");
+        let limits = validate_smoke_limits(1_200, 30_000, 60, path()).unwrap();
+        assert_eq!(limits.max_new_target_atas, 60);
+        assert_eq!(limits.duration, Duration::from_secs(1_200));
+        assert!(validate_smoke_limits(1_200, 30_000, 61, path()).is_err());
+        assert!(validate_smoke_limits(1_200, 30_001, 60, path()).is_err());
+        assert!(validate_smoke_limits(1_200, 30_000, 50, path()).is_ok());
+        let burst = validate_burst_policy(1_000, 50, 1_000, 200).unwrap();
+        assert_eq!(burst.duration, Duration::from_secs(1));
+        assert_eq!(burst.max_transactions, 50);
+        assert!(validate_burst_policy(1_000, 50, 1_001, 200).is_err());
     }
 
     #[test]

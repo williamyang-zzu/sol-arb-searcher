@@ -2742,3 +2742,30 @@ true zero-bps estimate;zero cannot become a valid execution Trigger. Fine-graine
 normal rejection counters use existing bounded diagnostic exports,not fake
 positive values or a new generic wire map. All3binaries are rebuilt together.
 A historical amount-only mainnet result is not predicted-movement acceptance.
+
+
+## ADR-097: Explicit bounded Smoke admission for sixty new target ATA attempts
+
+Date:2026-11-13. Status:accepted for the operator-authorized20minute mainnet
+Smoke. The preceding real10minute run allowed30new target ATA attempts;the
+operator requests twice that allowance. Raise only the Smoke parser ceiling
+from50to60;the value remains required only in Smoke mode,0is allowed,and
+existing lower limits remain valid.61must reject. Default-off send/account
+permissions,30000total broadcasts,3600second maximum run,80maximum wallet
+directory,rolling creation/rent/maintenance budgets and ownership protections
+remain independent. No directory expansion or default permission change.
+
+The run explicitly selects1200seconds,1second/50attempt Bursts and1000ms
+activation age. The operator separately confirmed a300second idle grace for
+this run so safe managed-account reclamation can occur within the window;
+the code default3600seconds is unchanged. Creation/closing are both explicitly
+authorized for this run within the prior durable budgets. Actual closure still
+requires managed provenance,zero balance/no references,drain/finality checks
+and verified receipt before the slot/rent is released. No automatic legacy
+ownership promotion,record deletion,current-event rescue or Program change.
+The [completed run](shred-impact-live-2026-11-13.md) records14confirmed creates/
+45closes with no pending operation and221reverted arbitrage broadcasts. All6
+Bursts use executed fallback;new-policy predicted activation remains unverified.
+Reclamation proves safe capacity release in this trial,not stable readiness:
+wallet certificate-missing/expired skips and repeated zero-READY samples require
+a separate renewal/control-scheduling fix. No further live run is authorized.

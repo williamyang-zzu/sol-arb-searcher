@@ -2,7 +2,16 @@
 
 Current Entry admission: [predicted movement with inherited amount floor](shred-impact-admission.md),ADR-096. It supersedes amount-only admission and its executed-fallback veto;new verification is tracked separately in work-status.md. Earlier amount-only trials below are historical,not acceptance of this change.
 
-Latest bounded live result:
+Latest movement-policy live trial:
+[2026-11-13 twenty-minute Smoke](shred-impact-live-2026-11-13.md).
+221 broadcasts all ACK and reverted, complete chain/financial/index results;
+all six Bursts use executed fallback. None of 264 numeric Entry predictions
+qualifies, so new-policy predicted activation/landing remains unverified.
+Separately authorized account lifecycle produces 14 creates/45 closes with
+confirmed receipts, but wallet certificate continuity fails under reclamation.
+The exact live authorization ended with that run; it does not authorize another.
+
+Historical amount-only live result:
 [typed Entry amount Smoke2026-11-12](shred-amount-live-2026-11-12.md).
 One directLegacy amount intent activated a real Burst and52broadcasts;all52
 reverted QuoteIncomplete and context-failure protection stopped that Burst.
@@ -11,11 +20,12 @@ Amount→Trigger→client→Sender→chain activation is demonstrated for that L
 sample;complete amount-origin quotes and real v1/router activation remain OPEN.
 The exploratory live authorization was exact and expired with this600s run.
 
-Current Entry admission update: [typed large-trade intents](shred-large-trade-intents.md)
+Historical Entry admission update: [typed large-trade intents](shred-large-trade-intents.md)
 (ADR-094). [2026-11-12 acceptance](shred-large-trade-acceptance-2026-11-12.md)
 records real Shadow and one amount-origin no-send Burst; all4simulations were
-QuoteIncomplete, so complete quote/fill and real v1/CPI activation remain open. It replaces the Entry movement
-threshold with nominal amount admission and adds bounded known-router attribution.
+QuoteIncomplete, so complete quote/fill and real v1/CPI activation remain open. It replaced the Entry movement
+threshold with nominal amount admission before ADR-096 superseded that policy,
+and added bounded known-router attribution.
 Yellowstone-only movement behavior and unknown executed fallback remain. Trigger
 v4/Monitor v6 require coordinated binaries; older sections below describe the
 retained impact diagnostics/history and must not override this newer admission.

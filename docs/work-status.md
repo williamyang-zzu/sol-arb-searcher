@@ -1,5 +1,89 @@
 # Current work status
 
+## Impact-policy 20-minute live Smoke — completed 2026-11-13
+
+Base HEAD `b5ac81b114f69a884a01d7bea3d34066d8c978da` was initially clean.
+The operator renewed real-send and ATA create/close authorization. ADR-097
+minimally raises only the Smoke new-target-attempt ceiling from 50 to 60,
+with precise example comments and a boundary regression: 61 rejects and old
+lower values remain valid. No dependencies, locks, ABI, Program, private `.env`,
+fees or concurrency changed. No commit/push was performed. Actual Rust/Cargo
+1.89.0, 143 Executor tests, strict locked/offline workspace/all-target Clippy,
+formatting, all three latest locked/offline Release builds and four isolated
+Bash launcher cases passed. The preceding 547-workspace-pass/3-external-ignored
+result was not rerun for this parser boundary; the zsh fixture was not run
+because zsh is absent.
+
+Run: `/root/mev/arb-runtime/runs/shred-impact-live-20m-20261113T092035Z-8ca924`.
+Profile: 1200 seconds/30000 broadcasts; 1-second/50-attempt Bursts, 20 ms spacing,
+1000 ms activation age; new ATA cap 60, directory 80, rent 0.2 SOL, rolling
+24-hour creations 100, cumulative maintenance 0.2 SOL. The operator separately
+approved 300-second idle grace for this run; code default 3600 remains unchanged.
+Native configuration preflight explicitly aligns Entry movement/amount policy
+with actual executed policy; private thresholds are not reproduced here.
+AMS HTTP SWQoS-only, dynamic 0.005–0.25 WSOL, best-direction, CU 350000,
+price 300 micro-lamports and tip 5000 lamports are retained.
+
+The operator manually launched Executor at 17:28:35 Asia/Shanghai. Native
+Send/create=true/close=true matches authorization. Actual trading window:
+17:28:58.820097–17:48:58.820097, excluding 23094 ms of wallet startup.
+654 executed Material Events; 15 Triggers all received; six Bursts/two Tokens.
+All activation sources are executed Yellowstone fallback, with zero predicted
+Triggers. 221 unique broadcasts all ACK and revert: 164 NoProfitableDirection,
+57 QuoteIncomplete; zero success/expired/unknown. Terminal, details, financial
+and index records are complete. Release Monitor exact-manifest export, client,
+tee, completeness and latency-export exit codes are all zero. Fees 1128205
+lamports, actual tip/gross WSOL zero, net −1128205. Average CU 87327; ACK P50/P95
+recorded 0 ms (sub-ms counter resolution), max 2 ms. There are 33 context-refresh
+skipped ticks and no explicit sender-capacity/stale-blockhash skip markers.
+All Bursts time out without extension. First detect→submit: 57/77/41/71/229/172 ms;
+first ACK: 0–1 ms; all first transactions land in target slot +1. Original/first
+signatures, slots, zero-based indexes and local stage timestamps are saved.
+
+59 confirmed immutable account receipts: 14 creates/45 closes, no pending
+operation. Rent paid 21168360, returned 68072000 and maintenance fees 295000
+lamports are separate from arbitrage fees. Directory 80→56, Managed 62→31,
+LegacyUnverified 15 unchanged; last diagnostics: 52 READY, 39 required, zero
+deferred. The new-attempt cap is not a required creation count. Safe reclamation
+and later admission are demonstrated, but stable wallet readiness is **not
+passed**: 17 of 38 native diagnostic samples show zero READY. Nine client
+misses: six entry-not-admitted, one certificate-missing, two certificate-expired.
+Shared bounded query budget and awaited actor control work provide a concrete
+renewal contention path; per-operation causal attribution remains unmeasured.
+Last wallet diagnostics show 1134 RPC admissions/zero errors. Cumulative fee
+value 605000 lamports must not be assigned entirely to this run.
+
+264 persisted Entry predictions: 256 successful-target matches/eight known
+failed targets/zero unmatched; all have strictly-prior version proofs.
+244 movement matches are exact; residuals span −19…+79 bps. Zero predictions
+qualify both conditions; 229 amount-passing weak-impact observations are
+filtered. Matched receipt lead P50/P95: 13.108/39.718 ms; estimate-ready:
+11.880/38.831 ms. Actual new-policy predicted Burst/landing/profit remains
+unverified. All 240 source samples are ready; Searcher READY 52–63; event RPC
+fallback delta zero. A separate periodic interval reports 1184 background
+baseline reads/358 minimum-slot failures/zero rate-limit counters. No explicit
+429/frame/disconnect/raw-Entry-full logs, but 600 intent drops and 72481
+best-effort diagnostic try-lock misses preclude zero-loss claims. DB quick_check
+is ok; source/all three binary hashes match. Owned apps/observer stopped by
+17:49:03.845; the original manual proxy is retained and host identity verified.
+All files are preserved; no rerun occurred.
+
+Same-signature follow-up now establishes why those six Burst targets did not
+use Entry: all six arrive first and decode as v1, but five unadapted wrappers
+(`6Vo324…GuTAB` twice, `FLASHX8…PtxB9` three times) fail target prefilter;
+one Jupiter route_v2 passes plan prefilter/lookup then fails full router
+extraction. All stop before cohort/impact checks, distinct from the 264 numeric
+predictions. Six bounded post-window configured-Monitor-RPC transaction reads
+confirm inner Pump calls for the wrappers; exact Jupiter account rejection
+predicate remains untyped. Evidence: `six-burst-shred-rejections.json` and
+`six-target-attribution.json` in the same run. No code change or trading restart.
+
+Next priority: wallet certificate renewal continuity during create/close,
+retaining safety and budgets, with separate validation of any fix. One detected
+route's unrecorded downstream disposition remains Unknown, not a missing chain
+result. Full report, six Burst references and evidence:
+[shred-impact-live-2026-11-13.md](shred-impact-live-2026-11-13.md).
+
 ## Entry predicted movement admission — implemented; full client simulation OPEN
 
 2026-11-13,ADR-096,base48ad70de574a153a8995a86c9b9e8ff1a76f6c54(initially clean).
