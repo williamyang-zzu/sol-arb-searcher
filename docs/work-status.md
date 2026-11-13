@@ -1,5 +1,24 @@
 # Current work status
 
+## Sender HTTP variable rename — 2026-11-13, verified
+
+Operator narrowed this task to configuration naming/comments only. Runtime
+now reads `HELIUS_SENDER_ALLOW_REGIONAL_HTTP`;the former
+`HELIUS_SENDER_ALLOW_AMS_HTTP` name is no longer consumed,no alias is added.
+Default-off/strict bool and current AMS-only HTTP allowlist are unchanged;
+FRA/EWR/other HTTP are not enabled by renaming. Private configuration is left
+for the operator to rename. Only the config key/error/test expectation and
+matching .env.example/operations/ADR notes change. No Sender transport logic,
+actual .env/wallet,services,sending,account operations,dependencies or Program
+changes. Base `be49ead1e280686dc1d433b3073bed33cefb67f7`,initially clean;
+only5intended files changed and sender.rs itself is unchanged. Targeted config
+tests11passed/0failed,strict workspace/all-target Clippy,fmt/diff and all3
+locked/offline Release builds passed on project Rust1.89.0. Evidence:
+`/tmp/regional-http-rename-tests.log`, `/tmp/regional-http-rename-clippy.log`,
+`/tmp/regional-http-rename-release.log`, `/tmp/regional-http-rename-fmt.log`.
+The older541-test record below belongs to the preceding AMS implementation;
+full workspace/provider/live tests were not repeated for this name-only change.
+
 ## Official AMS Sender HTTP opt-in — implemented/offline verification passed
 
 User explicitly accepted plaintext API-key/signed-transaction transport to the

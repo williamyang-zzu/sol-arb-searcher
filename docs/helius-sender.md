@@ -21,11 +21,11 @@ accepted plaintext API-key/signed-transaction transport to official AMS:
 
 ```ini
 # Illustrative only; privately replace the placeholder. Does not enable sending.
-HELIUS_SENDER_ALLOW_AMS_HTTP=true
+HELIUS_SENDER_ALLOW_REGIONAL_HTTP=true
 HELIUS_SENDER_URL=http://ams-sender.helius-rpc.com/fast?api-key=YOUR_API_KEY&swqos_only=true
 ```
 
-`HELIUS_SENDER_ALLOW_AMS_HTTP` is optional, defaults to false when unset, and
+`HELIUS_SENDER_ALLOW_REGIONAL_HTTP` is optional, defaults to false when unset, and
 accepts only `true`/`false`. Empty/malformed values fail startup in helius-swqos
 mode; rpc ignores this setting. It additionally permits only the exact AMS host
 over HTTP on default port80, with the same path/auth/routing/fee checks. Global,
@@ -34,6 +34,11 @@ or rewrite the URL, disable HTTPS checks, follow redirects, downgrade on failure
 or grant real-send/account-operation permissions. Existing mainnet acknowledgments
 and independent ATA budgets still apply. Simulation never uses this exception
 to submit to Sender. No actual private configuration is changed by adding it.
+
+On2026-11-13 the operator requested a name/comment-only migration. Rename the
+former `HELIUS_SENDER_ALLOW_AMS_HTTP` setting to the name above;the old name is
+no longer read. The generic name does not expand the current AMS-only HTTP
+allowlist. Other regions still require a separate implementation change.
 
 Official documentation lists regional HTTP for backends and global HTTPS with
 automatic nearest-location routing. Public unauthenticated `/ping` probes from

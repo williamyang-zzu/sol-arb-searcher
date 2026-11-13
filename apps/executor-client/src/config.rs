@@ -264,7 +264,11 @@ fn sender_config(price: u64, interval: Duration) -> Result<Option<SenderConfig>>
         env::var("HELIUS_SENDER_URL").ok().as_deref(),
         parse("HELIUS_SENDER_TIP_LAMPORTS", "5000")?,
         price,
-        ams_http_opt_in(env::var("HELIUS_SENDER_ALLOW_AMS_HTTP").ok().as_deref())?,
+        ams_http_opt_in(
+            env::var("HELIUS_SENDER_ALLOW_REGIONAL_HTTP")
+                .ok()
+                .as_deref(),
+        )?,
     )?;
     if interval < Duration::from_millis(20) {
         bail!("Sender interval must be at least 20 ms for the standard 50 TPS allowance");
@@ -276,7 +280,7 @@ fn ams_http_opt_in(value: Option<&str>) -> Result<bool> {
     value
         .unwrap_or("false")
         .parse()
-        .context("invalid HELIUS_SENDER_ALLOW_AMS_HTTP; expected true or false")
+        .context("invalid HELIUS_SENDER_ALLOW_REGIONAL_HTTP; expected true or false")
 }
 
 fn amount_selection_config() -> Result<AmountSelectionConfig> {
@@ -513,7 +517,9 @@ mod tests {
         assert!(ams_http_opt_in(Some("true")).unwrap());
         for value in ["", "1", "yes", "TRUE", " true", "fixture-only"] {
             let error = ams_http_opt_in(Some(value)).unwrap_err();
-            assert!(error.to_string().contains("HELIUS_SENDER_ALLOW_AMS_HTTP"));
+            assert!(error
+                .to_string()
+                .contains("HELIUS_SENDER_ALLOW_REGIONAL_HTTP"));
             assert!(!format!("{error:#}").contains("fixture-only"));
         }
     }

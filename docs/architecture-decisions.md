@@ -2665,13 +2665,18 @@ activation evidence. Any real Smoke requires separate exact authorization.
 
 ## ADR-095: Explicit plaintext Sender permission restricted to official AMS
 
+2026-11-13 naming update:the operator requested only renaming the opt-in to
+`HELIUS_SENDER_ALLOW_REGIONAL_HTTP` and synchronizing comments. The former
+`HELIUS_SENDER_ALLOW_AMS_HTTP` name is retired without an alias. Current origin
+permissions stay AMS-only;the regional name alone grants no additional hosts.
+
 Date:2026-11-12. Status:accepted minimal implementation scope. The operator
 explicitly accepted transmitting the API key and signed transaction over official
 AMS HTTP and authorized development/offline tests,not another real-send run.
 This supersedes ADR-069's unconditional HTTPS requirement only for that origin.
 
 Keep existing HTTPS validation as the default. The optional strict bool
-`HELIUS_SENDER_ALLOW_AMS_HTTP` defaults false when unset; empty/invalid values
+`HELIUS_SENDER_ALLOW_REGIONAL_HTTP` defaults false when unset; empty/invalid values
 fail Sender configuration. With it true,add only HTTP origin
 `ams-sender.helius-rpc.com:80` and retain exact `/fast`,nonempty single API key,
 single `swqos_only=true`,no userinfo/fragment,tip/priority fee and cadence guards.
