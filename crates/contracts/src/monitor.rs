@@ -792,4 +792,28 @@ mod tests {
         event.payload.burst_end_reason = Some(MonitorBurstEndReason::Timeout);
         assert_eq!(event.validate(), Ok(()));
     }
+    #[test]
+    fn zero_predicted_movement_is_valid_monitor_evidence_without_a_fake_positive_trigger() {
+        let mut event = event();
+        event.payload = MonitorEventPayload::new(MonitorStage::ShredPredicted);
+        event.payload.trigger_id = Some(TriggerId([1; 32]));
+        event.payload.target_mint = Some(Address::new([2; 32]));
+        event.payload.trigger_venue = Some(TriggerVenue::Pump);
+        event.payload.trigger_pool = Some(Address::new([3; 32]));
+        event.payload.trigger_slot = Some(100);
+        event.payload.trigger_signature = Some("public-target".into());
+        event.payload.trigger_trade_side = Some(MonitorTradeSide::Buy);
+        event.payload.trigger_trade_quote_lamports = Some(50_000_000);
+        event.payload.trigger_price_move_bps = Some(0);
+        event.payload.trigger_reason = Some(crate::TriggerReason::PriceMovement);
+        event.payload.trigger_evidence = Some(crate::TriggerEvidence::Predicted {
+            state_slot: 99,
+            state_version: 1,
+            instruction_index: 0,
+        });
+        assert!(event.validate().is_ok());
+        let roundtrip: MonitorEvent =
+            serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        assert_eq!(roundtrip.payload.trigger_price_move_bps, Some(0));
+    }
 }

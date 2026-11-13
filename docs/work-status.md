@@ -1,5 +1,59 @@
 # Current work status
 
+## Entry predicted movement admission — implemented; full client simulation OPEN
+
+2026-11-13,ADR-096,base48ad70de574a153a8995a86c9b9e8ff1a76f6c54(initially clean).
+User approved complete local single-pool impact plus an inherited amount floor.
+New Entry overrides inherit actual executed policy when unset;old explicit
+amount overrides remain effective and need private operator migration. No
+actual .env edit,dependency/toolchain/lock/IDL/Program/fee/cadence change or
+commit/push. Pure Yellowstone unchanged;low/unknown predictions cannot veto its
+executed fallback,published-event dedup and bps preemption retained. Full local
+cohorts and checked fee-free single-hop projections implemented;unknown output
+fees,CPI,protocol-v2 and unsupported state remain fail closed.
+
+Rust/Cargo1.89.0:547workspace tests passed/0failed,3external Surfpool explicitly
+ignored/not run. Existing Monitor4000-attempt stress test completed. Strict
+locked/offline workspace/all-target Clippy,fmt,all3locked/offline Release builds
+passed. Initial sandbox socket failures were not passes;authorized loopback
+rerun resolved them. Detailed code boundary:[shred-impact-admission.md](shred-impact-admission.md).
+
+Real Shadow15:52:30–16:02:31Asia/Shanghai,601.1seconds:135predictions,
+132successful-execution matches/3failed targets/0unmatched,122exact movements,
+other residuals−8…+1bps.1both-gate sample exactly matches executed amount/movement;
+receipt/estimate-ready leads7.594/6.927ms. All135strictly-prior proofs. No Executor.
+Run `/root/mev/arb-runtime/runs/shred-impact-shadow-10m-20261113T074924Z-7de816`.
+
+Early simulation16:05:41–16:15:41Asia/Shanghai,600.3seconds after stable source/
+route/history and local wallet readiness:151predictions,147execution matches/
+4failed targets/0unmatched;133exact movements,other residuals−10…+2bps.1qualifying
+prediction(3.568516823SOL,1224bps)matches exactly and publishes/delivers a Trigger,
+estimate-ready9.807ms before Yellowstone.14Triggers(1predicted/13executed),but
+0Bursts/builds/simulations. All14client ingress misses:entry-not-admitted.
+Wallet catalog80full(62Managed/15Legacy/3External),20current requirements deferred;
+existing guards prohibit simply forgetting managed/unknown records.6bounded
+public-key-only EXECUTOR_RPC_URL audit calls show this target's ATA currently
+absent,mint/sharedWSOL valid;this is not historical ingress proof. No wallet file
+loaded by audit. Client Simulate and ATA preparation/create/close independently
+disabled;0broadcasts/0account operations,client exit0. Allowned apps stopped,
+manual proxy left running. Run:
+`/root/mev/arb-runtime/runs/shred-impact-early-sim-10m-20261113T075225Z-61050e`.
+
+Both121/121source-ready samples,eventRPCfallback0,no explicit429/frame/reconnect
+in exact windows.192/156intent-drop logs and38131/32491diagnostic try-lock misses
+preclude zero-loss claims;separate periodic intervals/counts are documented.
+SQLite checks/source+binary hashes match at capture. Final public example comment
+clarification preserves active assignments and binaries,with measured example
+snapshot and before/after evidence;actual .env untouched. Full report and paths:
+[shred-impact-acceptance-2026-11-13.md](shred-impact-acceptance-2026-11-13.md).
+
+**Not passed:**complete predicted Trigger→wallet READY→build→simulation;no actual
+new-policy send/landing/profit or real qualified routed/v1 activation acceptance.
+Next resolve bounded wallet catalog/account preparation under separate scope and
+spending authorization,or observe a fresh independent event for existing ready
+accounts. Do not replay cold/expired events,relax gates,expand capacity,delete
+ownership records or enable account operations implicitly. No further run started.
+
 ## AMS HTTP 10-minute live Smoke — completed 2026-11-13
 
 User renewed the preceding 10-minute mainnet Smoke authorization after privately

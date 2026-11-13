@@ -172,7 +172,8 @@ impl SearcherConfig {
             &env::var("SEARCHER_SELECTION_MODE").unwrap_or_else(|_| "material-event".to_owned()),
         )?;
         let shred = crate::shred::config::ShredConfig {
-            minimum_trade_quote_lamports: 5_000_000_000,
+            minimum_trade_quote_lamports: 1,
+            minimum_price_move_bps: 1,
             mode: env::var("SEARCHER_SIGNAL_MODE")
                 .unwrap_or_else(|_| "yellowstone".to_owned())
                 .parse()?,
@@ -185,14 +186,6 @@ impl SearcherConfig {
             cache_capacity: parse("SEARCHER_SHRED_ACCOUNT_CACHE_CAPACITY", "512")?,
             max_visited_bins: parse("SEARCHER_SHRED_MAX_VISITED_BINS", "256")?,
         };
-        let mut shred = shred;
-        shred.minimum_trade_quote_lamports = crate::shred::config::minimum_trade_quote(
-            shred.mode,
-            env::var("SEARCHER_SHRED_MIN_TRADE_QUOTE_LAMPORTS")
-                .ok()
-                .as_deref(),
-        )?;
-        shred.validate()?;
         if shred.mode != crate::shred::config::SignalMode::Yellowstone
             && selection_mode != SelectionMode::MaterialEvent
         {
@@ -211,6 +204,22 @@ impl SearcherConfig {
         if !material_event.is_valid() {
             bail!("Searcher Material Event policy is invalid");
         }
+        let mut shred = shred;
+        shred.minimum_trade_quote_lamports = crate::shred::config::minimum_trade_quote(
+            shred.mode,
+            env::var("SEARCHER_SHRED_MIN_TRADE_QUOTE_LAMPORTS")
+                .ok()
+                .as_deref(),
+            material_event.minimum_quote_lamports,
+        )?;
+        shred.minimum_price_move_bps = crate::shred::config::minimum_price_move(
+            shred.mode,
+            env::var("SEARCHER_SHRED_MIN_PRICE_MOVE_BPS")
+                .ok()
+                .as_deref(),
+            material_event.minimum_price_move_bps,
+        )?;
+        shred.validate()?;
         let material_event_max_ingest_lag_slots =
             parse("SEARCHER_MATERIAL_EVENT_MAX_INGEST_LAG_SLOTS", "32")?;
         // Both processes use the same non-secret activation policy. Overrides

@@ -13,7 +13,7 @@ pub enum TargetIntent {
 }
 
 #[derive(Clone, Debug)]
-pub struct RoutedIntent(pub(crate) PoolIntent);
+pub struct RoutedIntent(pub(crate) PoolIntent, pub(crate) Option<SwapIntent>);
 
 #[derive(Clone, Debug)]
 pub(crate) struct PoolIntent {
@@ -74,6 +74,42 @@ impl TargetIntent {
         self.descriptor()
             .map_or_else(|_| vec![self.pool()], |p| p.dependencies())
     }
+    /// Complete static protocol cohort; dynamic DLMM coverage is added below.
+    #[must_use]
+    pub fn prediction_dependencies(&self) -> Vec<Address> {
+        match self {
+            Self::Direct(v) => v.dependencies(),
+            Self::Routed(v) => {
+                v.1.as_ref()
+                    .map_or_else(|| v.0.dependencies(), SwapIntent::dependencies)
+            }
+        }
+    }
+    /// Plan a finite symmetric Bin window in advance; missing accounts never trigger RPC here.
+    /// # Errors
+    /// Invalid pool layout, excessive budget or index overflow stays Unknown.
+    pub fn impact_dependencies(
+        &self,
+        accounts: &[AccountSnapshot],
+        bins: usize,
+    ) -> Result<Vec<Address>, ImpactError> {
+        let p = self.descriptor()?;
+        let mut keys = self.prediction_dependencies();
+        if p.venue == TriggerVenue::Meteora {
+            let pair = meteora::parse_pair(
+                accounts
+                    .iter()
+                    .find(|a| a.address == p.pool)
+                    .ok_or(ImpactError::State)?,
+            )
+            .map_err(|_| ImpactError::State)?;
+            keys.extend(meteora_prediction_dependencies(&pair, bins)?);
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        Ok(keys)
+    }
+
     /// # Errors
     /// Unknown pool layouts cannot identify an active price Bin.
     pub fn valuation_dependencies(
@@ -115,10 +151,51 @@ impl TargetIntent {
     ) -> Result<PredictedImpact, ImpactFailure> {
         match self {
             Self::Direct(v) => v.predict_detailed(accounts, timestamp, bins),
-            Self::Routed(_) => Err(ImpactError::Unsupported.into()),
+            Self::Routed(v) => {
+                v.1.as_ref()
+                    .ok_or(ImpactError::Unsupported)?
+                    .predict_detailed(accounts, timestamp, bins)
+            }
         }
     }
 }
+/// Bounded per-pool target coverage, shared by proactive preparation and event hints.
+/// # Errors
+/// Budgets and signed bin arithmetic are checked; no partial truncated cohort is returned.
+pub fn meteora_prediction_dependencies(
+    pair: &meteora::MeteoraPairSnapshot,
+    bins: usize,
+) -> Result<Vec<Address>, ImpactError> {
+    let distance = i32::try_from(bins)
+        .ok()
+        .filter(|b| (1..=1024).contains(b))
+        .ok_or(ImpactError::Coverage)?;
+    let low = pair
+        .active_id
+        .checked_sub(distance)
+        .ok_or(ImpactError::Arithmetic)?;
+    let high = pair
+        .active_id
+        .checked_add(distance)
+        .ok_or(ImpactError::Arithmetic)?;
+    let mut keys = vec![
+        pair.address,
+        pair.token_x_mint,
+        pair.token_y_mint,
+        pair.reserve_x,
+        pair.reserve_y,
+    ];
+    let first = meteora::bin_array_index(low);
+    let last = meteora::bin_array_index(high);
+    for index in first..=last {
+        keys.push(meteora::bin_array_address(pair.address, index));
+    }
+    if first < -512 || last > 511 {
+        keys.push(meteora::bitmap_extension_address(pair.address));
+    }
+    Ok(keys)
+}
+
 impl PoolIntent {
     fn dependencies(&self) -> Vec<Address> {
         let mut keys = vec![

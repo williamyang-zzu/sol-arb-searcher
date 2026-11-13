@@ -1,5 +1,7 @@
 # Optional Entry-derived signals
 
+Current Entry admission: [predicted movement with inherited amount floor](shred-impact-admission.md),ADR-096. It supersedes amount-only admission and its executed-fallback veto;new verification is tracked separately in work-status.md. Earlier amount-only trials below are historical,not acceptance of this change.
+
 Latest bounded live result:
 [typed Entry amount Smoke2026-11-12](shred-amount-live-2026-11-12.md).
 One directLegacy amount intent activated a real Burst and52broadcasts;all52

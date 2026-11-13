@@ -40,6 +40,14 @@ fn pump_fixture(
 ) -> (SwapIntent, Vec<AccountSnapshot>) {
     let keys = (0..23).map(|b| address(b + 1)).collect::<Vec<_>>();
     let mut keys = keys;
+    keys[2] = Address::new(
+        Pubkey::find_program_address(
+            &[b"global_config"],
+            &Pubkey::new_from_array(pump::program_id().to_bytes()),
+        )
+        .0
+        .to_bytes(),
+    );
     keys[4] = wsol();
     keys[11] = token::legacy_program_id();
     keys[12] = token::legacy_program_id();
@@ -221,6 +229,8 @@ fn meteora_fixture(start: i32, swap_for_y: bool) -> (SwapIntent, Vec<AccountSnap
             mint(target),
             mint(wsol()),
             array,
+            vault(keys[2], target, pool, 1_000_000),
+            vault(keys[3], wsol(), pool, 1_000_000),
         ],
     )
 }
@@ -252,7 +262,7 @@ fn meteora_budget_missing_array_and_insufficient_fill_never_guess_end_bin() {
         intent.predict(&accounts, 0, 0),
         Err(ImpactError::Coverage)
     ));
-    accounts.pop();
+    accounts.remove(4); // Remove the BinArray explicitly; reserve proofs remain present.
     assert!(matches!(
         intent.predict(&accounts, 0, 256),
         Err(ImpactError::Coverage)
@@ -558,4 +568,183 @@ fn nominal_dlmm_uses_one_active_bin_without_fill_walk_and_checks_extensions() {
     assert_eq!(crate::large_trade::floor_value(3, 1, 2).unwrap(), 1);
     assert!(crate::large_trade::floor_value(u64::MAX, u128::MAX, 1).is_err());
     assert!(crate::large_trade::floor_value(1, 1, 0).is_err());
+}
+
+/// Generate an instruction-only, fee-free single-hop plan from the protocol fixture.
+fn routed_fixture(
+    direct: &SwapIntent,
+    quoted: u64,
+    slippage: u16,
+    positive_fee: u16,
+) -> crate::large_trade::TargetIntent {
+    use crate::router;
+    let p = direct.pool_intent().unwrap();
+    let (mut keys, swap, extra) = if direct.program == pump::program_id() {
+        let mut keys = vec![address(220); 31];
+        for (to, from) in [
+            (12, 0),
+            (13, 1),
+            (14, 2),
+            (15, 3),
+            (16, 4),
+            (17, 5),
+            (18, 6),
+            (19, 7),
+            (20, 8),
+            (21, 11),
+            (22, 12),
+        ] {
+            keys[to] = direct.accounts[from];
+        }
+        keys[11] = pump::program_id();
+        keys[28] = pump::program_id();
+        (keys, if p.input_index == 1 { 193 } else { 194 }, vec![0])
+    } else {
+        let mut keys = vec![address(220); 11];
+        keys.extend_from_slice(&direct.accounts);
+        keys[10] = meteora::program_id();
+        let program_index = if direct.discriminator == METEORA_SWAP {
+            14
+        } else {
+            15
+        };
+        keys[11 + program_index] = meteora::program_id();
+        (
+            keys,
+            if direct.discriminator == METEORA_SWAP {
+                38
+            } else {
+                75
+            },
+            if direct.discriminator == METEORA_SWAP {
+                vec![]
+            } else {
+                vec![0; 4]
+            },
+        )
+    };
+    keys[0] = direct.accounts[if direct.program == pump::program_id() {
+        1
+    } else {
+        10
+    }];
+    keys[1] = direct.accounts[if direct.program == pump::program_id() {
+        5 + p.input_index
+    } else {
+        4
+    }];
+    keys[2] = direct.accounts[if direct.program == pump::program_id() {
+        5 + 1 - p.input_index
+    } else {
+        5
+    }];
+    keys[3] = p.mints[p.input_index];
+    keys[4] = p.mints[1 - p.input_index];
+    keys[5] = p.programs[p.input_index];
+    keys[6] = p.programs[1 - p.input_index];
+    keys[8] = "D8cy77BBepLMngZx6ZukaTff5hCt1HrWyKk3Hnd9oitf"
+        .parse()
+        .unwrap();
+    keys[9] = router::program_id();
+    let mut data = router::ROUTE_V2.to_vec();
+    data.extend(direct.amount.to_le_bytes());
+    data.extend(quoted.to_le_bytes());
+    data.extend(slippage.to_le_bytes());
+    data.extend(0u16.to_le_bytes());
+    data.extend(positive_fee.to_le_bytes());
+    data.extend(1u32.to_le_bytes());
+    data.push(swap);
+    data.extend(extra);
+    data.extend(10_000u16.to_le_bytes());
+    data.extend([0, 1]);
+    crate::large_trade::TargetIntent::Routed(Box::new(
+        router::decode(router::program_id(), &keys, &data)
+            .unwrap_or_else(|e| panic!("variant {swap}, fee {positive_fee}: {e:?}")),
+    ))
+}
+
+#[test]
+fn attributed_fee_free_single_hop_reuses_pump_and_dlmm_math_with_router_output_constraints() {
+    for discriminator in [PUMP_BUY_EXACT_QUOTE, PUMP_SELL] {
+        let (direct, state) = pump_fixture(discriminator, 100_000_000, 1);
+        let expected = direct.predict(&state, 0, 256).unwrap();
+        let routed = routed_fixture(&direct, 1, 0, 0);
+        let actual = routed.predict_detailed(&state, 0, 256).unwrap();
+        assert_eq!(actual.quote_lamports, expected.quote_lamports);
+        assert_eq!(
+            format!("{:?}", actual.movement),
+            format!("{:?}", expected.movement)
+        );
+        assert!(routed
+            .prediction_dependencies()
+            .iter()
+            .all(|k| state.iter().any(|a| a.address == *k)));
+        assert_eq!(
+            routed_fixture(&direct, u64::MAX, 0, 0)
+                .predict_detailed(&state, 0, 256)
+                .unwrap_err()
+                .error,
+            ImpactError::Arithmetic
+        );
+        // Recognized nominal route != proven impact when an output fee is unmodelled.
+        assert_eq!(
+            routed_fixture(&direct, 1, 0, 100)
+                .predict_detailed(&state, 0, 256)
+                .unwrap_err()
+                .error,
+            ImpactError::Unsupported
+        );
+    }
+    for direction in [true, false] {
+        let (direct, state) = meteora_fixture(0, direction);
+        let expected = direct.predict(&state, 0, 256).unwrap();
+        let actual = routed_fixture(&direct, 1, 0, 0)
+            .predict_detailed(&state, 0, 256)
+            .unwrap();
+        assert_eq!(actual.quote_lamports, expected.quote_lamports);
+        assert_eq!(
+            format!("{:?}", actual.movement),
+            format!("{:?}", expected.movement)
+        );
+    }
+}
+
+#[test]
+fn impact_dependency_window_is_finite_and_not_a_trader_ata_or_full_market_subscription() {
+    let (direct, state) = meteora_fixture(-1, true);
+    let target = crate::large_trade::TargetIntent::from(direct);
+    let keys = target.impact_dependencies(&state, 256).unwrap();
+    assert!(keys.len() < 32);
+    assert!(target.impact_dependencies(&state, 0).is_err());
+    assert!(target.impact_dependencies(&state, 1025).is_err());
+}
+
+#[test]
+fn dlmm_zero_bin_movement_is_a_known_result_but_inconsistent_reserves_are_not() {
+    let (intent, mut state) = meteora_fixture(0, true);
+    let quote = intent.predict(&state, 0, 256).unwrap();
+    assert!(matches!(
+        quote.movement,
+        ImpactMovement::Meteora {
+            start_bin: 0,
+            end_bin: 0,
+            ..
+        }
+    ));
+    let reserve = intent.accounts[3];
+    let output = state.iter_mut().find(|a| a.address == reserve).unwrap();
+    output.data[64..72].copy_from_slice(&0u64.to_le_bytes());
+    assert_eq!(
+        intent.predict(&state, 0, 256).unwrap_err(),
+        ImpactError::Coverage
+    );
+    state
+        .iter_mut()
+        .find(|a| a.address == reserve)
+        .unwrap()
+        .owner = pump::program_id();
+    assert_eq!(
+        intent.predict(&state, 0, 256).unwrap_err(),
+        ImpactError::State
+    );
 }

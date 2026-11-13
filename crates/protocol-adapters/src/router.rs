@@ -1,7 +1,9 @@
 //! Bounded Jupiter one-hop exact-input attribution. No arbitrary CPI emulation.
 //! Schemas: protocol-versions.lock. Pump V4 forwarding: captured original targets 1/3/4.
 use crate::{
-    impact::ImpactError,
+    impact::{
+        ImpactError, SwapIntent, METEORA_SWAP, METEORA_SWAP2, PUMP_BUY_EXACT_QUOTE, PUMP_SELL,
+    },
     large_trade::{wsol, PoolIntent, RoutedIntent},
     meteora, pump, token,
 };
@@ -121,7 +123,80 @@ pub fn decode(
             amount_is_output: false,
         }
     };
-    Ok(RoutedIntent(descriptor))
+    // Only fee-free output attribution is promoted to an impact estimate.
+    // Nonzero positive-slippage fees retain nominal recognition, but remain Unknown here.
+    let impact = if u16::from_le_bytes(read(data, 28)?) == 0 {
+        let quoted = u64::from_le_bytes(read(data, 16)?);
+        let slippage = u16::from_le_bytes(read(data, 24)?);
+        let minimum = u64::try_from(u128::from(quoted) * u128::from(10_000 - slippage) / 10_000)
+            .map_err(|_| ImpactError::Arithmetic)?;
+        if kind == 2 {
+            // V4 forwarding omits the old direct fee-recipient positions.
+            // Build only a typed estimator projection from the checked identities;
+            // never interpret the V4 account slice as the old direct instruction.
+            let mut keys = vec![Address::default(); 23];
+            for (to, from) in [
+                (0, 12),
+                (1, 13),
+                (2, 14),
+                (3, 15),
+                (4, 16),
+                (5, 17),
+                (6, 18),
+                (7, 19),
+                (8, 20),
+                (11, 21),
+                (12, 22),
+            ] {
+                keys[to] = accounts[from];
+            }
+            let program = solana_pubkey::Pubkey::new_from_array(pump::program_id().to_bytes());
+            let fee_program: Address = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+                .parse()
+                .expect("pinned fee Program");
+            let fee_key = solana_pubkey::Pubkey::find_program_address(
+                &[b"fee_config", &program.to_bytes()],
+                &solana_pubkey::Pubkey::new_from_array(fee_program.to_bytes()),
+            )
+            .0;
+            let global =
+                solana_pubkey::Pubkey::find_program_address(&[b"global_config"], &program).0;
+            if keys[2].to_bytes() != global.to_bytes() {
+                return Err(ImpactError::State);
+            }
+            let fee_index = if swap == 193 { 21 } else { 19 };
+            keys[fee_index] = Address::new(fee_key.to_bytes());
+            keys[fee_index + 1] = fee_program;
+            Some(SwapIntent::attributed_exact_in(
+                pump::program_id(),
+                keys,
+                if swap == 193 {
+                    PUMP_BUY_EXACT_QUOTE
+                } else {
+                    PUMP_SELL
+                },
+                amount,
+                minimum,
+                None,
+            ))
+        } else {
+            Some(SwapIntent::attributed_exact_in(
+                meteora::program_id(),
+                accounts[11..].to_vec(),
+                if kind == 0 {
+                    METEORA_SWAP
+                } else {
+                    METEORA_SWAP2
+                },
+                amount,
+                minimum,
+                Some(descriptor.input_index == 0),
+            ))
+        }
+    } else {
+        None
+    };
+    Ok(RoutedIntent(descriptor, impact))
 }
 /// Cheap instruction-only prefilter before admitting any background ALT work.
 #[must_use]

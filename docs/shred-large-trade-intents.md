@@ -1,5 +1,7 @@
 # Entry large-trade intent interface and acceptance
 
+Historical ADR-094 interface. ADR-096/[predicted movement admission](shred-impact-admission.md) supersedes the production amount-only rule,negative executed veto and new-signal scheduling described below. Existing decoding and historical journal compatibility remain.
+
 ADR-094 supersedes the Entry movement-admission part of ADR-077/093 only.
 Yellowstone successful-event movement admission remains unchanged. Implementation
 and actual verification status: [work-status](work-status.md) and the

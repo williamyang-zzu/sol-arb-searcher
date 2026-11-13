@@ -1139,4 +1139,36 @@ mod tests {
             }
         ));
     }
+    #[tokio::test(start_paused = true)]
+    async fn predicted_movement_uses_existing_bps_preemption_and_cross_source_id_dedup() {
+        let now = Instant::now();
+        let mut controller = BurstController::new(policy(), Duration::from_secs(1));
+        controller.offer_ready(trigger(1, 1, 800, 5_000_000_000, 10_000), now, 10_000, 100);
+        assert!(matches!(
+            controller.poll(now, 10_000, 100),
+            BurstAction::Send { .. }
+        ));
+        let mut predicted = trigger(2, 2, 1100, 50_000_000, 10_000);
+        predicted.evidence = arb_contracts::TriggerEvidence::Predicted {
+            state_slot: 99,
+            state_version: 1,
+            instruction_index: 0,
+        };
+        assert_eq!(
+            controller.offer_ready(predicted.clone(), now, 10_000, 100),
+            OfferOutcome::PendingStored
+        );
+        assert!(matches!(
+            controller.poll(now, 10_000, 100),
+            BurstAction::Switched {
+                previous_reason: BurstEndReason::Preempted,
+                ..
+            }
+        ));
+        predicted.evidence = arb_contracts::TriggerEvidence::Executed;
+        assert_eq!(
+            controller.offer_ready(predicted, now, 10_000, 100),
+            OfferOutcome::Duplicate
+        );
+    }
 }

@@ -514,7 +514,7 @@ pub(crate) fn predict_local(
     event: &IntentEvent,
     warm: Option<&PrewarmHandle>,
     config: &ShredConfig,
-    policy: MaterialEventPolicy,
+    _policy: MaterialEventPolicy,
     stats: &ShredStats,
     output: &mpsc::Sender<(u64, MaterialSignal)>,
 ) {
@@ -530,7 +530,7 @@ pub(crate) fn predict_local(
         diagnostics.point(&event.signature, event.slot, "prediction-expired");
         return;
     }
-    let dependencies = event.intent.dependencies();
+    let dependencies = event.intent.prediction_dependencies();
     if let Some(warm) = warm {
         warm.hint_prediction(event.intent.pool(), &dependencies);
     }
@@ -576,7 +576,10 @@ pub(crate) fn predict_local(
         fetched_at: selected.sealed_at,
         accounts: selected.view.accounts.values().flatten().cloned().collect(),
     };
-    let Ok(valuation_keys) = event.intent.valuation_dependencies(&baseline.accounts) else {
+    let Ok(valuation_keys) = event
+        .intent
+        .impact_dependencies(&baseline.accounts, config.max_visited_bins)
+    else {
         stats.unknown_state.fetch_add(1, Ordering::Relaxed);
         return;
     };
@@ -607,24 +610,48 @@ pub(crate) fn predict_local(
     }
     diagnostics.point(&event.signature, event.slot, "estimate-start");
     let _timer = diagnostics.timer("intent-valuation");
-    let _ = policy; // Executed fallback still owns the movement policy.
-    match large_trade_signal(event, &baseline) {
-        Ok(Some(signal)) => {
+    let policy = MaterialEventPolicy {
+        minimum_quote_lamports: config.minimum_trade_quote_lamports,
+        minimum_price_move_bps: config.minimum_price_move_bps,
+    };
+    match estimate_signal(
+        event,
+        &baseline,
+        policy,
+        config.max_visited_bins,
+        Some(&stats.parity),
+    ) {
+        Ok(signal) => {
             if event.received_at.elapsed() > config.max_age
                 || warm.is_none_or(|w| !w.valid_epoch(selected.epoch))
             {
                 return;
             }
-            diagnostics.point(&event.signature, event.slot, "intent-valued");
             stats.valued.fetch_add(1, Ordering::Relaxed);
-            if super::config::amount_admitted(
-                signal.trigger_trade_quote_lamports,
-                config.minimum_trade_quote_lamports,
-            ) {
+            diagnostics.point(&event.signature, event.slot, "impact-estimated");
+            let amount_ok = signal.trigger_trade_quote_lamports >= policy.minimum_quote_lamports;
+            let move_ok = signal
+                .price_move_bps
+                .is_some_and(|v| v >= policy.minimum_price_move_bps);
+            if amount_ok {
                 stats.amount_pass.fetch_add(1, Ordering::Relaxed);
             } else {
                 stats.below_threshold.fetch_add(1, Ordering::Relaxed);
+                diagnostics.point(&event.signature, event.slot, "amount-below-threshold");
+            }
+            if !move_ok {
+                diagnostics.point(&event.signature, event.slot, "movement-below-threshold");
+            }
+            if amount_ok && move_ok {
+                stats.predicted_material.fetch_add(1, Ordering::Relaxed);
+                diagnostics.point(&event.signature, event.slot, "impact-admission-pass");
+            } else {
                 stats.non_material.fetch_add(1, Ordering::Relaxed);
+            }
+            // Keep valid low/zero-impact observations for executed parity. Zero quote
+            // cannot form a valid identity; count it without inventing one lamport.
+            if signal.trigger_trade_quote_lamports == 0 {
+                return;
             }
             diagnostics.point(&event.signature, event.slot, "signal-enqueue-attempt");
             if output.try_send((event.source_epoch, signal)).is_err() {
@@ -632,13 +659,8 @@ pub(crate) fn predict_local(
                 stats.queue_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
-        Ok(None) => {
-            diagnostics.point(&event.signature, event.slot, "impact-non-material");
-            stats.non_material.fetch_add(1, Ordering::Relaxed);
-        }
         Err(failure) => {
-            diagnostics.point(&event.signature, event.slot, "valuation-unknown");
-            stats.record_impact_failure(event, failure.into());
+            stats.record_impact_failure(event, failure);
         }
     }
 }
@@ -712,7 +734,28 @@ fn predict_signal_detailed(
     max_bins: usize,
     parity: Option<&super::parity::ParityDiagnostics>,
 ) -> Result<Option<MaterialSignal>, arb_protocol_adapters::impact::ImpactFailure> {
-    if state.slot == 0 || state.slot >= event.slot || state.version == 0 {
+    let signal = estimate_signal(event, state, policy, max_bins, parity)?;
+    Ok(
+        (signal.trigger_trade_quote_lamports >= policy.minimum_quote_lamports
+            && signal
+                .price_move_bps
+                .is_some_and(|v| v >= policy.minimum_price_move_bps))
+        .then_some(signal),
+    )
+}
+
+fn estimate_signal(
+    event: &IntentEvent,
+    state: &StateVersion,
+    policy: MaterialEventPolicy,
+    max_bins: usize,
+    parity: Option<&super::parity::ParityDiagnostics>,
+) -> Result<MaterialSignal, arb_protocol_adapters::impact::ImpactFailure> {
+    if state.slot == 0
+        || state.slot >= event.slot
+        || state.version == 0
+        || state.fetched_at > event.received_at
+    {
         return Err(arb_protocol_adapters::impact::ImpactError::State.into());
     }
     if state.accounts.iter().any(|a| a.slot > state.slot) {
@@ -761,18 +804,13 @@ fn predict_signal_detailed(
             },
         );
     }
-    let Some(price_move_bps) = movement.filter(|v| *v >= policy.minimum_price_move_bps) else {
-        return Ok(None);
-    };
-    if impact.quote_lamports < policy.minimum_quote_lamports {
-        return Ok(None);
-    }
+    let price_move_bps = movement.ok_or(arb_protocol_adapters::impact::ImpactError::Arithmetic)?;
     let mut hash = Sha256::new();
     hash.update(b"shred-single-swap-v1");
     hash.update(event.signature.as_bytes());
     hash.update(event.instruction_index.to_le_bytes());
     hash.update(impact.pool.to_bytes());
-    Ok(Some(MaterialSignal {
+    Ok(MaterialSignal {
         ready_at: Instant::now(),
         reason: arb_contracts::TriggerReason::PriceMovement,
         evidence: TriggerEvidence::Predicted {
@@ -795,7 +833,7 @@ fn predict_signal_detailed(
             MaterialTradeSide::Sell
         },
         price_move_bps: Some(price_move_bps),
-    }))
+    })
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ impl SignalMode {
 pub struct ShredConfig {
     pub mode: SignalMode,
     pub minimum_trade_quote_lamports: u64,
+    pub minimum_price_move_bps: u32,
     pub diagnostics_enabled: bool,
     pub entry_url: Option<String>,
     pub max_age: Duration,
@@ -47,13 +48,12 @@ pub struct ShredConfig {
 /// Pure parser: Yellowstone ignores this Entry-only setting, including invalid values.
 /// # Errors
 /// Enabled Entry modes require a positive u64 integer; an explicit empty value is invalid.
-pub fn minimum_trade_quote(mode: SignalMode, value: Option<&str>) -> Result<u64> {
+pub fn minimum_trade_quote(mode: SignalMode, value: Option<&str>, inherited: u64) -> Result<u64> {
     if mode == SignalMode::Yellowstone {
-        return Ok(5_000_000_000);
+        return Ok(inherited);
     }
     let amount = value
-        .unwrap_or("5000000000")
-        .parse::<u64>()
+        .map_or(Ok(inherited), str::parse::<u64>)
         .ok()
         .filter(|v| *v > 0)
         .ok_or_else(|| {
@@ -64,12 +64,35 @@ pub fn minimum_trade_quote(mode: SignalMode, value: Option<&str>) -> Result<u64>
     Ok(amount)
 }
 
+/// Entry-only override; unset inherits executed policy, empty/zero is invalid.
+/// # Errors
+/// Enabled Entry modes require a positive u32 integer.
+pub fn minimum_price_move(mode: SignalMode, value: Option<&str>, inherited: u32) -> Result<u32> {
+    if mode == SignalMode::Yellowstone {
+        return Ok(inherited);
+    }
+    value
+        .map_or(Ok(inherited), str::parse::<u32>)
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!("SEARCHER_SHRED_MIN_PRICE_MOVE_BPS must be a positive u32 integer")
+        })
+}
+
 #[must_use]
 pub const fn amount_admitted(quote_lamports: u64, minimum: u64) -> bool {
     minimum > 0 && quote_lamports >= minimum
 }
 
 impl ShredConfig {
+    /// Admission uses the same inclusive integer semantics as executed events.
+    #[must_use]
+    pub fn admits(&self, quote_lamports: u64, movement_bps: Option<u32>) -> bool {
+        amount_admitted(quote_lamports, self.minimum_trade_quote_lamports)
+            && movement_bps.is_some_and(|v| v >= self.minimum_price_move_bps)
+    }
+
     /// # Errors
     /// Rejects missing endpoints, embedded credentials and unbounded budgets.
     pub fn validate(&self) -> Result<()> {
@@ -89,6 +112,7 @@ impl ShredConfig {
             }
         }
         if self.minimum_trade_quote_lamports == 0
+            || self.minimum_price_move_bps == 0
             || self.max_age.is_zero()
             || self.max_age > Duration::from_secs(10)
             || self.state_max_age.is_zero()
@@ -129,22 +153,23 @@ mod tests {
     #[test]
     fn amount_setting_default_bounds_empty_and_yellowstone_isolation() {
         assert_eq!(
-            minimum_trade_quote(SignalMode::Early, None).unwrap(),
-            5_000_000_000
+            minimum_trade_quote(SignalMode::Early, None, 50_000_000).unwrap(),
+            50_000_000
         );
         for value in ["", "0", "-1", "5SOL", "18446744073709551616"] {
-            assert!(minimum_trade_quote(SignalMode::Early, Some(value)).is_err());
+            assert!(minimum_trade_quote(SignalMode::Early, Some(value), 50_000_000).is_err());
             assert_eq!(
-                minimum_trade_quote(SignalMode::Yellowstone, Some(value)).unwrap(),
-                5_000_000_000
+                minimum_trade_quote(SignalMode::Yellowstone, Some(value), 50_000_000).unwrap(),
+                50_000_000
             );
         }
         assert_eq!(
-            minimum_trade_quote(SignalMode::Shadow, Some("1")).unwrap(),
+            minimum_trade_quote(SignalMode::Shadow, Some("1"), 50_000_000).unwrap(),
             1
         );
         assert_eq!(
-            minimum_trade_quote(SignalMode::Early, Some("18446744073709551615")).unwrap(),
+            minimum_trade_quote(SignalMode::Early, Some("18446744073709551615"), 50_000_000)
+                .unwrap(),
             u64::MAX
         );
     }
@@ -155,5 +180,19 @@ mod tests {
         assert!(amount_admitted(5_000_000_001, 5_000_000_000));
         assert!(amount_admitted(u64::MAX, u64::MAX));
         assert!(!amount_admitted(u64::MAX, 0));
+    }
+    #[test]
+    fn movement_override_inherits_but_explicit_bad_values_are_not_defaults() {
+        for mode in [SignalMode::Shadow, SignalMode::Early] {
+            assert_eq!(minimum_price_move(mode, None, 321).unwrap(), 321);
+            assert_eq!(minimum_price_move(mode, Some("100"), 321).unwrap(), 100);
+            for value in ["", "0", "-1", "1%", "4294967296"] {
+                assert!(minimum_price_move(mode, Some(value), 321).is_err());
+                assert_eq!(
+                    minimum_price_move(SignalMode::Yellowstone, Some(value), 321).unwrap(),
+                    321
+                );
+            }
+        }
     }
 }

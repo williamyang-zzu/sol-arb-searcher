@@ -46,9 +46,7 @@ mode, not permission to send; prediction cannot become an executed observation.
   when best-effort trace mutex contention drops diagnostic updates.
 - Supported-estimate parity diagnostics may include non-material swaps without altering admission. Keep counterpart identity, original receipt, signed estimate-ready lead and bounded loss counters separate from material/Trigger readiness; unknown numeric evidence is not zero.
 
-- ADR-094 Entry runtime admits typed nominal large-trade intents. Keep old impact
-  arithmetic diagnostic/test-only, not a mandatory amount gate. Known router
+- ADR-096 Entry runtime admits complete local predicted movement AND an inherited amount floor. Keep valid low/zero observations distinct from Unknown;amount-only helpers are diagnostic,not an activation fallback. Known router
   attribution lives in protocol-adapters with pinned schemas; arbitrary CPI,
   split/ledger/ExactOut and unknown fees stay unsupported. No fake movement bps.
-- Trigger v4 / Monitor v6 must be upgraded together. Early-only exact-event
-  below-threshold decisions cannot leak into pure Yellowstone or Shadow policy.
+- Trigger v4 / Monitor v6 must be upgraded together. Rejected/Unknown Entry evidence must never veto executed movement fallback;already published events retain cross-source dedup.

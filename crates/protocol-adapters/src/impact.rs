@@ -20,6 +20,8 @@ pub struct SwapIntent {
     discriminator: [u8; 8],
     amount: u64,
     limit: u64,
+    // Only populated by the checked single-hop router adapter, not wire decoding.
+    attributed_direction: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -207,11 +209,32 @@ impl SwapIntent {
             discriminator,
             amount,
             limit: read_u64(data, 16)?,
+            attributed_direction: None,
         };
         if program == meteora::program_id() {
             intent.meteora_direction()?;
         }
         Ok(intent)
+    }
+
+    /// Typed pool-level exact-input projection from the checked router adapter.
+    /// This is not a serialized transaction or a direct instruction ABI claim.
+    pub(crate) fn attributed_exact_in(
+        program: Address,
+        accounts: Vec<Address>,
+        discriminator: [u8; 8],
+        amount: u64,
+        minimum_output: u64,
+        direction: Option<bool>,
+    ) -> Self {
+        Self {
+            program,
+            accounts,
+            discriminator,
+            amount,
+            limit: minimum_output,
+            attributed_direction: direction,
+        }
     }
 
     #[must_use]
@@ -565,6 +588,16 @@ impl SwapIntent {
         if mint_x.owner != self.accounts[11] || mint_y.owner != self.accounts[12] {
             return Err(ImpactError::State);
         }
+        for (reserve, mint, program) in [
+            (pair.reserve_x, pair.token_x_mint, mint_x.owner),
+            (pair.reserve_y, pair.token_y_mint, mint_y.owner),
+        ] {
+            let account = get(reserve)?;
+            if account.owner != program {
+                return Err(ImpactError::State);
+            }
+            vault_amount(account, mint, self.pool())?;
+        }
         let swap_for_y = self.meteora_direction()?;
         let target_is_x = pair.token_y_mint == wsol();
         if !target_is_x && pair.token_x_mint != wsol() {
@@ -644,6 +677,19 @@ impl SwapIntent {
         if remaining != 0 {
             return Err(ImpactError::Coverage);
         }
+        let output_vault = get(if swap_for_y {
+            pair.reserve_y
+        } else {
+            pair.reserve_x
+        })?;
+        let output_mint = if swap_for_y {
+            pair.token_y_mint
+        } else {
+            pair.token_x_mint
+        };
+        if output > vault_amount(output_vault, output_mint, self.pool())? {
+            return Err(ImpactError::Coverage);
+        }
         if output < self.limit || output == 0 {
             return Err(ImpactError::Arithmetic);
         }
@@ -667,6 +713,9 @@ impl SwapIntent {
     }
 
     fn meteora_direction(&self) -> Result<bool, ImpactError> {
+        if let Some(direction) = self.attributed_direction {
+            return Ok(direction);
+        }
         // Canonical user ATAs establish immutable mint identity without adding
         // a different trader's account to every pool pricing cohort. Arbitrary
         // delegated/non-ATA accounts remain on the executed decoder in V1.

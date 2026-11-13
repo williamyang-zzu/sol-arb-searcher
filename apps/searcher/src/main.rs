@@ -183,8 +183,6 @@ struct MaterialRuntime {
     predicted_published: VecDeque<TriggerEnvelope>,
     predicted_observed: VecDeque<MaterialSignal>,
     failed_targets: VecDeque<String>,
-    amount_rejections: VecDeque<(String, Address, u64)>,
-    amount_retired_slot: u64,
 }
 
 impl MaterialRuntime {
@@ -245,8 +243,6 @@ impl MaterialRuntime {
             predicted_published: VecDeque::new(),
             predicted_observed: VecDeque::new(),
             failed_targets: VecDeque::new(),
-            amount_rejections: VecDeque::new(),
-            amount_retired_slot: 0,
         }
     }
 
@@ -453,37 +449,6 @@ impl MaterialRuntime {
         self.predicted_published.clear();
         self.predicted_observed.clear();
         self.failed_targets.clear();
-        self.amount_rejections.clear();
-        self.amount_retired_slot = 0;
-    }
-
-    fn record_amount_rejection(&mut self, signal: &MaterialSignal) {
-        // A late valuation cannot retroactively cancel an executed admission.
-        if self
-            .executed_targets
-            .contains(&(signal.trigger_signature.clone(), signal.trigger_pool))
-        {
-            return;
-        }
-        self.amount_rejections.push_back((
-            signal.trigger_signature.clone(),
-            signal.trigger_pool,
-            signal.trigger_slot,
-        ));
-        while self.amount_rejections.len() > 8192 {
-            if let Some((_, _, slot)) = self.amount_rejections.pop_front() {
-                self.amount_retired_slot = self.amount_retired_slot.max(slot);
-                self.prediction_diagnostics
-                    .count("amount-admission-history-retired");
-            }
-        }
-    }
-    fn amount_rejected(&self, signature: &str, pool: Address, slot: u64) -> bool {
-        (self.amount_retired_slot > 0 && slot <= self.amount_retired_slot)
-            || self
-                .amount_rejections
-                .iter()
-                .any(|(s, p, t)| s == signature && *p == pool && *t == slot)
     }
 
     fn record_executed(&mut self, signature: &str, pool: Address, received_at: Instant) -> bool {
@@ -1196,9 +1161,7 @@ async fn main() -> Result<()> {
                         material_runtime.record_prediction(signal.clone());
                         let _ = material_runtime.monitor.try_emit(material_event_monitor_payload(&signal, MonitorStage::ShredPredicted));
                     }
-                    if signal.reason.is_large_trade() && !sol_arb_searcher::shred::config::amount_admitted(signal.trigger_trade_quote_lamports,config.shred.minimum_trade_quote_lamports) {
-                        shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"amount-below-threshold");
-                        if config.shred.mode.publishes_predictions() { material_runtime.record_amount_rejection(&signal); }
+                    if !config.shred.admits(signal.trigger_trade_quote_lamports, signal.price_move_bps) {
                         continue;
                     }
                     shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"prediction-observed");
@@ -1268,7 +1231,6 @@ async fn main() -> Result<()> {
                     registry.observe_slot(swap.slot());
                     let material_observation = swap.clone();
                     let executed_signature = match &swap { SwapObservation::Pump { id, .. } | SwapObservation::Meteora { id, .. } => &id.signature };
-                    let amount_rejected = config.shred.mode.publishes_predictions() && material_runtime.amount_rejected(executed_signature,swap.pool(),swap.slot());
                     let predicted_already_published = shred_enabled && material_runtime.record_executed(executed_signature, swap.pool(), swap.ingress_observed_at());
                     if shred_enabled { shred.invalidate_if_tracked(swap.pool()); }
                     let meteora_target_is_x = registry.meteora_target_is_x(swap.pool());
@@ -1345,7 +1307,7 @@ async fn main() -> Result<()> {
                                         .price_move_pass
                                         .saturating_add(1);
                                 }
-                                if let Some(signal) = evaluation.signal.filter(|_|!predicted_already_published && !amount_rejected) {
+                                if let Some(signal) = evaluation.signal.filter(|_|!predicted_already_published) {
                                     if shred_enabled { shred.stats.diagnostics.material(&signal.trigger_signature,signal.trigger_slot,signal.observed_at); }
                                     material_runtime.diagnostics.detected = material_runtime
                                         .diagnostics
@@ -3899,68 +3861,15 @@ mod tests {
         }
     }
     #[test]
-    fn amount_rejection_is_exact_event_bounded_and_cannot_retroactively_cancel_execution() {
-        let (sender, _) = broadcast::channel(4);
-        let mut runtime = MaterialRuntime::new(sender, 1, 4);
-        let mut signal = MaterialSignal {
-            ready_at: Instant::now(),
-            reason: arb_contracts::TriggerReason::LargeTradeIntent {
-                valuation: arb_contracts::TradeValuation::LocalTokenInput,
-            },
-            evidence: arb_contracts::TriggerEvidence::Predicted {
-                state_slot: 99,
-                state_version: 1,
-                instruction_index: 0,
-            },
-            trigger_id: TriggerId([1; 32]),
-            trigger_venue: TriggerVenue::Pump,
-            target_mint: Address::new([1; 32]),
-            trigger_pool: Address::new([2; 32]),
-            trigger_slot: 100,
-            observed_at: Instant::now(),
-            observed_at_unix_ms: 1000,
-            trigger_signature: "below".to_owned(),
-            trigger_trade_quote_lamports: 1,
-            trigger_trade_side: MaterialTradeSide::Sell,
-            price_move_bps: None,
-        };
-        runtime.record_amount_rejection(&signal);
-        assert!(runtime.amount_rejected("below", signal.trigger_pool, 100));
-        assert!(!runtime.amount_rejected("independent", signal.trigger_pool, 100));
-        assert!(!runtime.amount_rejected("below", Address::new([3; 32]), 100));
-        runtime.clear_market_state();
-        runtime.record_executed("below", signal.trigger_pool, Instant::now());
-        runtime.record_amount_rejection(&signal);
-        assert!(!runtime.amount_rejected("below", signal.trigger_pool, 100));
-        runtime.clear_market_state();
-        for slot in 1..=8200 {
-            signal.trigger_slot = slot;
-            signal.trigger_signature = format!("event-{slot}");
-            runtime.record_amount_rejection(&signal);
-        }
-        assert_eq!(runtime.amount_rejections.len(), 8192);
-        assert!(runtime.amount_rejected("event-1", signal.trigger_pool, 1));
-        assert!(!runtime.amount_rejected("later", signal.trigger_pool, 8201));
-        runtime.clear_market_state();
-        assert!(!runtime.amount_rejected("event-1", signal.trigger_pool, 1));
-    }
-    #[test]
-    fn nontriggering_nominal_observation_correlates_without_suppressing_shadow_fallback() {
+    fn low_prediction_correlates_without_vetoing_executed_fallback() {
         let (sender, _) = broadcast::channel(4);
         let mut runtime = MaterialRuntime::new(sender, 1, 4);
         let (mut signal, selection) = predicted_fixture();
-        signal.reason = arb_contracts::TriggerReason::LargeTradeIntent {
-            valuation: arb_contracts::TradeValuation::LocalTokenInput,
-        };
-        signal.price_move_bps = None;
+        signal.reason = arb_contracts::TriggerReason::PriceMovement;
+        signal.price_move_bps = Some(0);
         signal.trigger_trade_quote_lamports = 1;
         runtime.record_prediction(signal.clone());
         assert!(runtime.pending.is_empty());
-        assert!(!runtime.amount_rejected(
-            &signal.trigger_signature,
-            signal.trigger_pool,
-            signal.trigger_slot
-        ));
         assert!(!runtime.record_executed(
             &signal.trigger_signature,
             signal.trigger_pool,

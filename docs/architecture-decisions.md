@@ -2699,3 +2699,46 @@ regional HTTP endpoint or silently drop authentication to evade plaintext risk.
 Test default rejection,explicit admission,origin/path/port/query attacks,
 redacted errors,unchanged HTTPS/fee guards and loopback redirect non-forwarding.
 Actual regional authenticated/live acceptance requires separate authorization.
+
+
+## ADR-096: Entry predicted pool movement with an inherited amount floor
+
+Date:2026-11-13. Status:accepted implementation scope; exact verification is
+tracked in work-status.md. Supersedes ADR-094's amount-only Entry admission,
+negative amount veto of executed fallback,and amount-based pending behavior
+for newly produced Entry signals. Retains wire decoding,normalization,known
+router attribution,immutable prior-slot history,local-only preparation and
+legacy journal readability. It does not alter the on-chain ABI or profit checks.
+
+An optional Entry amount override and optional movement override inherit the
+executed MaterialEventPolicy when absent. Explicit invalid/empty values fail
+closed in Shred modes; pure Yellowstone ignores Entry-only overrides. A
+qualified single-pool estimate must meet both inclusive integer gates. Use the
+same protocol price definition/rounding as the executed detector. Nominal marks,
+maximum budgets,market capitalization and a cross-pool gap are not substitutes
+for estimated target-pool fill/price movement. All user-order constraints and
+supported fee/Token semantics remain checked. No profit search or trader sizing
+is added. Current-event misses never wait for RPC,new subscriptions or new views.
+
+The existing full-account plane prepares complete fee/target coverage cohorts
+within execution-first budgets. Target Bin traversal has its own finite limit;
+the Program's smaller arbitrage quote window is not modified. Checked fee-free,
+one-hop ExactIn router plans may project verified identities into the same pure
+pool estimator;that projection is not a serialized direct instruction or proof
+of whole-transaction success. Unmodelled positive-slippage output fees remain
+Unknown for impact even if nominal recognition succeeds. Unknown CPI,multi-hop,
+unsupported pool modes and Token extensions remain executed fallback.
+
+Low/zero valid estimates remain observable. Amount/movement rejection and Unknown
+must not veto later executed admission. Already-published cross-source events
+remain deduplicated; late predictions cannot undo execution admission,and known
+target failures cancel only related unsent work. Predicted PriceMovement uses
+existing bps-based pending/preemption rules without changing their margins,
+Active/Pending count,cadence,deadline,same-token refresh or account permissions.
+
+Reuse Trigger4/Monitor6: predicted and executed evidence remain distinct,and
+existing price/amount/parity fields describe observations. Monitor can record a
+true zero-bps estimate;zero cannot become a valid execution Trigger. Fine-grained
+normal rejection counters use existing bounded diagnostic exports,not fake
+positive values or a new generic wire map. All3binaries are rebuilt together.
+A historical amount-only mainnet result is not predicted-movement acceptance.

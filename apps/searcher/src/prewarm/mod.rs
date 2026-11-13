@@ -62,6 +62,7 @@ impl Recipe {
 }
 #[derive(Default)]
 struct State {
+    prediction_max_bins: usize,
     cache: Cache,
     epoch: u64,
     connected_epoch: Option<u64>,
@@ -277,6 +278,11 @@ impl PrewarmHandle {
             handle
                 .enable_prediction_history(config.shred.cache_capacity)
                 .expect("validated history budget");
+            handle
+                .state
+                .write()
+                .expect("prewarm lock")
+                .prediction_max_bins = config.shred.max_visited_bins;
         }
         Some(handle)
     }
@@ -290,12 +296,11 @@ impl PrewarmHandle {
             (16..=4096).contains(&capacity),
             "invalid historical account-version capacity"
         );
-        self.state
-            .write()
-            .expect("prewarm lock")
-            .cache
-            .history
-            .capacity = capacity;
+        let mut state = self.state.write().expect("prewarm lock");
+        state.cache.history.capacity = capacity;
+        if state.prediction_max_bins == 0 {
+            state.prediction_max_bins = 256;
+        }
         Ok(())
     }
     /// Starts an isolated account plane from explicit settings; never loads configuration files.

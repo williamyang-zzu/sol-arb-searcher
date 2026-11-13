@@ -297,6 +297,14 @@ fn pricing_fixture() -> (
         .0
         .to_bytes(),
     );
+    keys[2] = Address::new(
+        Pubkey::find_program_address(
+            &[b"global_config"],
+            &Pubkey::new_from_array(pump::program_id().to_bytes()),
+        )
+        .0
+        .to_bytes(),
+    );
     let mut bank = std::collections::BTreeMap::new();
     let mut pool = vec![0; pump::POOL_PREFIX_LEN];
     pool[..8].copy_from_slice(&pump::POOL_DISCRIMINATOR);
@@ -524,7 +532,7 @@ async fn history_prediction(use_v1: bool) {
 }
 
 #[tokio::test]
-async fn v1_router_loopback_uses_sealed_nominal_state_without_event_rpc() {
+async fn v1_router_loopback_uses_full_impact_state_without_event_rpc() {
     history_prediction_kind(true, true).await;
 }
 
@@ -557,7 +565,7 @@ async fn history_prediction_kind(use_v1: bool, routed: bool) {
     }
     let tx_keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
     let (_, intent) = transaction::extract(&tx, &tx_keys).unwrap();
-    let deps = intent.dependencies();
+    let deps = intent.prediction_dependencies();
     let pool = intent.pool();
     let target = pump::parse_pool(&AccountSnapshot {
         address: pool,
@@ -613,7 +621,8 @@ async fn history_prediction_kind(use_v1: bool, routed: bool) {
     )
     .unwrap();
     let config = ShredConfig {
-        minimum_trade_quote_lamports: if use_v1 { 100_000_001 } else { 100_000_000 },
+        minimum_price_move_bps: 1,
+        minimum_trade_quote_lamports: if use_v1 { 500_000_000 } else { 50_000_000 },
         diagnostics_enabled: true,
         mode: SignalMode::Early,
         entry_url: Some(entry_url),
@@ -718,8 +727,8 @@ async fn history_prediction_kind(use_v1: bool, routed: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(epoch, 7);
-    assert_eq!(signal.price_move_bps, None);
-    assert!(signal.reason.is_large_trade());
+    assert!(signal.price_move_bps.is_some_and(|bps| bps > 1));
+    assert_eq!(signal.reason, arb_contracts::TriggerReason::PriceMovement);
     assert!(matches!(
         signal.evidence,
         arb_contracts::TriggerEvidence::Predicted { state_slot: 99, .. }
@@ -738,8 +747,9 @@ async fn history_prediction_kind(use_v1: bool, routed: bool) {
     );
     let counts = handle.stats.snapshot();
     assert_eq!(
-        counts.predicted_material, 0,
-        "amount observations are not price-impact predictions"
+        counts.predicted_material,
+        u64::from(!use_v1),
+        "only amount-and-movement qualified estimates count as material"
     );
     let amount = counts.large_trade.unwrap();
     assert_eq!(amount.valued, 1);
@@ -1016,6 +1026,7 @@ async fn cold_alt_repair_serves_a_new_signature_but_never_retries_the_original()
     .unwrap();
     let mut handle = spawn(
         ShredConfig {
+            minimum_price_move_bps: 1,
             minimum_trade_quote_lamports: 5_000_000_000,
             mode: SignalMode::Shadow,
             diagnostics_enabled: true,
@@ -1273,4 +1284,81 @@ fn routed_amount_intents_survive_legacy_v0_v1_and_reject_second_swap() {
     m.instructions.push(m.instructions[0].clone());
     let resolved = transaction::resolve_keys(&duplicate, 468_183_816, &[]).unwrap();
     assert!(transaction::extract(&duplicate, &resolved).is_err());
+}
+
+#[test]
+fn impact_admission_rejects_deep_pool_large_orders_and_dust_but_admits_sub_five_sol_strong_swaps() {
+    use sol_arb_searcher::{
+        material_event::MaterialEventPolicy,
+        shred::runtime::{predict_signal, IntentEvent, StateVersion},
+    };
+    let (tx, bank) = pricing_fixture();
+    let keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
+    let (ix, intent) = transaction::extract(&tx, &keys).unwrap();
+    let now = std::time::Instant::now();
+    let event = IntentEvent {
+        source_epoch: 1,
+        slot: 100,
+        signature: tx.signatures[0].to_string(),
+        instruction_index: ix,
+        received_at: now,
+        received_at_unix_ms: 1,
+        intent,
+    };
+    let state = StateVersion {
+        slot: 99,
+        version: 1,
+        fetched_at: now,
+        accounts: bank
+            .into_iter()
+            .map(|(address, (owner, data))| AccountSnapshot {
+                address,
+                owner,
+                data,
+                slot: 99,
+                local_sequence: 0,
+            })
+            .collect(),
+    };
+    let policy = MaterialEventPolicy {
+        minimum_quote_lamports: 50_000_000,
+        minimum_price_move_bps: 100,
+    };
+    let valid = predict_signal(&event, &state, policy, 256)
+        .unwrap()
+        .unwrap();
+    assert!(valid.trigger_trade_quote_lamports < 5_000_000_000);
+    assert!(valid.trigger_trade_quote_lamports >= 50_000_000);
+    assert!(valid.price_move_bps.unwrap() >= 100);
+    let mut deep = state.clone();
+    for a in &mut deep.accounts {
+        if a.data.len() == 165 {
+            a.data[64..72].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
+        }
+    }
+    assert!(
+        predict_signal(&event, &deep, policy, 256)
+            .unwrap()
+            .is_none(),
+        "large notional with weak impact must not activate"
+    );
+    let dust_policy = MaterialEventPolicy {
+        minimum_quote_lamports: 500_000_000,
+        ..policy
+    };
+    assert!(
+        predict_signal(&event, &state, dust_policy, 256)
+            .unwrap()
+            .is_none(),
+        "strong impact below the amount floor must not activate"
+    );
+    let mut same = state.clone();
+    same.slot = 100;
+    assert!(predict_signal(&event, &same, policy, 256).is_err());
+    let mut late = state.clone();
+    late.fetched_at = now + Duration::from_millis(1);
+    assert!(
+        predict_signal(&event, &late, policy, 256).is_err(),
+        "a post-ingress baseline cannot rescue the target"
+    );
 }

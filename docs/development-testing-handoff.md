@@ -18,6 +18,8 @@ baseline is 1.89.0 (ADR-087); the manifest minimum 1.89 is not a toolchain selec
 
 ## Current production-oriented path
 
+ADR-096 now selects local predicted pool movement plus an inherited amount floor for Entry admission. See `shred-impact-admission.md`;it supersedes the ADR-094 amount-only policy and negative fallback veto described in historical sections. Predicted PriceMovement reuses the existing bps pending/preemption rules. Actual acceptance is separate in work-status.md.
+
 Optional Yellowstone execution prewarm (ADR-080) is described in
 `yellowstone-prewarm.md`. It is opt-in, preserves the primary stream, shares
 Materializer checks and keeps true disconnect/READY boundaries independent.
@@ -44,12 +46,14 @@ Optional Entry work (2026-10-25) is tracked in `work-status.md` and
 `shred-integration.md`, ADR-077. `SEARCHER_SIGNAL_MODE` is independent of
 `SEARCHER_INGESTION_TRANSPORT`: the latter remains Yellowstone in every supported
 production mode. Default `yellowstone` retains the executed path below;
-`shred-shadow` compares without predicted activation; opt-in `shred-early` adds
-typed nominal large-trade intents, including the bounded known-router subset
-(ADR-094). Unsupported/cold cases retain executed movement fallback. This is not a cross-pool profit engine and never replaces Program
-quotes. Trigger schema v4 requires coordinated Searcher/Executor upgrades;
+`shred-shadow` compares without predicted activation; opt-in `shred-early`
+admits complete local pool-impact estimates with movement and amount checks
+(ADR-096), including the supported fee-free single-hop router subset.
+Unsupported/cold/below-threshold predictions retain executed movement fallback.
+This is not a cross-pool profit engine and never replaces Program quotes. Trigger schema v4 requires coordinated Searcher/Executor upgrades;
 Monitor schema v6 adds typed reason/valuation/correlation fields with nullable
-historical evidence. See `shred-large-trade-intents.md` for the current boundary.
+historical evidence. See `shred-impact-admission.md` for the current boundary;
+`shred-large-trade-intents.md` records the preceding amount-only design.
 Old binaries must not be mixed. Real provider acceptance remains OPEN until the
 remote gates in `shred-integration.md` are explicitly completed.
 
