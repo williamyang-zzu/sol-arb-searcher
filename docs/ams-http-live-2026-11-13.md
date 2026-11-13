@@ -332,6 +332,61 @@ First Burst signature: `4JGB4kD5oHpsiY38nsEzkttukpS3JqRV1fczjz3YkPjDeFSYtnXcrQQ1
 
 Entry receipt / intent-ready lead relative to Yellowstone local receipt: `17246` / `15277`microseconds. `submit_to_first_terminal_observation` is delayed Monitor observation,not precise chain execution time.
 
+## Detailed six-Burst receive-to-submit follow-up
+
+Existing evidence only;no new RPC,service startup or trading. Original Entry
+wall timestamps are not independently persisted per signature. Approximate
+receipt times below are reconstructed from the client ready-log timestamp minus
+candidate_age_ms,then cross-checked across all ready-log samples. Yellowstone
+approximate receipt adds the separately recorded monotonic receipt lead. These
+are estimates,not microsecond-precise wall timestamps or a strict error bound.
+
+Six receipt anchors use467/52/68/56/50/61samples,respectively. Bursts1and2have
+one sample1ms above their modal anchor;the remaining anchor samples agree.
+
+| Node / Asia/Shanghai | Burst1 | Burst2 | Burst3 | Burst4 | Burst5 | Burst6 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Entry receipt (estimated) | ~11:26:14.603 | ~11:28:23.961 | ~11:30:31.782 | ~11:32:09.136 | ~11:32:22.231 | ~11:34:11.370 |
+| Yellowstone receipt (estimated) | ~11:26:14.615 | ~11:28:23.976 | ~11:30:31.794 | ~11:32:09.144 | ~11:32:22.236 | ~11:34:11.387 |
+| Nominal valuation main-loop record | 11:26:14.604 | 11:28:23.961 | 11:30:31.783 | 11:32:09.136 | 11:32:22.233 | 11:34:11.372 |
+| Trigger published | 11:26:14.610 | 11:28:23.962 | 11:30:31.790 | 11:32:09.138 | 11:32:22.234 | 11:34:11.380 |
+| Trigger received | 11:26:14.613 | 11:28:23.963 | 11:30:31.790 | 11:32:09.138 | 11:32:22.234 | 11:34:11.381 |
+| Burst started | 11:26:14.613 | 11:28:23.963 | 11:30:31.790 | 11:32:09.139 | 11:32:22.234 | 11:34:11.381 |
+| Build completed | 11:26:14.613 | 11:28:23.964 | 11:30:31.791 | 11:32:09.139 | 11:32:22.235 | 11:34:11.382 |
+| First submit started | 11:26:14.613 | 11:28:23.964 | 11:30:31.791 | 11:32:09.139 | 11:32:22.235 | 11:34:11.382 |
+| First ACK event | 11:26:14.614 | 11:28:23.964 | 11:30:31.791 | 11:32:09.139 | 11:32:22.235 | 11:34:11.383 |
+| Yellowstone execution comparison recorded | 11:26:14.618 | 11:28:23.976 | 11:30:31.794 | 11:32:09.144 | 11:32:22.237 | 11:34:11.387 |
+
+| Node / Asia/Shanghai | Burst1 | Burst2 | Burst3 | Burst4 | Burst5 | Burst6 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Entry receipt lead vs Yellowstone,ms | 11.681 | 15.384 | 12.030 | 8.091 | 4.998 | 17.246 |
+| Entry receipt to valuation ready,ms (derived) | 1.621 | 0.465 | 0.468 | 0.485 | 0.789 | 1.969 |
+| Valuation record to publish,ms | 6 | 1 | 7 | 2 | 1 | 8 |
+| Publish to receive,ms | 3 | 1 | 0 | 0 | 0 | 1 |
+| Receive to Burst start,ms | 0 | 0 | 0 | 1 | 0 | 0 |
+| Burst start to submit,ms | 0 | 1 | 1 | 0 | 1 | 1 |
+| Entry receipt to submit,ms (estimated) | 10 | 3 | 9 | 3 | 4 | 12 |
+| Valuation record to submit,ms | 9 | 3 | 8 | 3 | 2 | 10 |
+| Submit to ACK,Monitor event delta ms | 1 | 0 | 0 | 0 | 0 | 1 |
+| Submit to ACK,native duration ms | 0 | 0 | 0 | 0 | 0 | 1 |
+| First own slot minus target slot | 1 | 0 | 0 | 0 | 0 | 0 |
+
+The <1ms native ACKs for Bursts1–5 are recorded0;Burst6 is1ms. Burst1's
+Monitor event difference is1ms despite native0ms because independent wall
+millisecond boundaries and a truncated duration need not agree. Sender ACK is
+not execution. The known2–10ms interval previously reported starts at the
+valuation's main-loop record;starting instead at estimated Entry receipt gives
+10/3/9/3/4/12ms. This adds the earlier receive/parse/valuation/queue work rather
+than redefining the original measurement.
+
+The1–8ms valuation-record-to-publish segment includes main-loop/pending/local
+route-preparation work. Existing records do not split this segment precisely;
+it must not be attributed to a specific RPC call. Yellowstone receipt is also
+distinct from the later execution-comparison record. No exact leader execution
+millisecond timestamp is available.
+
+Artifacts:`/root/mev/arb-runtime/runs/shred-ams-http-live-10m-20261113T031926Z-6e19cb/burst-timing-analysis.json`,`/root/mev/arb-runtime/runs/shred-ams-http-live-10m-20261113T031926Z-6e19cb/burst-timing-summary.csv`. Full signature/slot/index pairs are in the six individual Burst sections above.
+
 ## Coverage,resources and remaining limits
 
 The exact trading window has120resource samples;all120are Synced/source-ready,

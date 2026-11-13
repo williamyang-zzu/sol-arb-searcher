@@ -46,6 +46,19 @@ real routed/v1 activation remain open. Only operational docs changed,no commit/
 push or additional trading restart. Details and evidence:
 [`ams-http-live-2026-11-13.md`](ams-http-live-2026-11-13.md).
 
+Six-Burst timing follow-up uses existing logs/SQLite only,no new RPC or startup.
+Original Entry wall receipt anchors are estimated from ready-log timestamp minus
+candidate_age_ms,checked across467/52/68/56/50/61samples. Approximate receipt→
+first submit is10/3/9/3/4/12ms;the earlier9/3/8/3/2/10ms starts at the main-loop
+valuation record. Recorded Entry-vs-Yellowstone receipt leads are
+11.681/15.384/12.030/8.091/4.998/17.246ms. Yellowstone absolute receipt estimates
+remain distinct from the later comparison-event timestamps. First native ACK
+durations are<1/<1/<1/<1/<1/1ms;Monitor event deltas1/0/0/0/0/1ms use independent
+wall-clock millisecond boundaries. Absolute receipt estimates are not persisted
+microsecond wall timestamps. Per-Burst identities,stage tables and methods are
+in the report;runtime `burst-timing-analysis.json` and `burst-timing-summary.csv`
+retain the calculations. Only documentation/analysis artifacts changed.
+
 ## Sender HTTP variable rename — 2026-11-13, verified
 
 Operator narrowed this task to configuration naming/comments only. Runtime
