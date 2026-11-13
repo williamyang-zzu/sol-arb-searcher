@@ -1,5 +1,51 @@
 # Current work status
 
+## AMS HTTP 10-minute live Smoke — completed 2026-11-13
+
+User renewed the preceding 10-minute mainnet Smoke authorization after privately
+configuring official AMS HTTP; prior explicit plaintext-transport consent remains
+applicable. Pinned HEAD `2f14c5bdacbf86a0030ae33ea49fde1172ae86d3` was clean.
+Project-selected Rust/Cargo1.89.0 and all3 `--release --locked --offline` builds
+passed. No production-code, dependency, Program or private configuration changes.
+Native application configuration preflight confirms actual official AMS HTTP
+and the authorized boundary without printing endpoints, opening the signing
+wallet, querying RPC or sending. Four isolated Bash launcher cases passed,
+including console tee, exit-code precedence and duplicate-launch rejection;
+the repository zsh fixture was not run because zsh is absent.
+
+Run: `/root/mev/arb-runtime/runs/shred-ams-http-live-10m-20261113T031926Z-6e19cb`.
+Monitor then Searcher started11:20:20Asia/Shanghai. At11:23:20Asia/Shanghai,
+the explicit readiness check accepted Synced/source-ready,Entry/history ready,
+9READY scopes and60.2seconds continuous route/source stability. The operator separately restarted the pinned
+LocalShred proxy; binary/checkout and existing access guard match. The operator
+manually started Executor at11:24:51; its authorized signer and Send/create=true/
+close=false boundary match. Wallet startup completed at11:25:14.963699; the actual
+600-second trading window ended11:35:14.963699. Profile retained
+600seconds/30000broadcasts,10second/500attempt Bursts,independent newATA cap30,
+durable rent/rolling-creation/maintenance budgets and close=false. Application
+trading-window start excludes cold preparation; result collection is bounded
+at300seconds. Final754unique broadcasts/allACK/allreverts,0success/expired/unknown;
+467NoProfitableDirection/287QuoteIncomplete.406executed Material Events,
+7eligible Entry amounts,6Triggers/6Bursts/1Token;all6activation sources are
+Entry amount,directLegacy,not executed fallback or real routed/v1 acceptance.
+First submit after nominal observation2–10ms;5of6first transactions land in the
+target slot at a later index,1next-slot. Native ACK P50/P95<1ms(recorded0),max1ms,
+versus preceding globalHTTPS10/18ms;different live runs do not isolate causality
+or establish exact chain execution time. All754details/financial/index records
+complete;all4exit checks0,DBquick_check ok,source/binary hashes match.
+Fees3849170lamports,actualtip0,grossWSOL0,net−3849170lamports.2newATA/0close,
+maintenance10000/rent3027680 separately,no pending operation.120/120source-ready,
+READY15–57;eventRPCfallback0,background908baseline reads/162minimum-slot failures.
+21intent-drop logs and35110diagnostictry-lockmisses preclude lossless claims;
+no explicit429/frame/raw-full/disconnect observed inside the trading window.
+1125ticks wait for refreshed execution context;5Bursts stop on context-failure
+feedback,1times out. Allowned3processes stopped11:35:16,proxy left running.
+This establishes actual authenticated AMS HTTP ACK/chain closure and additional
+direct Entry amount activation samples;amount-origin complete quote/profit and
+real routed/v1 activation remain open. Only operational docs changed,no commit/
+push or additional trading restart. Details and evidence:
+[`ams-http-live-2026-11-13.md`](ams-http-live-2026-11-13.md).
+
 ## Sender HTTP variable rename — 2026-11-13, verified
 
 Operator narrowed this task to configuration naming/comments only. Runtime
