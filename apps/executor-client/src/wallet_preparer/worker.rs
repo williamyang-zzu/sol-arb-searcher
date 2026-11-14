@@ -148,6 +148,10 @@ impl Worker {
                 // Removing a reusable external descriptor does not close any account.
                 let victim = self.journal.records.iter().position(|r| {
                     r.ownership == Ownership::External
+                        // A submitted create remains External until chain evidence
+                        // proves ownership. Its slot and reservations must survive
+                        // directory changes, including immediately after restart.
+                        && self.journal.pending.as_ref().is_none_or(|p| p.key != r.key)
                         && !self.referenced_mints.contains(&r.key.mint)
                         && self
                             .local
@@ -736,6 +740,10 @@ impl Worker {
         let Some(p) = self.journal.pending.clone() else {
             return Ok(());
         };
+        ensure!(
+            self.journal.records.iter().any(|r| r.key == p.key),
+            "wallet pending operation record missing; reservation retained, manual recovery required"
+        );
         let sig = p.signature.parse()?;
         let outcome = self.backend.outcome(&sig).await?;
         if outcome == crate::broadcaster::SignatureOutcome::Pending {
@@ -775,7 +783,11 @@ impl Worker {
                     rent_paid = after
                         .checked_sub(before)
                         .ok_or_else(|| anyhow::anyhow!("creation balance evidence inconsistent"))?;
-                    let r = self.journal.record_mut(p.key).expect("pending record");
+                    let r = self.journal.record_mut(p.key).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "wallet pending operation record missing; reservation retained"
+                        )
+                    })?;
                     r.ownership = if owned {
                         Ownership::Managed {
                             creation_signature: p.signature.clone(),
@@ -1355,6 +1367,110 @@ mod tests {
         assert!(w.local.acquire_key(key, false, old).is_none());
         assert!(w.local.acquire_key(key, false, Instant::now()).is_some());
         assert_eq!(w.journal.run_creations, 1);
+    }
+
+    #[tokio::test]
+    async fn pending_create_keeps_catalog_slot_until_reconciled_after_directory_rotation() {
+        pending_create_directory_rotation(false).await;
+    }
+
+    #[tokio::test]
+    async fn recovered_pending_create_keeps_catalog_slot_and_reservation() {
+        pending_create_directory_rotation(true).await;
+    }
+
+    #[tokio::test]
+    async fn missing_pending_record_fails_closed_without_queries_or_releasing_funds() {
+        let first = key(1);
+        let (mut w, _, mock) = worker(&[(first, false)], 1);
+        w.journal.pending = Some(Pending {
+            key: first,
+            kind: OperationKind::Create,
+            signature: solana_signature::Signature::from([1; 64]).to_string(),
+            fee_reserved: 5000,
+            rent_reserved: 2_000_000,
+            valid_until_height: 200,
+        });
+        w.journal.fees_reserved_or_paid = 5000;
+        w.journal.records.clear();
+        let error = w.reconcile_pending().await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("pending operation record missing"));
+        assert_eq!(w.journal.pending.as_ref().unwrap().rent_reserved, 2_000_000);
+        assert_eq!(w.journal.fees_reserved_or_paid, 5000);
+        assert_eq!(mock.queries.load(Ordering::Relaxed), 0);
+        assert_eq!(mock.mutations.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn directory_rotation_still_evicts_unreferenced_external_descriptor_without_pending() {
+        let first = key(1);
+        let second = key(2);
+        let (mut w, sender, mock) = worker(&[(first, false)], 1);
+        sender.send_replace(Some(directory(&[(second, false)])));
+        w.update_membership();
+        assert_eq!(w.journal.records.len(), 1);
+        assert_eq!(w.journal.records[0].key, second);
+        assert!(!w.local.state.read().unwrap().entries.contains_key(&first));
+        assert_eq!(mock.mutations.load(Ordering::Relaxed), 0);
+    }
+
+    async fn pending_create_directory_rotation(reload: bool) {
+        let first = key(1);
+        let second = key(2);
+        let (mut w, sender, mock) = worker(&[(first, false)], 1);
+        enable_operations(&mut w);
+        mock.existing(w.trader, first, false);
+        mock.accounts
+            .lock()
+            .unwrap()
+            .insert(first.spec(w.trader).address, None);
+        w.apply_batch(&snapshot(&mock)).await.unwrap();
+        let signature = w.journal.pending.as_ref().unwrap().signature.clone();
+        if reload {
+            // Only generated test state: reproduce loading a submitted operation at restart.
+            w.journal = Journal::load(&w.config, w.journal.genesis.clone(), w.trader.to_string())
+                .await
+                .unwrap();
+        }
+        mock.pending.store(true, Ordering::Relaxed);
+        sender.send_replace(Some(directory(&[(second, false)])));
+        w.update_membership();
+        assert_eq!(w.journal.records.len(), 1);
+        assert_eq!(w.journal.records[0].key, first);
+        assert!(!w.local.state.read().unwrap().entries.contains_key(&second));
+        w.reconcile_pending().await.unwrap();
+        assert_eq!(w.journal.pending.as_ref().unwrap().signature, signature);
+        assert_eq!(w.journal.fees_reserved_or_paid, 5000);
+        assert_eq!(w.journal.run_creations, 1);
+        mock.pending.store(false, Ordering::Relaxed);
+        w.reconcile_pending().await.unwrap();
+        assert!(w.journal.pending.is_none());
+        assert_eq!(w.journal.records[0].key, first);
+        assert_eq!(
+            w.journal.records[0].ownership,
+            Ownership::Managed {
+                creation_signature: signature.clone(),
+            }
+        );
+        assert_eq!(w.journal.fees_reserved_or_paid, 5000);
+        w.update_membership();
+        assert_eq!(w.journal.records[0].key, first);
+        // Reconciliation is read-only and idempotent, not a replacement creation/closure.
+        w.reconcile_pending().await.unwrap();
+        assert_eq!(mock.mutations.load(Ordering::Relaxed), 1);
+        assert_eq!(w.local.stats.creations.load(Ordering::Relaxed), 1);
+        let receipt = w
+            .config
+            .state_file
+            .with_extension("wallet-operations")
+            .join(format!("{signature}.json"));
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(receipt).await.unwrap()).unwrap();
+        assert_eq!(receipt["succeeded"], true);
+        assert_eq!(receipt["rent_paid_lamports"], 2_000_000);
+        assert_eq!(receipt["fee_lamports"], 5000);
     }
 
     #[tokio::test]

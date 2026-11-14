@@ -80,6 +80,13 @@ External descriptor is available. Do not delete management provenance to recover
 slots or mistake a full directory for a missing on-chain ATA. The Searcher route
 budget is independent; capacity is not a spending authorization.
 
+A descriptor with a pending account operation is never eligible for replacement,
+including an External record whose Create has not yet established ownership.
+Directory changes and restart recovery retain that record and its reservations
+until outcome, fee and account evidence complete reconciliation. A missing record
+is a fail-closed invariant error; it cannot justify dropping the operation or
+releasing its budget.
+
 The independent flags, finite timings and budgets are documented in
 [.env.example](../.env.example). Budgets remain zero until the operator chooses
 values. A positive monotonic `ATA_PREPARER_BUDGET_EPOCH` identifies an authorized

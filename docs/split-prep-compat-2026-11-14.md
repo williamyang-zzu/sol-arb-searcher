@@ -116,6 +116,8 @@ cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace
 cargo build --locked --offline --release \
   -p sol-arb-searcher -p sol-arb-executor-client -p sol-arb-monitor \
+  --bin sol-arb-searcher --bin sol-arb-executor-client --bin sol-arb-monitor
+cargo build --locked --offline --release -p sol-arb-searcher \
   --example split-prep-capture --example split-prep-variants \
   --example split-prep-oracle --example verify_router_deployments
 ```
@@ -124,8 +126,14 @@ Full workspace: **591passed,0failed,3external Surfpool cases explicitly ignored*
 The final point-in-time deployment fence uses one additional read and matches
 all9upgradable Program headers, including Stbot and DLMM. This yields seven
 mainnet read-only RPC calls total for this task; local loopback calls are separate.
-All three Release files are the newly checked build products, with hashes in
-`verification-summary.json`. Final native oracles reproduce the compact results.
+Correction found during subsequent live preparation: the earlier combined
+`cargo build ... --example ...` selected examples, leaving the three application
+Release binaries stale. The old `verification-summary.json` hashes identify
+those old binaries; its three-application-build acceptance claim is invalid.
+The591passing tests and five native example comparisons remain valid. Explicit
+`--bin` builds and a separate tool build are required, as shown above. The
+subsequent run records the corrected application hashes and startup acceptance.
+Final native oracles reproduce the compact results.
 No production process is started and no real account creation/closure is tested.
 
 ## Files and next gate

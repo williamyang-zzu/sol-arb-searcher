@@ -79,6 +79,11 @@ cargo build --release --locked \
   -p sol-arb-executor-client
 ```
 
+构建辅助 example 时请另发一条 `cargo build ... --example 名称`。
+`--example` 会选择辅助目标，不能把它附在上述三个应用的构建命令后就认为主程序
+也已重建；需要明确主程序目标时，使用 `--bin sol-arb-monitor`、
+`--bin sol-arb-searcher`、`--bin sol-arb-executor-client`，再单独构建 example。
+
 `--locked` 不等于断网：新机器仍可能下载锁定依赖。仅在本机已有完整缓存时加
 `--offline`；缺缓存不能算业务回归失败，也不能悄悄改锁文件。已有显式 ignored 的
 外部 Surfpool 测试不会因此自动运行，必须单独记录未运行项。`deploy.sh` 最后还会

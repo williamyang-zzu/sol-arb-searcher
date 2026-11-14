@@ -1,5 +1,58 @@
 # Current work status
 
+## Five-profile Smoke — startup aborted; wallet pending recovery fix 2026-11-14
+
+Base `769db49031d16f6eac4e4df5829d5595efec6aa3`, main, initially clean.
+User renewed1200s/30000total,1s/50attempt Burst,20ms pacing,60NEW ATA and existing
+create/guarded-close/fund caps, then manually launched at13:16:50UTC. The new
+split/Stbot permissions remain exploratory; no new-profile Shadow/client gate
+is implied by this attempted run.
+
+Startup passed Entry/source/Synced readiness with45READY Searcher scopes, but
+wallet worker panicked at `worker.rs`'s `expect("pending record")`. Wallet startup
+then timed out; native trading-window marker, Smoke report and exact broadcast
+manifest were never created. This was NOT a completed20-minute Smoke. Monitor
+has0attempts and0Executor events; Searcher-created rows in the `bursts` table
+are not proof of actual Burst activation. Startup account-maintenance costs
+remain Unknown, not zero. Owned Executor exited1; observer stopped Searcher then
+Monitor by13:17:53UTC and left the manually managed proxy running. Export1 and
+completeness2 reflect missing native reports; postrun analysis also exited1
+because it expected a trading-window marker.
+
+Source and two initially failing synthetic regressions identify the lifecycle
+bug: before reconciliation, full-catalog directory rotation could evict an
+unreferenced External descriptor whose submitted Create was still pending.
+Successful chain evidence then accessed the missing record. Minimal fix pins
+any pending operation's record against descriptor eviction and replaces the
+panic with a fail-closed invariant error before RPC; reservations are retained.
+No journal reset, ownership inference, retry creation or budget relaxation.
+Four new cases cover active/reloaded pending Create rotation, inconsistent
+record failure with retained funds, and ordinary unreserved descriptor eviction.
+Only generated test journals/receipts were used. Rust/Cargo1.89.0:44wallet
+subset tests,135Executor library plus13binary tests pass; fmt and strict locked/
+offline workspace/all-target Clippy pass. All three explicit Release binaries
+rebuilt successfully. Full workspace tests were not rerun for this narrow fix.
+Real pending-state recovery has NOT run; runtime journal/receipts were neither
+inspected nor changed by tooling. Evidence: `aborted-start-summary.json` and
+`verification/wallet-pending-fix-verification.json`, tests/Clippy/build logs in
+this run. Old launcher pins were deliberately not refreshed.
+
+Initial application startup also exposed stale Release bins: combined `--example`
+selection built tools only. Corrected with three explicit `--bin` targets and a
+separate deployment-tool build before corrected startup13:09:37UTC. See
+`verification/release-build-correction.json`; no stale binary was used by the
+reported13:16 launch. Build documentation now requires separate selection.
+
+No actual.env or signing-wallet read/edit, package install, policy/ABI/Program/
+ALT change, commit/push, or automatic funded restart. Automatic approval rejected
+an optional wallet-manager-state read as a sensitive-wallet-path inspection;
+that check was cancelled, not retried indirectly. Analysis uses only current-run
+logs/SQLite/manifest existence. A fresh manual run needs updated source/binary
+pins and a new run directory; do not reuse this consumed launcher or delete its
+marker. No claim of successful live recovery follows from offline tests.
+
+Run `/root/mev/arb-runtime/runs/shred-split-live-20m-20261114T130401Z-8e1dec`.
+
 ## Jupiter parallel leg / Stbot preparation — offline acceptance completed 2026-11-14
 
 Base `2089d420002f93c1d1840f8eaf062928a0d6718f`, main, clean at entry.
@@ -23,8 +76,11 @@ input funding permits complete original-message sell. No original pre-Entry
 cohort or historical ALT readiness proof was retained/substituted.
 
 Final native Rust/Cargo1.89.0: locked/offline workspace591pass/0fail/3external
-Surfpool ignored; fmt and strict workspace/all-target Clippy pass; all3Release
-apps and bounded evidence tools build. New profile loopbacks verify material
+Surfpool ignored; fmt and strict workspace/all-target Clippy and evidence-tool
+builds pass. Correction discovered in subsequent live preparation: the combined
+`--example` build did not rebuild the three application binaries. The old
+three-Release-build acceptance claim is invalid; explicit `--bin` rebuild and
+startup checks are recorded in the new run. New profile loopbacks verify material
 permission-off/on, prior-slot/original-ingress/epoch checks, reconnect dedup,
 disconnect invalidation and0event RPC. Malformed/fee/weight/account alias/opcode/
 writable guards and fixed-spec/fixture hashes are covered. Nine deployment
