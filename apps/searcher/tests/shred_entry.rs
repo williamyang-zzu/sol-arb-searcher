@@ -538,12 +538,54 @@ async fn v1_router_loopback_uses_full_impact_state_without_event_rpc() {
 
 #[tokio::test]
 async fn new_router_prediction_is_observed_but_default_cannot_activate() {
-    history_prediction_profile(true, false, Some(false)).await;
+    history_prediction_profile(
+        true,
+        false,
+        Some((
+            arb_protocol_adapters::large_trade::RouterProfile::PumpAppSell,
+            false,
+        )),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn explicitly_admitted_router_keeps_original_ingress_and_zero_event_rpc() {
-    history_prediction_profile(true, false, Some(true)).await;
+    history_prediction_profile(
+        true,
+        false,
+        Some((
+            arb_protocol_adapters::large_trade::RouterProfile::PumpAppSell,
+            true,
+        )),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn new_axiom_buy_v1_is_material_but_cannot_activate_without_its_permission() {
+    history_prediction_profile(
+        true,
+        false,
+        Some((
+            arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpBuy,
+            false,
+        )),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn admitted_axiom_buy_v1_keeps_prior_cohort_ingress_and_zero_event_rpc() {
+    history_prediction_profile(
+        true,
+        false,
+        Some((
+            arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpBuy,
+            true,
+        )),
+    )
+    .await;
 }
 
 async fn history_prediction_kind(use_v1: bool, routed: bool) {
@@ -598,8 +640,75 @@ fn app_pricing_transaction(direct: &VersionedTransaction) -> VersionedTransactio
     }
 }
 
+fn axiom_buy_pricing_transaction(direct: &VersionedTransaction) -> VersionedTransaction {
+    use arb_protocol_adapters::router::compat::AXIOM;
+    use solana_instruction::{AccountMeta, Instruction};
+    let keys = transaction::resolve_keys(direct, 100, &[]).unwrap();
+    let source: Vec<_> = direct.message.instructions()[0]
+        .accounts
+        .iter()
+        .map(|i| keys[usize::from(*i)])
+        .collect();
+    let wrapper: Address = AXIOM.parse().unwrap();
+    let mut a = vec![Address::new([200; 32]); 32];
+    for (index, value) in [
+        (0, source[1]),
+        (1, source[6]),
+        (3, "11111111111111111111111111111111".parse().unwrap()),
+        (5, pump::program_id()),
+        (6, source[0]),
+        (7, source[6]),
+        (8, source[2]),
+        (9, source[3]),
+        (10, source[4]),
+        (11, source[5]),
+        (12, source[1]),
+        (13, source[7]),
+        (14, source[8]),
+        (15, source[11]),
+        (16, source[12]),
+        (17, "11111111111111111111111111111111".parse().unwrap()),
+        (22, pump::program_id()),
+        (24, source[12]),
+        (25, source[1]),
+    ] {
+        a[index] = value;
+    }
+    for index in [4, 23, 26, 28, 29, 30, 31] {
+        a[index] = wrapper;
+    }
+    let amount = 100_000_000_u64;
+    let mut setup = vec![1];
+    setup.extend(amount.to_le_bytes());
+    setup.push(254);
+    let mut data = vec![0];
+    data.extend(amount.to_le_bytes());
+    data.extend(1_u64.to_le_bytes());
+    data.extend([0, 2, 53, 0, 50, 0]);
+    let build = |accounts: Vec<Address>, data| Instruction {
+        program_id: AXIOM.parse().unwrap(),
+        accounts: accounts
+            .iter()
+            .map(|k| AccountMeta::new(Pubkey::new_from_array(k.to_bytes()), *k == source[1]))
+            .collect(),
+        data,
+    };
+    let setup_accounts = vec![a[12], a[7], a[10], a[16], a[17]];
+    VersionedTransaction {
+        signatures: direct.signatures.clone(),
+        message: VersionedMessage::Legacy(Message::new(
+            &[build(setup_accounts, setup), build(a, data)],
+            Some(&Pubkey::new_from_array(source[1].to_bytes())),
+        )),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // End-to-end coherent account plane and Entry worker acceptance.
-async fn history_prediction_profile(use_v1: bool, routed: bool, new_profile: Option<bool>) {
+async fn history_prediction_profile(
+    use_v1: bool,
+    routed: bool,
+    new_profile: Option<(arb_protocol_adapters::large_trade::RouterProfile, bool)>,
+) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use sol_arb_searcher::{
         config::SnapshotRpcMode,
@@ -625,7 +734,13 @@ async fn history_prediction_profile(use_v1: bool, routed: bool, new_profile: Opt
     if routed {
         tx = routed_pricing_transaction(&tx);
     } else if new_profile.is_some() {
-        tx = app_pricing_transaction(&tx);
+        tx = if new_profile.unwrap().0
+            == arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpBuy
+        {
+            axiom_buy_pricing_transaction(&tx)
+        } else {
+            app_pricing_transaction(&tx)
+        };
     }
     let tx_keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
     let (_, intent) = transaction::extract(&tx, &tx_keys).unwrap();
@@ -684,9 +799,17 @@ async fn history_prediction_profile(use_v1: bool, routed: bool, new_profile: Opt
         5000,
     )
     .unwrap();
+    let amount_qualified = !use_v1
+        || new_profile.is_some_and(|(p, _)| {
+            p == arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpBuy
+        });
     let config = ShredConfig {
         minimum_price_move_bps: 1,
-        minimum_trade_quote_lamports: if use_v1 { 500_000_000 } else { 50_000_000 },
+        minimum_trade_quote_lamports: if amount_qualified {
+            50_000_000
+        } else {
+            500_000_000
+        },
         diagnostics_enabled: true,
         mode: SignalMode::Early,
         entry_url: Some(entry_url),
@@ -696,10 +819,8 @@ async fn history_prediction_profile(use_v1: bool, routed: bool, new_profile: Opt
         queue_capacity: 4,
         cache_capacity: 128,
         max_visited_bins: 256,
-        router_early_allowlist: if new_profile == Some(true) {
-            [arb_protocol_adapters::large_trade::RouterProfile::PumpAppSell]
-                .into_iter()
-                .collect()
+        router_early_allowlist: if new_profile.is_some_and(|(_, allowed)| allowed) {
+            [new_profile.unwrap().0].into_iter().collect()
         } else {
             std::collections::BTreeSet::new()
         },
@@ -799,7 +920,10 @@ async fn history_prediction_profile(use_v1: bool, routed: bool, new_profile: Opt
             .unwrap()
             .unwrap();
     assert_eq!(epoch, 7);
-    assert_eq!(router_may_activate, new_profile.unwrap_or(true));
+    assert_eq!(
+        router_may_activate,
+        new_profile.is_none_or(|(_, allowed)| allowed)
+    );
     assert!(signal.price_move_bps.is_some_and(|bps| bps > 1));
     assert_eq!(signal.reason, arb_contracts::TriggerReason::PriceMovement);
     assert!(matches!(
@@ -821,13 +945,13 @@ async fn history_prediction_profile(use_v1: bool, routed: bool, new_profile: Opt
     let counts = handle.stats.snapshot();
     assert_eq!(
         counts.predicted_material,
-        u64::from(!use_v1),
+        u64::from(amount_qualified),
         "only amount-and-movement qualified estimates count as material"
     );
     let amount = counts.large_trade.unwrap();
     assert_eq!(amount.valued, 1);
-    assert_eq!(amount.amount_pass, u64::from(!use_v1));
-    assert_eq!(amount.below_threshold, u64::from(use_v1));
+    assert_eq!(amount.amount_pass, u64::from(amount_qualified));
+    assert_eq!(amount.below_threshold, u64::from(!amount_qualified));
     peer.disconnect.notify_one();
     tokio::time::timeout(Duration::from_secs(2), async {
         while warm

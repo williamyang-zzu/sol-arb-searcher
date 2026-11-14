@@ -177,6 +177,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(profiles.len(), 3);
+            assert!(!profiles.contains(&RouterProfile::AxiomPumpBuy));
+            assert_eq!(
+                router_early_allowlist(mode, Some("axiom-pump-buy")).unwrap(),
+                BTreeSet::from([RouterProfile::AxiomPumpBuy])
+            );
             for invalid in [
                 "all",
                 "Pump-app-sell",

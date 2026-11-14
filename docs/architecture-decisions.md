@@ -2839,3 +2839,51 @@ loss is explicit and cannot imply zero failures. Historical missing cohorts stay
 missing; replaying executed reserves proves arithmetic at that state, not which
 prior account changed. Test-only early permissions with independent no-send/
 no-create/no-close flags do not enable a production rollout.
+
+
+## ADR-099: Exact Axiom Pump buy branch; retain multi-hop rejection
+
+Date:2026-11-14. Status:accepted narrow implementation scope;real provider and
+client gates tracked separately. Extends ADR-098 without changing earlier
+profiles,Yellowstone admission,Trigger/Monitor wire,Executor or Program ABI.
+
+A directed audit shows three executed Triggers share one absent wallet ATA and
+also use unsupported Entry inputs. Fixed-deployment public CPI identifies two
+Pump App70-byte inputs as USDC/WSOL/Token multi-hop. Their outer amount is not
+a direct Pump SOL input. Keep these outside the accepted one-Swap estimator;
+do not guess embedded routes or use full outer notional as target-pool impact.
+Supporting an isolated leg of a multi-hop transaction would need its own scope,
+causal input/state proof and review;this decision does not add it.
+
+The third input is a specifically evidenced Axiom exact-quote Pump buy. Add
+`axiom-pump-buy` as an independent default-off profile,not a widening of
+`axiom-pump-sell`. Validate complete setup/main sequence,amount equality,exact
+parameter suffix,account count/programs/aliases and supported Token programs.
+Derive the canonical fee PDA for the existing immutable six-account pricing
+cohort;its omission from the compact CPI cannot remove state evidence. Reuse
+existing buy math and normalize only this new profile's reported quote with
+the existing curve-quote helper. Whole-wrapper postconditions/fees and successful
+execution remain unproven by an Entry estimate. Unknown branches retain fallback.
+
+The new supported spec is explicitly not an official ABI. Pin fixed deployment
+and full code hashes with original v1 inputs/CPI and same-bank controlled SBF
+fixtures. Four successful cases include original input/reference and smaller
+amounts;local payer funding,sigverify/blockhash bypass and current-bank versus
+historical-prestate limits are explicit. Expected events come from unchanged
+Yellowstone decoding. No modern wire SDK type leaks outside the wire module:
+a bounded fixture-only edit helper uses official V1 serialization and retains
+unverifiable original signatures;never use its counterfactuals as live sends.
+
+No event RPC,new stream,cohort relaxation,predicted state write or wallet operation
+is added. Router evidence gets a fourth bounded per-profile counter slot,with
+old slots unchanged and the same per-profile/queue/byte limits. Shadow
+comparisons and later independent client simulation remain required;no live
+send or ATA authority follows from a decoded input or default-off profile.
+
+2026-11-14 acceptance: four controlled same-bank SBF cases and27 real new-buy
+input/CPI/curve-quote/original-cohort replays pass. Full base/reserve parity is
+17/27,with10 execution-prestate changes reproduced separately; do not call a
+fixed-input quote match proof of identical Token output. No qualifying material
+prediction in the600s Shadow,so real predicted-source client acceptance remains
+open and independent early permission stays disabled. See
+[branch evidence](axiom-buy-compat-2026-11-14.md) for losses and exact boundaries.

@@ -102,6 +102,31 @@ pub fn decode(instructions: &[Instruction<'_>]) -> Result<Attributed, Reject> {
     if setup.program != address(AXIOM) || ix.program != address(AXIOM) {
         return Err(Reject::Envelope);
     }
+    if ix.data.len() == 23 && ix.data[17..] == [0, 2, 53, 0, 50, 0] {
+        let intent = axiom_buy(&ix.accounts, ix.data)?;
+        let amount = read(ix.data, 1)?;
+        let mut expected_setup = vec![1];
+        expected_setup.extend(amount.to_le_bytes());
+        expected_setup.push(254);
+        if *setup_index >= *index
+            || setup.data != expected_setup
+            || setup.accounts
+                != [
+                    ix.accounts[12],
+                    ix.accounts[7],
+                    wsol(),
+                    token::legacy_program_id(),
+                    system(),
+                ]
+        {
+            return Err(Reject::Envelope);
+        }
+        return Ok(Attributed {
+            instruction_index: *index,
+            consumed: vec![*setup_index, *index],
+            intent,
+        });
+    }
     let intent = axiom_sell(&ix.accounts, ix.data)?;
     // Pinned WSOL setup and sell must refer to the same user/output account.
     if setup.data != [1, 0, 0, 0, 0, 0, 0, 0, 0, 253]
@@ -186,6 +211,61 @@ fn axiom_sell(a: &[Address], d: &[u8]) -> Result<TargetIntent, Reject> {
         1,
         false,
         RouterProfile::AxiomPumpSell,
+    )
+}
+
+// Evidenced exact-quote buy branch. The compact target CPI omits the fee PDA;
+// prediction still requires its canonical immutable pre-Entry account cohort.
+fn axiom_buy(a: &[Address], d: &[u8]) -> Result<TargetIntent, Reject> {
+    if d.len() != 23 || d[0] != 0 || d[17..] != [0, 2, 53, 0, 50, 0] {
+        return Err(Reject::Instruction);
+    }
+    if a.len() != 32
+        || [a[4], a[23], a[26], a[28], a[29], a[30], a[31]] != [address(AXIOM); 7]
+        || a[5] != pump::program_id()
+        || a[22] != pump::program_id()
+        || a[0] != a[12]
+        || a[25] != a[0]
+        || a[1] != a[7]
+        || a[10] != wsol()
+        || !supported_token(a[15])
+        || a[16] != token::legacy_program_id()
+        || a[24] != token::legacy_program_id()
+        || a[3] != system()
+        || a[17] != system()
+        || read(d, 9)? == 0
+    {
+        return Err(Reject::Accounts);
+    }
+    let mut projection = vec![Address::default(); 23];
+    projection[0] = a[6];
+    projection[1] = a[12];
+    projection[2] = a[8];
+    projection[3] = a[9];
+    projection[4] = a[10];
+    projection[5] = a[11];
+    projection[6] = a[7];
+    projection[7] = a[13];
+    projection[8] = a[14];
+    projection[11] = a[15];
+    projection[12] = a[16];
+    projection[21] = Address::new(
+        Pubkey::find_program_address(
+            &[b"fee_config", &pump::program_id().to_bytes()],
+            &Pubkey::new_from_array(fee_program().to_bytes()),
+        )
+        .0
+        .to_bytes(),
+    );
+    projection[22] = fee_program();
+    // Fixed branch forwards the declared quote input and minimum base output1.
+    // Wrapper reference checks and whole-transaction success remain unproven.
+    pump_projection(
+        projection,
+        read(d, 1)?,
+        1,
+        true,
+        RouterProfile::AxiomPumpBuy,
     )
 }
 

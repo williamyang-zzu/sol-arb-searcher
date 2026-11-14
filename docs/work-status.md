@@ -1,5 +1,49 @@
 # Current work status
 
+## Axiom buy / Pump App branch compatibility — completed partial acceptance 2026-11-14
+
+Base `49c2031e97bfe2e2867ec1e5835a0327cd3ebcff`, main, initially clean.
+Independent default-off `axiom-pump-buy` implemented with strict setup/main
+identity, parameter/account guards and canonical immutable six-account cohort.
+Existing prediction math and curve-quote normalization reused; old profiles,
+Yellowstone, Trigger, Executor, Program and ABI unchanged. New spec is explicitly
+nonofficial evidence, pinned with original inputs, deployed code hashes and lock.
+
+Two Pump App70-byte targets are actual USDC/WSOL/Token multi-hop; remain
+unsupported under accepted single-Swap scope. Four fixed-deployment local SBF
+cases preserve the same atomic current prestate and match complete quote/base/
+reserve outputs; this is not historical prestate replay. No wallet/signing read.
+
+Real Shadow:07:44:43.955–07:54:43.959UTC,600 effective seconds after readiness;
+Monitor/Searcher only, new early allowlist empty.636 recorded predictions have
+564 successful counterparts/72 known failures,0 unmatched within that recorded
+set.27 new-buy original cohorts all have successful counterparts: input/CPI,
+pool,side,curve quote and original-cohort replay agree27/27. Full base/reserve
+values agree17/27;10 have changed execution prestate, reproduced with existing
+curve math. Movement agrees25/27; the other two differ by1 basis point. Receipt lead P50/P95=12.243/41.907ms; estimate-ready11.432/40.501ms.
+No qualifying major prediction, predicted Trigger or client simulation; gate OPEN.
+
+Exact-window99 intent queue rejects and1 Malformed batch remain. Raw bad bytes
+not retained, so cause Unknown; no decoder relaxation. No visible raw queue-full,
+429,disconnect or frame marker does not prove zero loss. Sampled event RPC0;
+background862 baseline reads/65 minimum-slot failures are separate. Diagnostic
+contention36369 prevents an exhaustive event ledger. READY13–60; source-ready
+samples stable. Owned Searcher/Monitor stopped07:54:44.161UTC; user proxy retained.
+
+Actual Rust/Cargo1.89.0; locked/offline full workspace576 pass/3 external Surfpool
+ignored, all three Release builds pass. Subsequent real fixtures:9 adapter and13
+same-transaction tests pass;2 new material-v1 loopbacks and wire edit regression
+pass. Final fmt and strict workspace/all-target Clippy pass. Explicit-database
+Release Monitor exports pass; SQLite quick_check ok; seven deployment fences
+and three Release hashes agree before/after. No install, real send, ATA operation,
+production config/dependency/toolchain/ABI change, commit or push.
+
+[Detailed evidence, commands and remaining gates](axiom-buy-compat-2026-11-14.md).
+Run `/root/mev/arb-runtime/runs/router-branch-compat-20261114T071157Z-410b90`.
+Next gate is a new qualified predicted event through real client simulation with
+valid original-ingress route/wallet evidence; account operations require separate
+authority. Adding this adapter alone does not repair missing wallet ATA evidence.
+
 ## Wallet and missed-Material diagnosis — completed 2026-11-14
 
 Base `387e755d96a928bf011dc618d84e2f31efa6a3ed`, main, initially clean.

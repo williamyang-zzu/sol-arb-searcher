@@ -34,6 +34,12 @@ targets, sign transactions, or broadcast.
   New Jupiter buy normalization changes only that profile's curve-quote field;
   existing prediction math and old direct/router outputs must remain unchanged.
 
+- ADR-099 adds only the evidenced Axiom exact-quote buy branch with independent
+  default-off permission and complete canonical fee-state evidence. Pump App
+  USDC/WSOL multi-hop remains outside scope. Exact input/curve quote does not
+  imply identical output when execution prestate changes; keep both original
+  cohort replay and executed-prestate forensic checks.
+
 ## Verification
 
 Require deterministic Rust fixtures and parity tests for every decoder or quote

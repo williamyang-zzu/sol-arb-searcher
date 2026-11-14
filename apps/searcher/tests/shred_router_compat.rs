@@ -46,6 +46,163 @@ fn all_six_original_v1_messages_reach_the_new_parser_with_original_identity() {
     }
 }
 
+#[test]
+fn branch_v1_identity_buy_support_and_multihop_rejection_are_preserved() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/router-branch-inputs.json"
+    ))
+    .unwrap();
+    for row in fixture["rows"].as_array().unwrap() {
+        let tx = original(row);
+        assert_eq!(tx.signatures()[0].to_string(), row["signature"]);
+        let keys = transaction::resolve_keys(&tx, row["slot"].as_u64().unwrap(), &[]).unwrap();
+        let decoded = transaction::extract_detailed(&tx, &keys);
+        if row["expected"]["supported"] == false {
+            assert!(decoded.is_err());
+            continue;
+        }
+        let (_, intent) = decoded.unwrap();
+        assert_eq!(intent.router_profile(), Some(RouterProfile::AxiomPumpBuy));
+        assert_eq!(intent.pool().to_string(), row["expected"]["pool"]);
+    }
+}
+
+#[test]
+fn axiom_buy_original_counterfactual_v1_messages_match_unchanged_executed_decoder() {
+    use arb_protocol_adapters::{impact::ImpactMovement, AccountSnapshot};
+    use sol_arb_searcher::swap_observation::{decode_successful_swap_logs, SwapObservation};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/axiom-buy-controlled.json"
+    ))
+    .unwrap();
+    for case in fixture["rows"].as_array().unwrap() {
+        let tx = original(case);
+        let keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
+        let (_, intent) = transaction::extract(&tx, &keys).unwrap();
+        let snapshots: Vec<_> = case["cohort"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| AccountSnapshot {
+                address: a["address"].as_str().unwrap().parse().unwrap(),
+                owner: a["owner"].as_str().unwrap().parse().unwrap(),
+                slot: case["context_slot"].as_u64().unwrap(),
+                local_sequence: 0,
+                data: a["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| u8::try_from(v.as_u64().unwrap()).unwrap())
+                    .collect(),
+            })
+            .collect();
+        let predicted = intent
+            .predict_detailed(&snapshots, case["timestamp"].as_i64().unwrap(), 256)
+            .unwrap();
+        let logs: Vec<_> = case["executed_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap().to_owned())
+            .collect();
+        let events = decode_successful_swap_logs(
+            case["context_slot"].as_u64().unwrap(),
+            0,
+            std::time::Instant::now(),
+            "fixed-local-v1-buy",
+            &logs,
+        )
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        let SwapObservation::Pump {
+            pool,
+            kind,
+            base_amount,
+            quote_amount,
+            pool_quote_reserve_delta,
+            ..
+        } = &events[0]
+        else {
+            panic!("Pump")
+        };
+        assert_eq!(*pool, predicted.pool);
+        assert_eq!(*quote_amount, predicted.quote_lamports);
+        let ImpactMovement::Pump {
+            kind: p_kind,
+            base_amount: p_base,
+            quote_vault_delta,
+            ..
+        } = predicted.movement
+        else {
+            panic!("Pump")
+        };
+        assert_eq!(*kind, p_kind);
+        assert_eq!(*base_amount, p_base);
+        assert_eq!(*pool_quote_reserve_delta, quote_vault_delta);
+    }
+}
+
+#[test]
+fn axiom_buy_evidence_pins_both_input_and_controlled_provenance() {
+    let spec = include_bytes!("../../../idl/axiom_pump_buy_supported.json");
+    let value: Value = serde_json::from_slice(spec).unwrap();
+    let lock = include_str!("../../../protocol-versions.lock");
+    assert_eq!(value["official_idl"], false);
+    assert_eq!(value["profile"], "axiom-pump-buy");
+    for (field, bytes) in [
+        (
+            "live_input_fixture_sha256",
+            include_bytes!("../../../crates/protocol-adapters/fixtures/axiom-buy-live-inputs.json")
+                .as_slice(),
+        ),
+        (
+            "live_cohort_fixture_sha256",
+            include_bytes!(
+                "../../../crates/protocol-adapters/fixtures/axiom-buy-live-cohorts.json"
+            )
+            .as_slice(),
+        ),
+    ] {
+        assert_eq!(value[field], format!("{:x}", Sha256::digest(bytes)));
+    }
+
+    assert_eq!(
+        value["fixture_sha256"],
+        format!(
+            "{:x}",
+            Sha256::digest(include_bytes!(
+                "../../../crates/protocol-adapters/fixtures/router-branch-inputs.json"
+            ))
+        )
+    );
+    assert_eq!(
+        value["controlled_fixture_sha256"],
+        format!(
+            "{:x}",
+            Sha256::digest(include_bytes!(
+                "../../../crates/protocol-adapters/fixtures/axiom-buy-controlled.json"
+            ))
+        )
+    );
+    assert!(lock.contains("idl_path = \"idl/axiom_pump_buy_supported.json\""));
+    assert!(lock.contains(&format!("idl_sha256 = \"{:x}\"", Sha256::digest(spec))));
+    let controlled: Value = serde_json::from_slice(include_bytes!(
+        "../../../crates/protocol-adapters/fixtures/axiom-buy-controlled.json"
+    ))
+    .unwrap();
+    let image = controlled["programs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["program"] == value["program_id"])
+        .unwrap();
+    assert_eq!(image["deployment_slot"], value["deployment_slot"]);
+    assert_eq!(
+        image["code_sha256"],
+        value["programdata_code_capacity_sha256"]
+    );
+}
+
 /// Synthetic older envelopes are built from public instruction inputs, never by
 /// serializing the original read-only V1 projection as an older transaction.
 fn older(row: &Value) -> solana_transaction::versioned::VersionedTransaction {
@@ -654,4 +811,115 @@ fn three_fresh_axiom_original_cohorts_and_executed_state_replay_independently() 
         }
     }
     assert_eq!(exact, 2);
+}
+
+#[test]
+fn all_twenty_seven_live_buy_wires_match_prepared_fields_and_original_identity() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/axiom-buy-live-inputs.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["rows"].as_array().unwrap().len(), 27);
+    for row in fixture["rows"].as_array().unwrap() {
+        let tx = original(row);
+        assert_eq!(tx.signatures()[0].to_string(), row["signature"]);
+        let keys = transaction::resolve_keys(&tx, row["slot"].as_u64().unwrap(), &[]).unwrap();
+        let fields = row["instructions"].as_array().unwrap();
+        assert_eq!(tx.instructions().len(), fields.len());
+        for (ix, field) in tx.instructions().iter().zip(fields) {
+            assert_eq!(
+                keys[usize::from(ix.program_id_index)].to_string(),
+                field["program"]
+            );
+            let accounts: Vec<_> = ix
+                .accounts
+                .iter()
+                .map(|i| keys[usize::from(*i)].to_string())
+                .collect();
+            assert_eq!(serde_json::to_value(accounts).unwrap(), field["accounts"]);
+            assert_eq!(serde_json::to_value(&ix.data).unwrap(), field["data"]);
+        }
+        let (_, intent) = transaction::extract(&tx, &keys).unwrap();
+        assert_eq!(intent.router_profile(), Some(RouterProfile::AxiomPumpBuy));
+        assert_eq!(intent.pool().to_string(), row["pool"]);
+    }
+}
+
+#[test]
+fn three_live_buy_original_cohorts_replay_without_replacing_changed_execution_state() {
+    use arb_protocol_adapters::{impact::ImpactMovement, pump, AccountSnapshot};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/axiom-buy-live-cohorts.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["rows"].as_array().unwrap().len(), 3);
+    let mut same = 0;
+    for row in fixture["rows"].as_array().unwrap() {
+        let tx = original(row);
+        let keys = transaction::resolve_keys(&tx, row["slot"].as_u64().unwrap(), &[]).unwrap();
+        let (_, intent) = transaction::extract(&tx, &keys).unwrap();
+        let cohort = &row["cohort"];
+        let state_slot = cohort["state_slot"].as_u64().unwrap();
+        assert!(state_slot < row["slot"].as_u64().unwrap());
+        let snapshots: Vec<_> = cohort["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| AccountSnapshot {
+                address: serde_json::from_value(a["address"].clone()).unwrap(),
+                owner: serde_json::from_value(a["owner"].clone()).unwrap(),
+                slot: a["slot"].as_u64().unwrap(),
+                local_sequence: a["local_sequence"].as_u64().unwrap(),
+                data: STANDARD.decode(a["data_base64"].as_str().unwrap()).unwrap(),
+            })
+            .collect();
+        assert!(snapshots.iter().all(|a| a.slot <= state_slot));
+        let before = snapshots.clone();
+        let estimate = intent
+            .predict_detailed(
+                &snapshots,
+                i64::try_from(row["received_at_unix_ms"].as_u64().unwrap() / 1000).unwrap(),
+                256,
+            )
+            .unwrap();
+        assert_eq!(estimate.quote_lamports, row["recorded_quote"]);
+        assert_eq!(estimate.quote_lamports, cohort["quote_lamports"]);
+        let ImpactMovement::Pump {
+            base_amount,
+            pre_base,
+            pre_quote,
+            virtual_quote,
+            ..
+        } = estimate.movement
+        else {
+            panic!("Pump")
+        };
+        let events: Vec<_> = row["executed_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| {
+                let d = STANDARD
+                    .decode(l.as_str()?.strip_prefix("Program data: ")?)
+                    .ok()?;
+                let e = pump::parse_swap_event(&d).ok()??;
+                (e.pool == intent.pool()).then_some(e)
+            })
+            .collect();
+        assert_eq!(events.len(), 1);
+        let actual = &events[0];
+        assert_eq!(actual.kind, pump::PumpSwapKind::Buy);
+        assert_eq!(actual.quote_amount, estimate.quote_lamports);
+        if base_amount == actual.base_amount {
+            same += 1;
+        } else {
+            assert!(
+                pre_base != actual.pool_base_token_reserves
+                    || pre_quote != actual.pool_quote_token_reserves
+                    || Some(i128::from(virtual_quote)) != actual.virtual_quote_reserves
+            );
+        }
+        assert_eq!(snapshots, before);
+    }
+    assert_eq!(same, 1);
 }

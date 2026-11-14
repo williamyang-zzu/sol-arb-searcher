@@ -257,6 +257,51 @@ pub fn fixture_batch(transactions: &[VersionedTransaction]) -> Vec<u8> {
     bytes
 }
 
+/// Build unsigned counterfactual fixtures with the official V1 codec. This is
+/// for isolated local execution only: original signatures are retained but no
+/// longer authenticate the modified message. Never used by production ingestion.
+/// # Errors
+/// Rejects other versions, malformed/overlong originals, invalid indices or budgets.
+pub fn fixture_v1_instruction_data(
+    original: &[u8],
+    replacements: &[(usize, Vec<u8>)],
+) -> Result<Vec<u8>, WireError> {
+    if original.len() > V1_TRANSACTION_BYTES || replacements.len() > 8 {
+        return Err(WireError::Budget);
+    }
+    let mut cursor = Cursor::new(original);
+    let (view, _, _) = decode_transaction(&mut cursor)?;
+    if usize::try_from(cursor.position()).ok() != Some(original.len()) {
+        return Err(WireError::Malformed);
+    }
+    if !matches!(view, EntryTransaction::V1(_)) {
+        return Err(WireError::Unsupported);
+    }
+    let mut tx: WireTransaction =
+        wincode::deserialize(original).map_err(|_| WireError::Malformed)?;
+    let WireMessage::V1(message) = &mut tx.message else {
+        return Err(WireError::Unsupported);
+    };
+    let mut changed = std::collections::BTreeSet::new();
+    for (index, data) in replacements {
+        if data.len() > V1_TRANSACTION_BYTES || !changed.insert(*index) {
+            return Err(WireError::Budget);
+        }
+        message
+            .instructions
+            .get_mut(*index)
+            .ok_or(WireError::Malformed)?
+            .data
+            .clone_from(data);
+    }
+    tx.sanitize().map_err(|_| WireError::Malformed)?;
+    let bytes = wincode::serialize(&tx).map_err(|_| WireError::Malformed)?;
+    if bytes.len() > V1_TRANSACTION_BYTES {
+        return Err(WireError::Budget);
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +363,34 @@ mod tests {
             }),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn controlled_v1_fixture_edits_preserve_envelope_and_fail_closed() {
+        let original = v1(20);
+        let changed = fixture_v1_instruction_data(&original, &[(0, vec![7; 24])]).unwrap();
+        let mut cursor = Cursor::new(changed.as_slice());
+        let (view, _, _) = decode_transaction(&mut cursor).unwrap();
+        let EntryTransaction::V1(view) = view else {
+            panic!("original version")
+        };
+        assert_eq!(view.instructions[0].data, vec![7; 24]);
+        assert_eq!(
+            view.signatures,
+            vec![solana_signature::Signature::default()]
+        );
+        assert_eq!(view.lifetime, [5; 32]);
+        assert_eq!(view.priority_fee, Some(77));
+        assert_eq!(
+            fixture_v1_instruction_data(&original, &[]).unwrap(),
+            original
+        );
+        assert!(fixture_v1_instruction_data(&original, &[(1, vec![])]).is_err());
+        assert!(fixture_v1_instruction_data(&original, &[(0, vec![]), (0, vec![])]).is_err());
+        let mut padded = original.clone();
+        padded.push(0);
+        assert!(fixture_v1_instruction_data(&padded, &[]).is_err());
+        assert!(fixture_v1_instruction_data(&original[..original.len() - 1], &[]).is_err());
     }
 
     fn raw_batch(transactions: &[Vec<u8>]) -> Vec<u8> {

@@ -1,5 +1,14 @@
 # Optional Entry-derived signals
 
+Latest branch repair and completed Shadow:
+[2026-11-14 Axiom buy compatibility](axiom-buy-compat-2026-11-14.md),ADR-099.
+New `axiom-pump-buy` is independently default-off, not granted by sell permission.
+Four same-bank SBF cases and27 real input/CPI/curve-quote comparisons pass;
+17 full base/reserve matches,10 execution-prestate changes retained and explained.
+Two Pump App70-byte cases are multi-hop and remain unsupported. No qualifying
+major prediction or client simulation; no real-send/account authority follows.
+The older directed audit below remains the diagnosis preceding this repair.
+
 Latest directed gap diagnosis:
 [2026-11-14 wallet/input audit](shred-readiness-gap-audit-2026-11-14.md).
 Three executed Triggers share one absent target ATA (creation prohibited);

@@ -70,3 +70,12 @@ deployment_slot = 468023491
 code_capacity_sha256 = "aab7dc4985e5bee9afe431b60fa71e411b9624d2898062ef49e5f19cb336b3d6"
 idl_path = "idl/jupiter_pump_compact_supported.json"
 idl_sha256 = "5bd52fb69da2b6cd90cc9069f0b539cec3632f756d28bfc9829129875f4b9b81"
+
+[axiom_pump_buy_entry_profile]
+program_id = "FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9"
+source = "fixed-deployment-supported-profile-not-official-idl"
+captured_date = "2026-11-14"
+deployment_slot = 467825541
+code_capacity_sha256 = "e7df9a7192dabe0cab52b023a755c9fae16ef7c35c9d1f6b26cc59e29de8a54b"
+idl_path = "idl/axiom_pump_buy_supported.json"
+idl_sha256 = "311eca2d5a50c63f9de1d1d52e7a6046c91069f01aaff935a6b8a6c5398bb6bf"
