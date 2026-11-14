@@ -1,5 +1,71 @@
 # Current work status
 
+## Five-profile20-minute Smoke retry — completed 2026-11-14
+
+Base `7bb8a61b0343657dfa81858265046212b1f963d0`, main, clean at entry;
+contains pending-operation descriptor protection. Locked/offline three explicit
+Release bins rebuilt with Rust/Cargo1.89.0,135Executor library+13binary tests and
+four offline Bash wrapper cases pass. Source/config-only bounds and nine pinned
+deployments checked. User manually launched the sole real Executor; no automatic
+retry, source/ABI/policy/Program/dependency change, wallet/config inspection,
+state deletion, systemd/deploy, commit or push.
+
+Effective native window13:38:41.856514–13:58:41.856514UTC,1200s,duration-limit;
+27147ms wallet startup excluded. Same20minute/count/amount/fees/ATA/guarded-close
+budgets; five early profiles remain exploratory where independently unverified.
+171Material Events,8published/received Triggers,6Bursts on4Tokens:5executed
+fallback+1predicted.254manifest broadcasts/254ACK/254landed reverts;
+0success/expired/unknown;all NoProfitableDirection,0QuoteIncomplete/other errors.
+Terminal/details/financial/index evidence complete;all native/export/completeness
+exit0;SQLite quick-check ok;producer sequence gaps0. Fees1296670lamports,actual
+tip0,gross WSOL delta0,net after transaction fee+tip -1296670lamports,excluding
+account maintenance/rent. AverageCU74384;ACK P50/P95 recorded0ms,max2ms with
+integer resolution. No explicit freshness/context/Sender-capacity tick skips;
+43/39/47/37/43/45broadcasts per1s Burst do not establish50TPS.
+
+Predicted Burst3 target+first trade bothslot469348775 (our index193);local
+estimate observation→submit3ms,submit→ACK1ms,Entry receipt lead6.468ms,
+estimate-ready lead5.617ms;matched impact exact. Original target block index and
+relative same-slot order were not independently queried. One of two other
+Triggers was skipped on expired wallet proof;one merged into the existing
+same-target Burst without restart/extension. Full paired signatures and six
+latency samples retained in the linked report.
+
+The pending-record panic did not recur. Latest wallet diagnostics69entries,
+55READY,20Create/29Close reconciliations,0capacity deferrals/0wallet RPC errors.
+These include possible pre-run recovery,not an exact new-operation ledger;
+maintenance fees and rent Unknown,never mixed into arbitrage totals. Remaining
+issue:10/38wallet diagnostic samples show READY0 (max71),one expired-proof client
+skip. Renewal/control scheduling needs separate analysis;no stable-wallet claim.
+Searcher source-ready240/240samples,READY25–62,event RPC fallbacks0sampled;
+background baseline1724reads/293failures (290minimum-slot),not event RPC waits.
+No observed429/frame/stream reconnect;this does not imply no transport loss:
+sampled442intent drops/exact-window443intent-drop logs and5raw trace enqueue
+misses;diagnostic busy67275. Selected305estimates:301successful-target matches,
+4known failed,292/301movement exact,9deviations (-5..+4bps) still need attribution;
+no selected match crosses the admission pass/fail classification. New split/
+Stbot profiles are not individually certified by overall Smoke completion.
+
+Same-run follow-up attributes all5executed fallbacks:Bursts1/6 are unsupported
+Pump sell_v2(17accounts/24bytes);Burst2 is Jupiter single-hop PumpSellV4 with85bps
+platform fee;Burst4 has Raydium+DLMM+Pump+DLMM outer swaps;Burst5 is Jupiter
+DynamicV2/3steps/50bps/86accounts. Six bounded public transaction reads plus
+same-head original-byte extraction replay support these findings. All5Entry
+wire receipts are witnessed;Burst5's post-wire live stage remains Unknown.
+The predicted v1 sample is pump-app-sell. No allowlist,queue,cohort,Program,
+source,account or sending change. See report and `fallback-attribution.json`.
+
+Owned apps stopped by13:58:44.215581UTC;user proxy left running;after-deployment
+fence matched. All files retained,all254arbitrage records complete;no additional
+RPC/account/send work started. Next:analyze wallet renewal/control interaction,
+queue loss and residual numerical deviations before claiming broad acceptance.
+
+Run `/root/mev/arb-runtime/runs/shred-split-retry-live-20m-20261114T133401Z-516d1a`.
+Native reports/manifest,logs/SQLite,`final-analysis.json`,
+`impact-acceptance-analysis.json`,`latency-report.json`,`postrun-review.json`
+are retained. [Detailed result, six signature pairs, timing and read-only
+re-export](shred-split-retry-smoke-2026-11-14.md).
+
 ## Five-profile Smoke — startup aborted; wallet pending recovery fix 2026-11-14
 
 Base `769db49031d16f6eac4e4df5829d5595efec6aa3`, main, initially clean.
