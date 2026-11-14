@@ -1141,7 +1141,7 @@ async fn main() -> Result<()> {
                     shred.try_predict(intent);
                 }
             }
-            Some((signal_epoch, signal)) = shred.signals.recv(), if shred_enabled => {
+            Some((signal_epoch, signal, router_may_activate)) = shred.signals.recv(), if shred_enabled => {
                 shred.stats.diagnostics.since(&signal.trigger_signature,signal.trigger_slot,"signal-enqueue-attempt","signal-queue-wait");
                 let healthy = registry.health() == RegistryHealth::Synced && *source_ready_receiver.borrow()
                     && *connection_epoch_receiver.borrow() == source_connection_id
@@ -1165,7 +1165,7 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     shred.stats.diagnostics.point(&signal.trigger_signature,signal.trigger_slot,"prediction-observed");
-                    if config.shred.mode.publishes_predictions() {
+                    if config.shred.mode.publishes_predictions() && router_may_activate {
                         let evaluation = registry.evaluate_material_route_for_event(signal.target_mint,signal.trigger_venue,signal.trigger_pool);
                         if let Some(selection) = evaluation.selection {
                             if prewarm.as_ref().is_none_or(|warm|warm.event_allowed(selection.scope,signal.trigger_pool,signal.trigger_slot,signal.observed_at)) {
@@ -1173,7 +1173,8 @@ async fn main() -> Result<()> {
                                 evaluation_due=true; // Entry lead must not wait for the periodic scan tick.
                             } else { prediction_stage(&shred.stats.diagnostics, &signal, "prediction-pool-not-mature"); }
                         } else { prediction_stage(&shred.stats.diagnostics, &signal, "prediction-route-unavailable"); }
-                    } else { prediction_stage(&shred.stats.diagnostics, &signal, "prediction-shadow-only"); }
+                    } else { prediction_stage(&shred.stats.diagnostics, &signal,
+                        if router_may_activate { "prediction-shadow-only" } else { "prediction-router-observe-only" }); }
                 }
             }
             Some(outcome) = target_outcome_receiver.recv(), if shred_enabled => {

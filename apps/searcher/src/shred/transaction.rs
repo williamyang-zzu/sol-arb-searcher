@@ -140,6 +140,7 @@ pub fn is_entry_target(transaction: &impl TransactionView) -> bool {
                     && router::is_supported_plan(&ix.data))
                     || p.to_bytes() == pump::program_id().to_bytes()
                     || p.to_bytes() == meteora::program_id().to_bytes()
+                    || router::compat::is_wrapper(Address::new(p.to_bytes()))
             })
     })
 }
@@ -212,6 +213,112 @@ pub fn resolve_keys(
 /// # Errors
 /// Rejects unknown programs, duplicate swaps, malformed indexes and state mutations.
 pub fn extract(
+    transaction: &impl TransactionView,
+    keys: &[Address],
+) -> Result<(u32, TargetIntent), ImpactError> {
+    extract_detailed(transaction, keys).map_err(|failure| failure.error)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExtractionFailure {
+    pub error: ImpactError,
+    pub stage: &'static str,
+}
+impl From<router::compat::Reject> for ExtractionFailure {
+    fn from(reason: router::compat::Reject) -> Self {
+        Self {
+            error: ImpactError::Unsupported,
+            stage: reason.stage(),
+        }
+    }
+}
+
+/// Preserve the existing decoder first; compatibility profiles are a bounded fallback.
+/// # Errors
+/// Typed local rejection is diagnostic only and cannot authorize a prediction.
+pub fn extract_detailed(
+    transaction: &impl TransactionView,
+    keys: &[Address],
+) -> Result<(u32, TargetIntent), ExtractionFailure> {
+    let original_error = match extract_existing(transaction, keys) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let compatible = transaction.instructions().iter().any(|ix| {
+        keys.get(usize::from(ix.program_id_index))
+            .is_some_and(|program| {
+                router::compat::is_wrapper(*program)
+                    || (*program == router::program_id()
+                        && ix.accounts.len() == 30
+                        && ix.data.len() == 40)
+            })
+    });
+    if !compatible {
+        let stage = match original_error {
+            ImpactError::Unsupported => "extract-unsupported",
+            ImpactError::State => "extract-state",
+            ImpactError::Arithmetic => "extract-arithmetic",
+            ImpactError::Coverage => "extract-coverage",
+        };
+        return Err(ExtractionFailure {
+            error: original_error,
+            stage,
+        });
+    }
+    transaction
+        .validate()
+        .map_err(|_| router::compat::Reject::Envelope)?;
+    if keys.len() > 256 || transaction.instructions().len() > 64 {
+        return Err(router::compat::Reject::Envelope.into());
+    }
+    let instructions = transaction
+        .instructions()
+        .iter()
+        .map(|ix| {
+            Ok(router::compat::Instruction {
+                program: *keys
+                    .get(usize::from(ix.program_id_index))
+                    .ok_or(router::compat::Reject::Accounts)?,
+                accounts: ix
+                    .accounts
+                    .iter()
+                    .map(|i| {
+                        keys.get(usize::from(*i))
+                            .copied()
+                            .ok_or(router::compat::Reject::Accounts)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                data: ix.data.as_slice(),
+            })
+        })
+        .collect::<Result<Vec<_>, router::compat::Reject>>()?;
+    let result = router::compat::decode(&instructions)?;
+    let dependencies = result.intent.prediction_dependencies();
+    for (index, ix) in transaction.instructions().iter().enumerate() {
+        if result.consumed.contains(&index) {
+            continue;
+        }
+        let program = keys
+            .get(usize::from(ix.program_id_index))
+            .copied()
+            .ok_or(router::compat::Reject::Accounts)?;
+        if !benign_program(program) {
+            return Err(router::compat::Reject::Envelope.into());
+        }
+        if ix.accounts.iter().any(|i| {
+            keys.get(usize::from(*i))
+                .is_none_or(|a| dependencies.contains(a) && transaction.writable(usize::from(*i)))
+        }) {
+            return Err(router::compat::Reject::Envelope.into());
+        }
+    }
+    Ok((
+        u32::try_from(result.instruction_index).map_err(|_| router::compat::Reject::Envelope)?,
+        result.intent,
+    ))
+}
+
+fn extract_existing(
     transaction: &impl TransactionView,
     keys: &[Address],
 ) -> Result<(u32, TargetIntent), ImpactError> {

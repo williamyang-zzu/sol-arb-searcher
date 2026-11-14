@@ -13,7 +13,41 @@ pub enum TargetIntent {
 }
 
 #[derive(Clone, Debug)]
-pub struct RoutedIntent(pub(crate) PoolIntent, pub(crate) Option<SwapIntent>);
+pub struct RoutedIntent(
+    pub(crate) PoolIntent,
+    pub(crate) Option<SwapIntent>,
+    pub(crate) Option<RouterProfile>,
+);
+
+/// Newly evidenced input profiles have independent, default-off early admission.
+/// These identifiers are local metadata, never Trigger/Monitor wire fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum RouterProfile {
+    PumpAppSell,
+    AxiomPumpSell,
+    JupiterPumpV2,
+}
+
+impl RouterProfile {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PumpAppSell => "pump-app-sell",
+            Self::AxiomPumpSell => "axiom-pump-sell",
+            Self::JupiterPumpV2 => "jupiter-pump-v2",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pump-app-sell" => Some(Self::PumpAppSell),
+            "axiom-pump-sell" => Some(Self::AxiomPumpSell),
+            "jupiter-pump-v2" => Some(Self::JupiterPumpV2),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct PoolIntent {
@@ -55,6 +89,14 @@ impl From<SwapIntent> for TargetIntent {
     }
 }
 impl TargetIntent {
+    #[must_use]
+    pub fn router_profile(&self) -> Option<RouterProfile> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Routed(value) => value.2,
+        }
+    }
+
     fn descriptor(&self) -> Result<PoolIntent, ImpactError> {
         match self {
             Self::Direct(v) => v.pool_intent(),
@@ -142,7 +184,7 @@ impl TargetIntent {
     }
     /// Retained impact diagnostics/tests; routed intents are not full target simulation.
     /// # Errors
-    /// Routed/unsupported targets are not assigned fabricated impact estimates.
+    /// Missing projections/unsupported targets are not assigned fabricated estimates.
     pub fn predict_detailed(
         &self,
         accounts: &[AccountSnapshot],
@@ -152,9 +194,16 @@ impl TargetIntent {
         match self {
             Self::Direct(v) => v.predict_detailed(accounts, timestamp, bins),
             Self::Routed(v) => {
-                v.1.as_ref()
-                    .ok_or(ImpactError::Unsupported)?
-                    .predict_detailed(accounts, timestamp, bins)
+                let prediction =
+                    v.1.as_ref()
+                        .ok_or(ImpactError::Unsupported)?
+                        .predict_detailed(accounts, timestamp, bins)?;
+                if v.2 == Some(RouterProfile::JupiterPumpV2) {
+                    crate::router::compat::normalize_buy_quote(prediction, accounts, v.0.amount)
+                        .map_err(Into::into)
+                } else {
+                    Ok(prediction)
+                }
             }
         }
     }

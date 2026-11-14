@@ -69,7 +69,7 @@ pub struct ShredHandle {
     pub stats: Arc<ShredStats>,
     pub intents: mpsc::Receiver<IntentEvent>,
     pub commands: mpsc::Sender<StateCommand>,
-    pub signals: mpsc::Receiver<(u64, MaterialSignal)>,
+    pub signals: mpsc::Receiver<(u64, MaterialSignal, bool)>,
 }
 
 impl ShredHandle {
@@ -422,14 +422,25 @@ async fn parse_loop(
                 continue;
             };
             diagnostics.point(&signature, batch.slot, "lookup-ready");
-            let (instruction_index, intent) = match transaction::extract(&tx, &keys) {
+            let (instruction_index, intent) = match transaction::extract_detailed(&tx, &keys) {
                 Ok(result) => result,
                 Err(error) => {
-                    diagnostics.point(&signature, batch.slot, extract_error(error));
+                    diagnostics.point(
+                        &signature,
+                        batch.slot,
+                        if error.stage.starts_with("route-") {
+                            error.stage
+                        } else {
+                            extract_error(error.error)
+                        },
+                    );
                     continue;
                 }
             };
             stats.intents.fetch_add(1, Ordering::Relaxed);
+            if let Some(profile) = intent.router_profile() {
+                diagnostics.count(profile.as_str());
+            }
             if matches!(intent, TargetIntent::Routed(_)) {
                 stats.routed_intents.fetch_add(1, Ordering::Relaxed);
             }
@@ -489,7 +500,7 @@ fn extract_error(error: arb_protocol_adapters::impact::ImpactError) -> &'static 
 
 async fn state_loop(
     mut commands: mpsc::Receiver<StateCommand>,
-    output: mpsc::Sender<(u64, MaterialSignal)>,
+    output: mpsc::Sender<(u64, MaterialSignal, bool)>,
     warm: Option<PrewarmHandle>,
     config: ShredConfig,
     policy: MaterialEventPolicy,
@@ -516,7 +527,7 @@ pub(crate) fn predict_local(
     config: &ShredConfig,
     _policy: MaterialEventPolicy,
     stats: &ShredStats,
-    output: &mpsc::Sender<(u64, MaterialSignal)>,
+    output: &mpsc::Sender<(u64, MaterialSignal, bool)>,
 ) {
     let diagnostics = &stats.diagnostics;
     diagnostics.since(
@@ -654,7 +665,14 @@ pub(crate) fn predict_local(
                 return;
             }
             diagnostics.point(&event.signature, event.slot, "signal-enqueue-attempt");
-            if output.try_send((event.source_epoch, signal)).is_err() {
+            let router_may_activate = config.router_may_activate(event.intent.router_profile());
+            if !router_may_activate {
+                diagnostics.point(&event.signature, event.slot, "route-observe-only");
+            }
+            if output
+                .try_send((event.source_epoch, signal, router_may_activate))
+                .is_err()
+            {
                 diagnostics.point(&event.signature, event.slot, "signal-queue-rejected");
                 stats.queue_dropped.fetch_add(1, Ordering::Relaxed);
             }

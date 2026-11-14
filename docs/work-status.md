@@ -1,5 +1,77 @@
 # Current work status
 
+## Shred router compatibility — implementation/Shadow complete 2026-11-14
+
+Operator approves the revised plan with three constraints: preserve existing
+Yellowstone/prediction/Trigger/Executor behavior; reject ambiguous attribution;
+compare new paths against execution before enabling their early activation.
+Base HEAD `6ecab6f54ab0278a323095a8882b92a5a5d04705` is clean at start.
+Actual project-selected Rust/Cargo 1.89.0 verified. Scope: minimal Pump App and
+Axiom input adapters plus the specifically evidenced Jupiter rejection, using
+the existing typed intent/prediction boundary. First establish pinned schema
+and deployment evidence; no guessed pool/amount/fee mapping. Six historical
+targets are parser fixtures, not historical prestate replay. New early paths
+remain disabled pending independent acceptance. No real send, ATA creation or
+closing is authorized in this task.
+
+Implemented narrow Pump App sell, Axiom setup+sell and compact Jupiter buy
+input profiles. No official Pump App/Axiom IDL was found at their standard
+addresses and the operator has no additional source; the new hash-pinned specs
+explicitly are evidence profiles, not official ABIs. Six original v1 messages
+now pass production extraction with preserved identity. Twelve successful
+controlled local SBF cases (original-sized/small input, local-only funding and
+lowered output/reference limit) match the unchanged Yellowstone event decoder
+and existing estimator in base/quote/effective-reserve fields. They use atomic
+current banks, not historical prestate. Axiom quote movement includes virtual
+reserve changes. Only the new Jupiter buy profile normalizes its fee-inclusive
+input to the executed curve quote; old outputs/math remain unchanged.
+
+Locked/offline workspace regression: 558 passed, 3 external Surfpool cases
+explicitly ignored/unrun. Latest same-transaction four-test suite separately
+passed after adding retained execution logs. Strict all-target workspace Clippy,
+formatting, and all three locked/offline Release builds passed. Cargo.lock,
+toolchain, shared wire, Yellowstone parser, Executor and Program are unchanged.
+No commit/push. New profile activation defaults off via the precisely documented
+SEARCHER_SHRED_ROUTER_EARLY_ALLOWLIST; loopback verifies blocked/explicitly admitted
+paths keep original ingress and issue no event-time RPC.
+
+Remote phase: bounded 10-effective-minute Shadow, Monitor+Searcher only,
+run `/root/mev/arb-runtime/runs/shred-router-shadow-10m-20261114T030222Z-1ba92b`.
+All seven upgradeable deployment pointers/slots match the fixed capture before
+startup and after observation. Existing native proxy is operator-started. Send/create/close remain
+disabled and no Executor is started. Cold snapshot/replay and 60-second source
+and prewarm stability are excluded. Effective window 03:10:05.753–03:20:06.013 UTC,
+600.3s. Sampled wire counters: 29,969 batches/1,004,628 transactions, zero decode
+rejects; the pipeline sample starts 41.889s before the effective window. Exact
+Monitor: 307 estimates, 289 executed counterparts, 18 target failures, zero
+unmatched in that observation identity set; all estimates are below material
+admission. All 289 counterparts were fetched in bounded batches: 59 Pump App,
+one new compact Jupiter, 226 existing paths, three Unknown audit results. Pump
+App pool/side/movement and input/CPI identities match 59/59; quote matches 54/59.
+The five quote differences are retained and not declared solved without the
+original live cohort. Jupiter's one sample matches pool/side/quote/movement.
+Axiom has no matched estimate; real parity remains Unknown. New-profile material
+Trigger and full client simulation remain unrun, not passed. Counterfactual
+fixtures do not prove all six historical targets would activate.
+
+Full banks/helper source/original evidence are retained in `evidence/`, final
+test/build logs and hashes in `verification/`. The retained 59-input/CPI test
+raises the protocol suite to 50 pass; the latest same-transaction suite has four
+pass. The preceding full workspace's 558 pass/3 ignored result was not repeated
+solely for this added fixture/test. Final fmt/strict Clippy and all three Release
+builds pass. Details: [router acceptance](shred-router-compat-2026-11-14.md).
+
+Exact-window logs record 358 parsed-intent rejections and one Yellowstone
+disconnect; sampled aggregate queue_dropped is 334 with different boundaries.
+No visible raw Entry queue-full, HTTP429 or compression/frame error was found;
+diagnostic contention is 38,680, so this is not a zero-loss claim. Warm READY
+samples 0–59; background baseline reads 991, minimum-slot failures 121, event
+RPC fallback zero. Searcher peak RSS 368.43MiB/mean 25.28% of one core. New
+activation allowlist remains empty. All owned Monitor/Searcher processes are
+stopped, no Executor started, operator proxy left running. The sampler's cold
+startup false-exit incident and correction are in `observer-attempt-1/`.
+No live send/account operation is authorized by this acceptance result.
+
 ## Impact-policy 20-minute live Smoke — completed 2026-11-13
 
 Base HEAD `b5ac81b114f69a884a01d7bea3d34066d8c978da` was initially clean.

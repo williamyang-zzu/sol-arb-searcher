@@ -28,6 +28,11 @@ targets, sign transactions, or broadcast.
   `docs/shred-integration.md`. Keep their rounding vectors and IDL checks; do not
   reintroduce the Program's smaller search-policy caps into target prediction.
 - ADR-091 allows the evidenced24-byte omitted tail only for old exact-quote Pump buys;explicit tails remain Boolean0/1 and overlong/other instructions stay closed. Preserve the fixed-deployment comparison limits;do not infer broader optional-field or pool-mode compatibility.
+- ADR-098 wrapper compatibility is a bounded input adapter, not generic CPI
+  reconstruction. New evidence specs explicitly are not official IDLs. Preserve
+  fixed-deployment/input/state/log fixtures and default-off profile rollout.
+  New Jupiter buy normalization changes only that profile's curve-quote field;
+  existing prediction math and old direct/router outputs must remain unchanged.
 
 ## Verification
 

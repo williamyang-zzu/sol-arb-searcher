@@ -185,6 +185,7 @@ impl SearcherConfig {
             queue_capacity: parse("SEARCHER_SHRED_QUEUE_CAPACITY", "32")?,
             cache_capacity: parse("SEARCHER_SHRED_ACCOUNT_CACHE_CAPACITY", "512")?,
             max_visited_bins: parse("SEARCHER_SHRED_MAX_VISITED_BINS", "256")?,
+            router_early_allowlist: std::collections::BTreeSet::new(),
         };
         if shred.mode != crate::shred::config::SignalMode::Yellowstone
             && selection_mode != SelectionMode::MaterialEvent
@@ -218,6 +219,12 @@ impl SearcherConfig {
                 .ok()
                 .as_deref(),
             material_event.minimum_price_move_bps,
+        )?;
+        shred.router_early_allowlist = crate::shred::config::router_early_allowlist(
+            shred.mode,
+            env::var("SEARCHER_SHRED_ROUTER_EARLY_ALLOWLIST")
+                .ok()
+                .as_deref(),
         )?;
         shred.validate()?;
         let material_event_max_ingest_lag_slots =

@@ -7,6 +7,7 @@ use crate::{
     large_trade::{wsol, PoolIntent, RoutedIntent},
     meteora, pump, token,
 };
+pub mod compat;
 use arb_contracts::{Address, TriggerVenue};
 
 pub const ROUTE_V2: [u8; 8] = [187, 100, 250, 204, 49, 196, 175, 20];
@@ -196,7 +197,7 @@ pub fn decode(
     } else {
         None
     };
-    Ok(RoutedIntent(descriptor, impact))
+    Ok(RoutedIntent(descriptor, impact, None))
 }
 /// Cheap instruction-only prefilter before admitting any background ALT work.
 #[must_use]

@@ -50,3 +50,8 @@ mode, not permission to send; prediction cannot become an executed observation.
   attribution lives in protocol-adapters with pinned schemas; arbitrary CPI,
   split/ledger/ExactOut and unknown fees stay unsupported. No fake movement bps.
 - Trigger v4 / Monitor v6 must be upgraded together. Rejected/Unknown Entry evidence must never veto executed movement fallback;already published events retain cross-source dedup.
+- ADR-098 adds only schema-pinned wrapper input profiles. Preserve the original
+  decoder first and keep new-profile early permission separate from observation.
+  Empty allowlist blocks new predicted activation even in Early; it cannot block
+  executed fallback or silently authorize sends/account operations. Unknown
+  auxiliary writes/route flags/fees remain unsupported.

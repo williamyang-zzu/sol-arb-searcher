@@ -1,5 +1,6 @@
 //! Public mode/budget configuration; error messages never echo endpoints.
-use std::{str::FromStr, time::Duration};
+use arb_protocol_adapters::large_trade::RouterProfile;
+use std::{collections::BTreeSet, str::FromStr, time::Duration};
 
 use anyhow::{bail, Result};
 
@@ -43,6 +44,35 @@ pub struct ShredConfig {
     pub queue_capacity: usize,
     pub cache_capacity: usize,
     pub max_visited_bins: usize,
+    pub router_early_allowlist: BTreeSet<RouterProfile>,
+}
+
+/// Independent local rollout permission; old direct/Jupiter paths are unaffected.
+/// # Errors
+/// Unknown/duplicate profiles and oversized lists fail without echoing the input.
+pub fn router_early_allowlist(
+    mode: SignalMode,
+    value: Option<&str>,
+) -> Result<BTreeSet<RouterProfile>> {
+    let mut result = BTreeSet::new();
+    if mode == SignalMode::Yellowstone {
+        return Ok(result);
+    }
+    let value = value.unwrap_or("");
+    if value.len() > 128 {
+        bail!("invalid SEARCHER_SHRED_ROUTER_EARLY_ALLOWLIST");
+    }
+    if value.trim().is_empty() {
+        return Ok(result);
+    }
+    for item in value.split(',') {
+        let profile = RouterProfile::parse(item.trim())
+            .ok_or_else(|| anyhow::anyhow!("invalid SEARCHER_SHRED_ROUTER_EARLY_ALLOWLIST"))?;
+        if !result.insert(profile) {
+            bail!("duplicate SEARCHER_SHRED_ROUTER_EARLY_ALLOWLIST profile");
+        }
+    }
+    Ok(result)
 }
 
 /// Pure parser: Yellowstone ignores this Entry-only setting, including invalid values.
@@ -86,6 +116,11 @@ pub const fn amount_admitted(quote_lamports: u64, minimum: u64) -> bool {
 }
 
 impl ShredConfig {
+    #[must_use]
+    pub fn router_may_activate(&self, profile: Option<RouterProfile>) -> bool {
+        profile.is_none_or(|p| self.router_early_allowlist.contains(&p))
+    }
+
     /// Admission uses the same inclusive integer semantics as executed events.
     #[must_use]
     pub fn admits(&self, quote_lamports: u64, movement_bps: Option<u32>) -> bool {
@@ -130,6 +165,34 @@ impl ShredConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn router_rollout_is_default_off_strict_and_isolated_from_yellowstone() {
+        for mode in [SignalMode::Shadow, SignalMode::Early] {
+            for empty in [None, Some(""), Some(" ")] {
+                assert!(router_early_allowlist(mode, empty).unwrap().is_empty());
+            }
+            let profiles = router_early_allowlist(
+                mode,
+                Some("pump-app-sell, axiom-pump-sell,jupiter-pump-v2"),
+            )
+            .unwrap();
+            assert_eq!(profiles.len(), 3);
+            for invalid in [
+                "all",
+                "Pump-app-sell",
+                "pump-app-sell,",
+                "pump-app-sell,pump-app-sell",
+                &"x".repeat(129),
+            ] {
+                assert!(router_early_allowlist(mode, Some(invalid)).is_err());
+                assert!(
+                    router_early_allowlist(SignalMode::Yellowstone, Some(invalid))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
     #[test]
     fn modes_are_exclusive_and_unknown_values_fail() {
         assert_eq!(

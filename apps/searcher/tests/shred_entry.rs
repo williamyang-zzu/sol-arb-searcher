@@ -536,8 +536,70 @@ async fn v1_router_loopback_uses_full_impact_state_without_event_rpc() {
     history_prediction_kind(true, true).await;
 }
 
-#[allow(clippy::too_many_lines)] // End-to-end coherent account plane and Entry worker acceptance.
+#[tokio::test]
+async fn new_router_prediction_is_observed_but_default_cannot_activate() {
+    history_prediction_profile(true, false, Some(false)).await;
+}
+
+#[tokio::test]
+async fn explicitly_admitted_router_keeps_original_ingress_and_zero_event_rpc() {
+    history_prediction_profile(true, false, Some(true)).await;
+}
+
 async fn history_prediction_kind(use_v1: bool, routed: bool) {
+    history_prediction_profile(use_v1, routed, None).await;
+}
+
+fn app_pricing_transaction(direct: &VersionedTransaction) -> VersionedTransaction {
+    use arb_protocol_adapters::router::compat::PUMP_APP;
+    use solana_instruction::{AccountMeta, Instruction};
+    let keys = transaction::resolve_keys(direct, 100, &[]).unwrap();
+    let source: Vec<_> = direct.message.instructions()[0]
+        .accounts
+        .iter()
+        .map(|i| keys[usize::from(*i)])
+        .collect();
+    let mut accounts = vec![Address::new([200; 32]); 35];
+    accounts[..19].copy_from_slice(&source[..19]);
+    for (index, address) in [
+        (13, "11111111111111111111111111111111".parse().unwrap()),
+        (
+            14,
+            "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+                .parse()
+                .unwrap(),
+        ),
+        (16, pump::program_id()),
+        (22, source[19]),
+        (23, source[20]),
+        (24, source[12]),
+        (28, source[6]),
+    ] {
+        accounts[index] = address;
+    }
+    let mut data = direct.message.instructions()[0].data.clone();
+    data[..8].copy_from_slice(&[175, 5, 25, 129, 160, 216, 56, 157]);
+    data.extend([0, 0]);
+    let ix = Instruction {
+        program_id: PUMP_APP.parse().unwrap(),
+        accounts: accounts
+            .iter()
+            .enumerate()
+            .map(|(i, k)| AccountMeta::new(Pubkey::new_from_array(k.to_bytes()), i == 1))
+            .collect(),
+        data,
+    };
+    VersionedTransaction {
+        signatures: direct.signatures.clone(),
+        message: VersionedMessage::Legacy(Message::new(
+            &[ix],
+            Some(&Pubkey::new_from_array(source[1].to_bytes())),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // End-to-end coherent account plane and Entry worker acceptance.
+async fn history_prediction_profile(use_v1: bool, routed: bool, new_profile: Option<bool>) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use sol_arb_searcher::{
         config::SnapshotRpcMode,
@@ -562,6 +624,8 @@ async fn history_prediction_kind(use_v1: bool, routed: bool) {
     let (mut tx, bank) = pricing_fixture();
     if routed {
         tx = routed_pricing_transaction(&tx);
+    } else if new_profile.is_some() {
+        tx = app_pricing_transaction(&tx);
     }
     let tx_keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
     let (_, intent) = transaction::extract(&tx, &tx_keys).unwrap();
@@ -632,6 +696,13 @@ async fn history_prediction_kind(use_v1: bool, routed: bool) {
         queue_capacity: 4,
         cache_capacity: 128,
         max_visited_bins: 256,
+        router_early_allowlist: if new_profile == Some(true) {
+            [arb_protocol_adapters::large_trade::RouterProfile::PumpAppSell]
+                .into_iter()
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        },
     };
     config.validate().unwrap();
     let peer = history_peer::HistoryPeer::default();
@@ -722,11 +793,13 @@ async fn history_prediction_kind(use_v1: bool, routed: bool) {
     event.source_epoch = 7;
     handle.try_predict(event);
     assert_eq!(handle.stats.snapshot().queue_dropped, 0);
-    let (epoch, signal) = tokio::time::timeout(Duration::from_secs(2), handle.signals.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let (epoch, signal, router_may_activate) =
+        tokio::time::timeout(Duration::from_secs(2), handle.signals.recv())
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(epoch, 7);
+    assert_eq!(router_may_activate, new_profile.unwrap_or(true));
     assert!(signal.price_move_bps.is_some_and(|bps| bps > 1));
     assert_eq!(signal.reason, arb_contracts::TriggerReason::PriceMovement);
     assert!(matches!(
@@ -1037,6 +1110,7 @@ async fn cold_alt_repair_serves_a_new_signature_but_never_retries_the_original()
             queue_capacity: 4,
             cache_capacity: 128,
             max_visited_bins: 256,
+            router_early_allowlist: std::collections::BTreeSet::new(),
         },
         rpc,
         MaterialEventPolicy {

@@ -1,0 +1,102 @@
+//! Read-only deployment fence for the pinned compatibility evidence. No wallet.
+//! Run from the repository with `--output /absolute/nonsecret-report.json`.
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, io::Write, path::PathBuf, time::Duration};
+
+const LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
+
+#[tokio::main]
+async fn main() {
+    if run().await.is_err() {
+        eprintln!("router deployment verification failed [details redacted]; no fallback/send");
+        std::process::exit(2);
+    }
+}
+
+async fn run() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    ensure!(
+        args.next().as_deref() == Some(std::ffi::OsStr::new("--output")),
+        "output required"
+    );
+    let output = PathBuf::from(args.next().context("output required")?);
+    ensure!(
+        output.is_absolute() && args.next().is_none(),
+        "absolute output required"
+    );
+    let spec: Value = serde_json::from_str(include_str!("../../../idl/pump_app_supported.json"))?;
+    let programs = spec["controlled_programs"]
+        .as_array()
+        .context("pinned programs")?;
+    let mut keys = Vec::new();
+    let mut pinned = BTreeMap::new();
+    for p in programs {
+        // Immutable legacy-loader images have no ProgramData/deployment slot.
+        let Some(slot) = p["deployment_slot"].as_u64() else {
+            continue;
+        };
+        let program: solana_pubkey::Pubkey = p["program"].as_str().context("program")?.parse()?;
+        let data =
+            solana_pubkey::Pubkey::find_program_address(&[program.as_ref()], &LOADER.parse()?).0;
+        keys.extend([program.to_string(), data.to_string()]);
+        pinned.insert(program.to_string(), (data.to_string(), slot));
+    }
+    ensure!(keys.len() <= 32, "read bound");
+    dotenvy::dotenv().ok();
+    let endpoint = std::env::var("MONITOR_RPC_URL")?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let mut response = client.post(endpoint).json(&json!({"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[keys,{"encoding":"base64","commitment":"confirmed","dataSlice":{"offset":0,"length":45}}]})).send().await?.error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            bytes.len().saturating_add(chunk.len()) <= 65536,
+            "response bound"
+        );
+        bytes.extend(chunk);
+    }
+    let body: Value = serde_json::from_slice(&bytes)?;
+    let values = body["result"]["value"].as_array().context("RPC result")?;
+    ensure!(values.len() == keys.len(), "complete response");
+    for (i, pair) in values.chunks_exact(2).enumerate() {
+        let program = &keys[i * 2];
+        let (data_address, slot) = &pinned[program];
+        ensure!(
+            pair[0]["owner"] == LOADER && pair[0]["executable"] == true,
+            "loader"
+        );
+        let p = STANDARD.decode(pair[0]["data"][0].as_str().context("program data")?)?;
+        ensure!(p.len() == 36 && p[..4] == [2, 0, 0, 0], "program layout");
+        let actual = solana_pubkey::Pubkey::new_from_array(p[4..36].try_into()?);
+        ensure!(actual.to_string() == *data_address, "program pointer");
+        ensure!(
+            pair[1]["owner"] == LOADER && pair[1]["executable"] == false,
+            "programdata owner"
+        );
+        let d = STANDARD.decode(pair[1]["data"][0].as_str().context("programdata")?)?;
+        ensure!(
+            d.len() == 45 && d[..4] == [3, 0, 0, 0],
+            "programdata layout"
+        );
+        ensure!(
+            u64::from_le_bytes(d[4..12].try_into()?) == *slot,
+            "deployment changed"
+        );
+    }
+    let report = json!({"matched":true,"source":"MONITOR_RPC_URL","read_only_rpc_calls":1,"programs_checked":pinned.len(),"context_slot":body["result"]["context"]["slot"],"pins":pinned,"full_code_hashes_from_fixed_bank":true,"continuous_upgrade_watch":false});
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(output)?
+        .write_all(&serde_json::to_vec_pretty(&report)?)?;
+    println!("pinned deployment headers matched; no wallet, simulation or send");
+    Ok(())
+}

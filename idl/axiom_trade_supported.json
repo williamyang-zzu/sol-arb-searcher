@@ -1,0 +1,100 @@
+{
+  "format_version": 1,
+  "evidence_kind": "fixed-deployment-supported-profile",
+  "official_idl": false,
+  "program_id": "FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9",
+  "profile": "axiom-pump-sell",
+  "deployment_slot": 467825541,
+  "programdata_code_capacity_sha256": "e7df9a7192dabe0cab52b023a755c9fae16ef7c35c9d1f6b26cc59e29de8a54b",
+  "source_date": "2026-11-14",
+  "historical_fixture_samples": [
+    4,
+    5,
+    6
+  ],
+  "fixture_path": "crates/protocol-adapters/fixtures/router-original-targets.json",
+  "fixture_sha256": "f71dc29ad2cc2f1ac6366e53c50e251d72c6b960c5952decba51e2881a5506c5",
+  "schema": {
+    "setup_bytes": [
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      253
+    ],
+    "setup_accounts": 5,
+    "data_bytes": 23,
+    "opcode": 0,
+    "amount_offset": 1,
+    "outer_output_reference_offset": 9,
+    "accepted_tail": [
+      1,
+      2,
+      53,
+      0,
+      50,
+      60
+    ],
+    "accounts": 32,
+    "description": "Exact evidenced setup followed by Pump sell_v2; inner minimum1. Outer checks/fees remain whole-transaction conditions. Effective quote reserve includes virtual-reserve changes; no reinterpretation of physical vault deltas."
+  },
+  "limits": "Observed branches only. Not arbitrary CPI, protocol-wide v2 support, historical execution replay or early activation permission.",
+  "controlled_evidence": "Original v1 messages, fixed current atomic bank per sample; local payer/input funding and explicitly changed output/reference limit; successful original-sized and small-input cases. Existing executed decoder and predictor are reused.",
+  "controlled_fixture_path": "crates/protocol-adapters/fixtures/router-controlled-pricing.json",
+  "controlled_fixture_sha256": "f01e85823aeeaa12c07426008a3743633588eb681576e89bac2ce31f5d77df3f",
+  "controlled_programs": [
+    {
+      "program": "6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB",
+      "code_sha256": "12bcda536d79d979421c6f53cacc55ddc116af37b455dcd0ae788eafd943e0b6",
+      "code_bytes": 2191448,
+      "deployment_slot": 454846926
+    },
+    {
+      "program": "FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9",
+      "code_sha256": "e7df9a7192dabe0cab52b023a755c9fae16ef7c35c9d1f6b26cc59e29de8a54b",
+      "code_bytes": 211360,
+      "deployment_slot": 467825541
+    },
+    {
+      "program": "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+      "code_sha256": "aab7dc4985e5bee9afe431b60fa71e411b9624d2898062ef49e5f19cb336b3d6",
+      "code_bytes": 2892224,
+      "deployment_slot": 468023491
+    },
+    {
+      "program": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+      "code_sha256": "6a7ad34596d83b4c435b32f458a56e718e9f82eb4ad38e4316616d15d24d8ff7",
+      "code_bytes": 10485715,
+      "deployment_slot": 458921517
+    },
+    {
+      "program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
+      "code_sha256": "4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e",
+      "code_bytes": 948944,
+      "deployment_slot": 456132171
+    },
+    {
+      "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      "code_sha256": "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
+      "code_bytes": 108600,
+      "deployment_slot": 419472000
+    },
+    {
+      "program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "code_sha256": "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d",
+      "code_bytes": 1382016,
+      "deployment_slot": 460497271
+    },
+    {
+      "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+      "code_sha256": "6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d",
+      "code_bytes": 105032,
+      "deployment_slot": null
+    }
+  ]
+}

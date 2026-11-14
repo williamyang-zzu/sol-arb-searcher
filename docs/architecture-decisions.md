@@ -2769,3 +2769,56 @@ Bursts use executed fallback;new-policy predicted activation remains unverified.
 Reclamation proves safe capacity release in this trial,not stable readiness:
 wallet certificate-missing/expired skips and repeated zero-READY samples require
 a separate renewal/control-scheduling fix. No further live run is authorized.
+
+## ADR-098: Narrow evidenced Shred wrapper profiles with independent rollout
+
+Date: 2026-11-14. Status: accepted development scope; remote evidence and gates
+are tracked in work-status.md. Extends ADR-096's input attribution only. Existing
+Yellowstone normalization, direct/older Jupiter decoding, impact arithmetic,
+Trigger4/Monitor6, Executor and on-chain Program semantics remain unchanged.
+
+Use a shared bounded instruction envelope and protocol-specific profiles for
+the evidenced Pump App sell, Axiom setup + Pump sell, and compact Jupiter
+route_v2 Pump buy. This is not generic CPI reconstruction. Exact opcode/length,
+route flags, account ordering/aliases, canonical global/fee identities, one-hop
+input attribution and supported Token/state guards must hold. Unknown branches,
+fees affecting attributed input, extra business calls, split/ExactOut routes,
+and auxiliary pricing writes reject to existing executed fallback. Preserve
+original signature, main instruction index, receipt time and epoch. No event-time
+RPC or another account subscription stream is introduced.
+
+Neither Pump App nor Axiom had an available standard Anchor IDL at capture,
+and the operator has no official SDK/source to supply. Do not invent an official
+ABI. The three new `*_supported.json` files explicitly describe narrow evidence
+profiles and are atomically hash-pinned in protocol-versions.lock. They record
+fixed deployments/SBF hashes and input-only original transactions. Full fixed
+bank images stay in private runtime evidence, outside Git. Compact pricing/log
+fixtures remain in Git. Deployment acceptance must be repeated if a deployment,
+account layout or route flags change; a matching Program ID alone is insufficient.
+The read-only `verify_router_deployments` example checks the captured upgradeable
+deployment pointers/slots before and after a bounded observation. It is not a
+continuous runtime upgrade watcher or a security audit.
+
+Controlled local execution preserves original v1 messages and uses the captured
+deployed images and one atomic current account bank per target. Explicit local
+payer/input funding and lowered output/reference constraints allow two input
+sizes per target. These are counterfactual current-state tests, not historical
+prestate replay or proof that the original transaction would succeed now. The
+unchanged Yellowstone event decoder supplies the comparison. Axiom v2 effective
+quote movement includes both real and virtual quote changes; physical vault
+balance alone is not its comparison field. For the new Jupiter buy profile only,
+normalize fee-inclusive raw input to the curve quote in BuyEvent using existing
+integer fee/quote primitives. Do not change old estimator outputs or invent a
+second arithmetic engine. Wrapper post-Swap conditions/whole-transaction success
+remain outside the estimator's proof.
+
+`SEARCHER_SHRED_ROUTER_EARLY_ALLOWLIST` is a default-empty, profile-specific
+rollout permission. New profiles can be decoded/compared in Shadow and Early
+without permission, but cannot activate predicted work. Existing paths are
+unaffected. Each new profile needs same-input/state/executed evidence before
+explicit enablement; enablement does not imply mainnet-send/ATA authorization.
+The initial remote phase starts only Monitor and Searcher in Shadow. No lowering
+thresholds, forced readiness or replaying a skipped current event to obtain a
+pass. Unknown/missing coverage is reported explicitly. New compatibility cannot
+promise that all six historical events would publish a Trigger: their prior-slot
+cohorts, policy, route readiness and timing remain independent requirements.

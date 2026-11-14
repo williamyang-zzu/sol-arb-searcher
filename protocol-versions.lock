@@ -41,3 +41,32 @@ git_commit = "cc068c9d1df0060c62f9a8a4fc37ea13ea7b9b39"
 source_path = "idls/jupiter_dex_interfaces.json"
 idl_path = "idl/jupiter_dex_interfaces.json"
 idl_sha256 = "e737c2859dd4e656a92ea68e9d9165525bbbbfcd2d739c5de66051b1e5ff90af"
+
+# Narrow Entry input profiles; these files are evidence specs, not official IDLs.
+
+[pump_app_entry_profile]
+program_id = "6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB"
+source = "fixed-deployment-supported-profile-not-official-idl"
+captured_date = "2026-11-14"
+deployment_slot = 454846926
+code_capacity_sha256 = "12bcda536d79d979421c6f53cacc55ddc116af37b455dcd0ae788eafd943e0b6"
+idl_path = "idl/pump_app_supported.json"
+idl_sha256 = "17dcfec77c2f721b6f58afc333df796f3447e6226f008114bca4aa55f044f49d"
+
+[axiom_trade_entry_profile]
+program_id = "FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9"
+source = "fixed-deployment-supported-profile-not-official-idl"
+captured_date = "2026-11-14"
+deployment_slot = 467825541
+code_capacity_sha256 = "e7df9a7192dabe0cab52b023a755c9fae16ef7c35c9d1f6b26cc59e29de8a54b"
+idl_path = "idl/axiom_trade_supported.json"
+idl_sha256 = "65130a0539ca734ca2767a1d6ef9ae6e3c043068155d108b15c78c9271043cef"
+
+[jupiter_pump_compact_entry_profile]
+program_id = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+source = "fixed-deployment-supported-profile-not-official-idl"
+captured_date = "2026-11-14"
+deployment_slot = 468023491
+code_capacity_sha256 = "aab7dc4985e5bee9afe431b60fa71e411b9624d2898062ef49e5f19cb336b3d6"
+idl_path = "idl/jupiter_pump_compact_supported.json"
+idl_sha256 = "5bd52fb69da2b6cd90cc9069f0b539cec3632f756d28bfc9829129875f4b9b81"

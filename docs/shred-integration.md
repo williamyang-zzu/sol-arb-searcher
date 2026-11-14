@@ -227,6 +227,38 @@ the trader's transaction retains its independent four-array strategy budget.
 
 ## Compatibility and reconciliation
 
+ADR-098 adds three narrowly evidenced input profiles: Pump App sell, Axiom
+setup + Pump sell, and compact Jupiter route_v2 Pump buy. The pinned
+`idl/*_supported.json` files are explicit evidence specs, **not official IDLs**.
+They do not authorize arbitrary CPI, all calls from either wrapper, or general
+Pump v2 support. Their full envelope/account guards must hold. Original input
+fixtures and fixed-current-state pricing/log vectors are under
+`crates/protocol-adapters/fixtures/router-*`. No historical prestate replay is
+claimed. The existing immutable prior-slot estimator and executed fallback are
+reused; wrapper postconditions are not proof of transaction success.
+
+New profiles remain observation-only by default, including in shred-early.
+`SEARCHER_SHRED_ROUTER_EARLY_ALLOWLIST` explicitly admits individual accepted
+profiles; see its precise adjacent comments in `.env.example`. Empty/unset
+admits none, pure Yellowstone ignores it, and Shadow never activates predictions.
+Existing direct/older Jupiter paths retain their behavior. The local permission
+does not change Trigger/Monitor wire versions or Executor fund permissions.
+Before/after a bounded provider comparison, verify the captured deployments:
+
+```bash
+cargo run --release --locked --offline -p sol-arb-searcher \
+  --example verify_router_deployments -- --output /absolute/new-report.json
+```
+
+The helper internally loads configured MONITOR_RPC_URL, performs one bounded
+read-only account query, and never loads a wallet or sends a transaction. It
+checks pinned upgradeable Program pointers and deployment slots against the
+previous full-code capture; immutable legacy-loader code is in the capture.
+It does not continuously watch upgrades. A changed/unavailable deployment or
+insufficient same-transaction evidence leaves new activation disabled. Fixed
+local execution, real Shadow parity, and send-disabled client acceptance are
+separate evidence categories; none is a live trading authorization.
+
 Each supported invocation has stable source-independent identity. Entry duplicate
 delivery and later executed evidence cannot start or extend a second Burst for
 the same invocation. Unknown/unsupported invocation attribution is not guessed.
