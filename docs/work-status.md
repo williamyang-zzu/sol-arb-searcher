@@ -1,5 +1,58 @@
 # Current work status
 
+## New-buy-enabled20-minute Smoke — completed 2026-11-14
+
+Base `909aba8e7c84adaca9dd4596efce069040b320d2`, main, initially clean.
+User renewed prior1200s/30000broadcast/1s-50attempt Burst boundaries with60newATA,
+create/guarded-close,idle300s and existing fund caps; explicitly enabled
+axiom-pump-buy alongside axiom-pump-sell/pump-app-sell,then manually launched.
+No Jupiter early permission,policy/default/ABI/source/dependency change.
+
+Native trading08:34:14.437518–08:54:14.437518UTC,1200s,duration-limit.193Material
+Events:177outside universe,9strict local skips,7Triggers published/received.
+Five client certificate-missing skips concern one Token;2actual Bursts use
+executed fallback on2Tokens,43+30broadcasts. All73ACK/landed/reverted;43NoProfit,
+30QuoteIncomplete,0success/expiry/unknown. Complete terminal/details/financial/
+index records. Arbitrage fees372665lamports,paid tip0,gross0,net−372665.
+13context-refresh tick skips,0visiblecapacity/blockhash skip marker. First source
+observation→submit99/100ms,submit→ACK1/0ms;both first transactions land target+1
+slot. Millisecond0is resolution,ACK/local terminal observation is not execution.
+
+1282numeric recorded predictions reconcile1103success/179known failed/0unmatched
+within retained set;0combined-policy major predictions or predicted activation.
+New buy bounded trace14recognized,11outside intersection,2history misses,
+1successful estimate/match with0bps movement and20.704ms receipt lead;new-profile
+real activation gate OPEN. Two post-run original-input reads reproduce the live
+rejections: Burst1Jupiter route_v2 49byte/53account plan fails prefilter. Full
+original input confirms two parallel route steps(Pump94.19%/DLMM5.81%) and10bps
+platform fee;current supported scope is fee-free single-step,so allowlist alone
+cannot admit it. Burst2
+has supported direct Pump sell plus unadmitted Stbot auxiliary program. Full
+executed metadata shows that Stbot call prepares a temporary WSOL account;Pump
+sell is a separate outer instruction. No generic Stbot permission is inferred. Both
+entries were received early;v0/v1 decode succeeded,no impact cohort used. No
+adapter/policy change or live restart. Queue rejects86effective-window/101lifecycle,diagnostic
+contention51107,export drops0. No observed429/reconnect/frame/decode marker is
+not zero-loss proof. Sampled event RPC0;background1405baseline reads/301min-slot
+failures. Source ready240/240;Searcher READY29–63;wallet transient0,later59.
+
+Native receipts24creates/17closes plus1exit-pending Create independently proved
+finalized by two read-only EXECUTOR_RPC_URL calls:25known successful creates,
+17closes;maintenance fees210000lamports,rent paid37820600,returned25709880.
+Net extra rent locked12110720is a deposit,not arbitrage fee/profit. Native journal
+still pending,unchanged by audit;do not clear it manually or double-charge the
+chain supplement. Ordinary guarded journal recovery remains outstanding.
+
+Rust/Cargo1.89.0,three latest locked/offline Release builds,nativepreflight and
+four isolated Bash cases pass;no full Rust suite repeated for this runtime-only
+run. Exact-manifest ReleaseMonitor/latency exports exit0,SQLitequick_check ok,
+sequencegaps0,source/Release hashes and seven before/after deployment fences
+match. Owned apps stopped08:54:18.199UTC;proxy retained. No restart,extra account
+operation,Program/ALT change,config inspection,commit or push. Authority expired.
+
+[Full results,signatures,timings,account recovery and artifact paths](shred-buy-live-2026-11-14.md).
+Run `/root/mev/arb-runtime/runs/shred-buy-live-20m-20261114T082725Z-f765d2`.
+
 ## Axiom buy / Pump App branch compatibility — completed partial acceptance 2026-11-14
 
 Base `49c2031e97bfe2e2867ec1e5835a0327cd3ebcff`, main, initially clean.

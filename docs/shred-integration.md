@@ -1,5 +1,14 @@
 # Optional Entry-derived signals
 
+Latest new-buy-enabled exploratory live result:
+[2026-11-14 twenty-minute Smoke](shred-buy-live-2026-11-14.md).
+User explicitly allowed the independently gated buy profile;this does not change
+its code default or relabel preceding client acceptance.73broadcasts allACK and
+reverted,complete chain metrics/indexes;both actual Bursts use executed fallback.
+One new-buy numerical counterpart has0bps movement,no major predicted activation.
+Account chain evidence25creates/17closes;one finalized create remains pending only
+in native journal recovery. Exact live/account authority ended with this run.
+
 Latest branch repair and completed Shadow:
 [2026-11-14 Axiom buy compatibility](axiom-buy-compat-2026-11-14.md),ADR-099.
 New `axiom-pump-buy` is independently default-off, not granted by sell permission.
