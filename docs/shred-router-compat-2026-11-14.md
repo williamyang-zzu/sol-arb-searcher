@@ -1,7 +1,7 @@
 # Shred wrapper compatibility acceptance — 2026-11-14
 
 Scope: ADR-098, based on HEAD `6ecab6f54ab0278a323095a8882b92a5a5d04705`.
-Changes remain uncommitted. No real Executor, wallet operations, mainnet sends,
+The initial implementation was subsequently committed in `724ad2d`. No real Executor, wallet operations, mainnet sends,
 Program/ALT changes or software installation were performed. The operator
 manually started the existing native LocalShred proxy. New router early
 permissions remain empty/default-off. Existing executed fallback is retained.
@@ -161,5 +161,9 @@ real sends and any account operations require separate authorization.
   intentionally left running. No Executor was started.
 
 The compact original-input, controlled pricing/log and 59 real input/CPI
-fixtures are repository files in the uncommitted working tree;
+fixtures are repository files captured in commit `724ad2d`;
 full banks stay outside Git. This task has not committed or pushed anything.
+
+Follow-up numerical attribution, fresh Axiom comparison and the still-open
+predicted client simulation gate are recorded in
+[the closeout report](shred-router-closeout-2026-11-14.md).

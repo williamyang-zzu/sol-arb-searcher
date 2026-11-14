@@ -1134,7 +1134,7 @@ async fn main() -> Result<()> {
                     else if !stream_freshness.evaluate(config.source_freshness,true,*head_receiver.borrow(),Instant::now()).0.ready {Some("gate-source-stale")}
                     else if registry.universe().target_for_pool(intent.intent.pool()).is_none_or(|mint| registry.universe().entry(mint).is_none_or(|e| e.meteora_pairs.is_empty())) {Some("gate-outside-intersection")}
                     else {None};
-                if let Some(reason)=rejection {diagnostic.point(&intent.signature,intent.slot,reason);}
+                if let Some(reason)=rejection {diagnostic.point(&intent.signature,intent.slot,reason);shred.stats.router_stage(&intent,reason);}
                 else {
                     diagnostic.point(&intent.signature,intent.slot,"gate-admitted");
                     intent.source_epoch=source_connection_id;

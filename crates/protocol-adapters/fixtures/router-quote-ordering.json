@@ -1,0 +1,505 @@
+{
+  "provenance": "Ten bounded historical block reads, unchanged Yellowstone event decoder; numerical explanation from observed intervening swaps and fee fields. Missing original live cohort bytes are not reconstructed or replaced. Raw blocks remain in private runtime evidence.",
+  "rows": [
+    {
+      "signature": "33q5tphCAdmMDhdktYhgHFmzq4L2sF1NVHrFdw9EJCKjt1JBLeaQor6CcN6FqppmXuokAnKvg19MNDkVCav3DFUP",
+      "target_slot": 469172106,
+      "original_state_slot": 469172105,
+      "first_relevant_swap_slot": 469172106,
+      "original_estimate": 271798995,
+      "actual_quote": 272935569,
+      "target_input": 17035204740,
+      "baseline_fees_used": [
+        20,
+        5,
+        65
+      ],
+      "target_fees": [
+        20,
+        5,
+        65
+      ],
+      "ordered_swaps": [
+        {
+          "base_amount": 91187244951,
+          "fee_rates": [
+            20,
+            5,
+            65
+          ],
+          "index": 194,
+          "pre_base": 43784710415051,
+          "pre_quote": 689775649225,
+          "quote_lamports": 1471754210,
+          "quote_vault_delta": 1474697719,
+          "side": "Buy",
+          "signature": "2SuxF5i31HvNQZFfyXGEVbDG6CmpjXuEkjEbL3mqb3L5kszQpy5ijwSbsjFWbY9d8Pxr2vfQo5ChVHhU77NTMikg",
+          "virtual_quote": 15434017606
+        },
+        {
+          "base_amount": 17035204740,
+          "fee_rates": [
+            20,
+            5,
+            65
+          ],
+          "index": 205,
+          "pre_base": 43693523170100,
+          "pre_quote": 691260281286,
+          "quote_lamports": 272935569,
+          "quote_vault_delta": 274863470,
+          "side": "Sell",
+          "signature": "33q5tphCAdmMDhdktYhgHFmzq4L2sF1NVHrFdw9EJCKjt1JBLeaQor6CcN6FqppmXuokAnKvg19MNDkVCav3DFUP",
+          "virtual_quote": 15424083264
+        }
+      ],
+      "adjacent_reserve_checks": [
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        }
+      ],
+      "cause": "same-slot prior swap"
+    },
+    {
+      "signature": "124ooK8KY7KsWDimdBPvGih4Zc43GkYY8wMzkypZf17t3PB529sAzZgW68VNafaCRJhgVCmvDe3G7aAKUeyL1VhW",
+      "target_slot": 469173137,
+      "original_state_slot": 469173136,
+      "first_relevant_swap_slot": 469173137,
+      "original_estimate": 48127396,
+      "actual_quote": 49660273,
+      "target_input": 1611217869,
+      "baseline_fees_used": [
+        20,
+        5,
+        55
+      ],
+      "target_fees": [
+        20,
+        5,
+        50
+      ],
+      "ordered_swaps": [
+        {
+          "base_amount": 583610322496,
+          "fee_rates": [
+            20,
+            5,
+            55
+          ],
+          "index": 52,
+          "pre_base": 36742778824000,
+          "pre_quote": 1090499952713,
+          "quote_lamports": 17857555640,
+          "quote_vault_delta": 17893270752,
+          "side": "Buy",
+          "signature": "4pSct7N5mm9y7uw5yddkKwgxfJvPnk3w3FiitCM4tEAmYtnSYWCXw7LKri5t6a76bwy34ZmP896msfGfCwSxPVGv",
+          "virtual_quote": 15913588112
+        },
+        {
+          "base_amount": 4592493397,
+          "fee_rates": [
+            20,
+            5,
+            50
+          ],
+          "index": 53,
+          "pre_base": 36159168501504,
+          "pre_quote": 1108495904411,
+          "quote_lamports": 141706673,
+          "quote_vault_delta": 142491950,
+          "side": "Sell",
+          "signature": "4UFDjfz5aLSi7ibEZtP2NvTYm7NVwJ9gjzU2HyakocpGeN1RwaDtb4fzVt5Lyn2uxpuAjxPyBuSXGR89WApZ6s1P",
+          "virtual_quote": 15810907166
+        },
+        {
+          "base_amount": 15436281942,
+          "fee_rates": [
+            20,
+            5,
+            50
+          ],
+          "index": 137,
+          "pre_base": 36163760994901,
+          "pre_quote": 1108354162044,
+          "quote_lamports": 476040702,
+          "quote_vault_delta": 478678711,
+          "side": "Sell",
+          "signature": "5JW1yFCBdVmD99seZm7o1xjvXj2rR3RFmSuVBouawEyYtLKNvvTKeEZdKtAZ6RxZR3g7ZZzSNpZPaEZGCKMHvWrF",
+          "virtual_quote": 15810157583
+        },
+        {
+          "base_amount": 611064484,
+          "fee_rates": [
+            20,
+            5,
+            50
+          ],
+          "index": 144,
+          "pre_base": 36179197276843,
+          "pre_quote": 1107875483333,
+          "quote_lamports": 18836320,
+          "quote_vault_delta": 18940704,
+          "side": "Sell",
+          "signature": "5USWn44QKu1ivHccX8yn6wtCEgvVT58Su1Ah4a5uGniG18RZ5Pcra5tLgrT5oeNW3kZVNy3kH3uZG7Gfgb7z2saJ",
+          "virtual_quote": 15810157583
+        },
+        {
+          "base_amount": 494132182,
+          "fee_rates": [
+            20,
+            5,
+            50
+          ],
+          "index": 148,
+          "pre_base": 36179808341327,
+          "pre_quote": 1107856642268,
+          "quote_lamports": 15231368,
+          "quote_vault_delta": 15315775,
+          "side": "Sell",
+          "signature": "5PkCJu8iBBwjWzrLcipuNTwoaLb6b2rpMM5kXcXDfdn7deSW62u2hxQfFtskC4TDP28gQpUWTm59TtnrBeqFmmSo",
+          "virtual_quote": 15810057944
+        },
+        {
+          "base_amount": 48520434,
+          "fee_rates": [
+            20,
+            5,
+            50
+          ],
+          "index": 204,
+          "pre_base": 36180302473509,
+          "pre_quote": 1107841326493,
+          "quote_lamports": 1495593,
+          "quote_vault_delta": 1503882,
+          "side": "Sell",
+          "signature": "4JGo2c4rYY5RBsoRQUQG8CKwY4L971RxeADgXqT7rp9RYcAg5GhCDDQp2MKTD4PVUozexyhpCjdGSbW1AcuLMnp4",
+          "virtual_quote": 15810057944
+        },
+        {
+          "base_amount": 136432607,
+          "fee_rates": [
+            20,
+            5,
+            50
+          ],
+          "index": 213,
+          "pre_base": 36180350993943,
+          "pre_quote": 1107839830523,
+          "quote_lamports": 4205379,
+          "quote_vault_delta": 4228684,
+          "side": "Sell",
+          "signature": "2xEGrJK1CrrWgBoZ7yh9MhEdEohU6sngiyoJzjnE6PBG9J3sRChpwDp8WJ8gX2FNJsWpydKfdw5FqJW3FUqjLvUS",
+          "virtual_quote": 15810050032
+        },
+        {
+          "base_amount": 397768548,
+          "fee_rates": [
+            0,
+            5,
+            0
+          ],
+          "index": 261,
+          "pre_base": 36180487426550,
+          "pre_quote": 1107835624085,
+          "quote_lamports": 12347055,
+          "quote_vault_delta": 12353232,
+          "side": "Sell",
+          "signature": "3nz4SkS8zb4UH43TXid1J3A8RNosEvTx9mgLz96JeqLFBgJN1AL36JP3zjBpbDUKfJiKCGJVFq8769fsVrGMfG1S",
+          "virtual_quote": 15810027786
+        },
+        {
+          "base_amount": 72601833,
+          "fee_rates": [
+            20,
+            5,
+            50
+          ],
+          "index": 283,
+          "pre_base": 36180885195098,
+          "pre_quote": 1107823273942,
+          "quote_lamports": 2237805,
+          "quote_vault_delta": 2250207,
+          "side": "Sell",
+          "signature": "5hTzdnSJFfk8GtD5AkxvG2QF53iei28eLz3EHiYtzbbi37Vubs9BPuHL75q396iTHod2oYp2cLX1GkrEC2QmxHQQ",
+          "virtual_quote": 15810024697
+        },
+        {
+          "base_amount": 1611217869,
+          "fee_rates": [
+            20,
+            5,
+            50
+          ],
+          "index": 288,
+          "pre_base": 36180957796931,
+          "pre_quote": 1107821035573,
+          "quote_lamports": 49660273,
+          "quote_vault_delta": 49935469,
+          "side": "Sell",
+          "signature": "124ooK8KY7KsWDimdBPvGih4Zc43GkYY8wMzkypZf17t3PB529sAzZgW68VNafaCRJhgVCmvDe3G7aAKUeyL1VhW",
+          "virtual_quote": 15810012859
+        }
+      ],
+      "adjacent_reserve_checks": [
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        },
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        },
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        },
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        },
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        },
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        },
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        },
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        },
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        }
+      ],
+      "cause": "same-slot nine prior swaps plus creator fee 55 to 50 bps"
+    },
+    {
+      "signature": "42BbSmuQC3Uufgf5piCYg5dmHafZto6xzuim9F1qDHD8Zzx27DfdJre55gTHhswyi7qvnzGpQicqW8hp4yzw4NAG",
+      "target_slot": 469173451,
+      "original_state_slot": 469173450,
+      "first_relevant_swap_slot": 469173451,
+      "original_estimate": 35417308,
+      "actual_quote": 35414122,
+      "target_input": 2000000000,
+      "baseline_fees_used": [
+        20,
+        5,
+        65
+      ],
+      "target_fees": [
+        20,
+        5,
+        65
+      ],
+      "ordered_swaps": [
+        {
+          "base_amount": 1870326904,
+          "fee_rates": [
+            0,
+            5,
+            0
+          ],
+          "index": 90,
+          "pre_base": 41576060830213,
+          "pre_quote": 728054251212,
+          "quote_lamports": 33405163,
+          "quote_vault_delta": 33421874,
+          "side": "Sell",
+          "signature": "65EU6hM1As8riMG3aLiwiCRwXMz89YyqEJujBEuEwBoSJ9Pqf51diV58Lk14mty6hx23i3tJYq155DVrHsS2LGfm",
+          "virtual_quote": 14924095275
+        },
+        {
+          "base_amount": 2000000000,
+          "fee_rates": [
+            20,
+            5,
+            65
+          ],
+          "index": 188,
+          "pre_base": 41577931157117,
+          "pre_quote": 728020837694,
+          "quote_lamports": 35414122,
+          "quote_vault_delta": 35664273,
+          "side": "Sell",
+          "signature": "42BbSmuQC3Uufgf5piCYg5dmHafZto6xzuim9F1qDHD8Zzx27DfdJre55gTHhswyi7qvnzGpQicqW8hp4yzw4NAG",
+          "virtual_quote": 14924086919
+        }
+      ],
+      "adjacent_reserve_checks": [
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        }
+      ],
+      "cause": "same-slot prior swap"
+    },
+    {
+      "signature": "2k6osEAwxPCNPmsus8a2fiEJ7o7LkbDbTLCFM4TzCUJQgNpNdc1EUpK7D4wnX5pm3AsP5D296QJxCgsJm1Cu21bC",
+      "target_slot": 469173665,
+      "original_state_slot": 469173663,
+      "first_relevant_swap_slot": 469173664,
+      "original_estimate": 738017518,
+      "actual_quote": 737839609,
+      "target_input": 360486785548,
+      "baseline_fees_used": [
+        20,
+        5,
+        90
+      ],
+      "target_fees": [
+        20,
+        5,
+        90
+      ],
+      "ordered_swaps": [
+        {
+          "base_amount": 12344107172,
+          "fee_rates": [
+            20,
+            5,
+            90
+          ],
+          "index": 180,
+          "pre_base": 102112716378702,
+          "pre_quote": 195378302292,
+          "quote_lamports": 25357997,
+          "quote_vault_delta": 25601702,
+          "side": "Sell",
+          "signature": "4VtjpBppRjHTK3evL1B23oAvCdCHGZ16GhkxsXL93QjhHEMedF3YA3F6dfAahgvBEzQUFWLPBksbVmqfRPdfMbk5",
+          "virtual_quote": 16853743472
+        },
+        {
+          "base_amount": 360486785548,
+          "fee_rates": [
+            20,
+            5,
+            90
+          ],
+          "index": 22,
+          "pre_base": 102125060485874,
+          "pre_quote": 195352937882,
+          "quote_lamports": 737839609,
+          "quote_vault_delta": 744930633,
+          "side": "Sell",
+          "signature": "2k6osEAwxPCNPmsus8a2fiEJ7o7LkbDbTLCFM4TzCUJQgNpNdc1EUpK7D4wnX5pm3AsP5D296QJxCgsJm1Cu21bC",
+          "virtual_quote": 16853506180
+        }
+      ],
+      "adjacent_reserve_checks": [
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        }
+      ],
+      "cause": "prior-slot swap; retained context lag two slots"
+    },
+    {
+      "signature": "3Cy31Bb3AMmE6NzwxvzLQoRqQFqfH35jEFpwSHFTA22nQJcJyXDUa2Rf6ZSf5pJqJLQb8C9crbQ8PLivQe7rtenL",
+      "target_slot": 469174611,
+      "original_state_slot": 469174609,
+      "first_relevant_swap_slot": 469174610,
+      "original_estimate": 542082368,
+      "actual_quote": 538812927,
+      "target_input": 29827246534,
+      "baseline_fees_used": [
+        20,
+        5,
+        65
+      ],
+      "target_fees": [
+        20,
+        5,
+        65
+      ],
+      "ordered_swaps": [
+        {
+          "base_amount": 527750038125,
+          "fee_rates": [
+            20,
+            5,
+            65
+          ],
+          "index": 176,
+          "pre_base": 41034655255161,
+          "pre_quote": 735821605399,
+          "quote_lamports": 9811694746,
+          "quote_vault_delta": 9831318136,
+          "side": "Buy",
+          "signature": "2dU8qfZT7khYsxBcGTds7UU5eHxXRD4QsywBX5qBeLiKmrTSYo4Tn1w4Vyy2u6nho3AJNN4mL2ciQZS6Z6fmpJaS",
+          "virtual_quote": 17264818746
+        },
+        {
+          "base_amount": 260189414338,
+          "fee_rates": [
+            20,
+            5,
+            65
+          ],
+          "index": 177,
+          "pre_base": 40506905217036,
+          "pre_quote": 745719152475,
+          "quote_lamports": 4825376794,
+          "quote_vault_delta": 4859461192,
+          "side": "Sell",
+          "signature": "56xtmTDm2FLvhyK1ZusbyzkGWk9dKBJhiCxsJauB85dWg9YvdWXtdQ9b37Y3p4p7NyRiVrP5HAkG4MK7NEbusskx",
+          "virtual_quote": 17198589806
+        },
+        {
+          "base_amount": 393104810537,
+          "fee_rates": [
+            20,
+            5,
+            65
+          ],
+          "index": 197,
+          "pre_base": 40767094631374,
+          "pre_quote": 740892558381,
+          "quote_lamports": 7174756043,
+          "quote_vault_delta": 7225435451,
+          "side": "Sell",
+          "signature": "4ibdCWs5uVS49HMVMShFDzeRpyBwZKPvDNLmdSKg7XiV9uZie8ow8v6gGYPYB7Tg2DKwsUK8U2Bj47oJE6ApDbzi",
+          "virtual_quote": 17165722708
+        },
+        {
+          "base_amount": 29827246534,
+          "fee_rates": [
+            20,
+            5,
+            65
+          ],
+          "index": 19,
+          "pre_base": 41160199441911,
+          "pre_quote": 733715992359,
+          "quote_lamports": 538812927,
+          "quote_vault_delta": 542618872,
+          "side": "Sell",
+          "signature": "3Cy31Bb3AMmE6NzwxvzLQoRqQFqfH35jEFpwSHFTA22nQJcJyXDUa2Rf6ZSf5pJqJLQb8C9crbQ8PLivQe7rtenL",
+          "virtual_quote": 17116853279
+        }
+      ],
+      "adjacent_reserve_checks": [
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        },
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        },
+        {
+          "base_contiguous": true,
+          "effective_quote_contiguous": true
+        }
+      ],
+      "cause": "prior-slot three swaps; retained context lag two slots"
+    }
+  ]
+}

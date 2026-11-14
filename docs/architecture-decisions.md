@@ -2822,3 +2822,20 @@ thresholds, forced readiness or replaying a skipped current event to obtain a
 pass. Unknown/missing coverage is reported explicitly. New compatibility cannot
 promise that all six historical events would publish a Trigger: their prior-slot
 cohorts, policy, route readiness and timing remain independent requirements.
+
+### ADR-098 follow-up: finite original router evidence
+
+2026-11-14 closeout: aggregate recognition and Material-only traces cannot
+explain supported non-material/router misses, and a quote cannot be numerically
+replayed without its original pricing accounts. Under the existing opt-in Shred
+diagnostics flag, export only recognized new-wrapper lifecycle stages and
+successful immutable protocol pricing dependencies. Keep exact signature/slot/
+instruction/profile, original ingress, epoch, context/version and actual account
+write slots. No trader accounts, runtime thresholds, additional RPC/stream,
+awaited lock/export, state mutation or admission change. Encoding/I/O belongs to
+the worker. Fixed process/profile limits: 2048 records and 512 cohorts; 16 queued
+records, 32 accounts/65536 raw bytes per cohort. Queue/budget/missing/oversize
+loss is explicit and cannot imply zero failures. Historical missing cohorts stay
+missing; replaying executed reserves proves arithmetic at that state, not which
+prior account changed. Test-only early permissions with independent no-send/
+no-create/no-close flags do not enable a production rollout.

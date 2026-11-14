@@ -1,5 +1,58 @@
 # Current work status
 
+## Router evidence closeout — partial acceptance completed 2026-11-14
+
+Operator requests five quote attributions, fresh real Axiom comparison and
+qualifying prediction→Trigger/client simulation. Base HEAD `724ad2dadb264f4cc3b970f698c461a2a9486556`
+was clean. No funds/account/Program/ALT/install operations, commit or push.
+
+All five historical quote differences now have exact ordered numerical
+explanations using ten bounded block reads, unchanged Rust math and actual
+emitted reserve/fee fields. Cases1/3: one preceding same-slot Swap each; case2:
+nine same-slot Swaps plus creator fee55→50bps; cases4/5: one/three Swaps in the
+intervening slot while retained contexts lag by two. Every adjacent base and
+effective-quote transition agrees. Original old cohort bytes still do not exist;
+this does not reconstruct every in-memory historical write/configuration.
+No quote formula/threshold/prior-slot safety change was needed.
+
+Opt-in finite new-router lifecycle/cohort capture now preserves original pricing
+accounts for future replay without event RPC or another stream. Worker encoding/
+I/O, nonblocking admission and per-profile record/account/byte/queue bounds have
+regressions and exact adjacent .env.example comments. No Executor/Yellowstone
+behavior, shared wire, dependency/ABI/pin change. Three historical real Axiom
+transactions additionally verify input/CPI/executed math. Helpers are checked-in
+Rust examples; raw public blocks/accounts stay in private runtime evidence.
+
+Run `/root/mev/arb-runtime/runs/shred-router-closeout-10m-20261114T041452Z-50270a`:
+effective04:18:53.455–04:28:56.584UTC,603.1s from a600s/five-second-poll limit.
+Native preflight forces Simulate, send/create/close false; production .env is
+not inspected/changed. Three profile permissions apply only to this no-fund test.
+488 predictions/464 confirmed counterparts/24 target failures, zero unmatched
+within that observed set. Fresh Axiom3: pool/side/input agree, all original
+cohort quote replays exact; actual quote/movement2/3 exact, other case has
+observed reserve changes. A96-signature supplemental selection retains86
+resolved exact original-cohort replays and10Unknown audits; actual quote equality
+is lower when execution reserves change. Do not call that exact future parity.
+
+**Predicted full client simulation still unpassed.** Only material prediction
+was an Axiom startup sample before client subscription, traced explicitly to
+prediction-no-subscriber. No qualifying prediction in the effective window.
+Do not replay it, lower gates or extend observation. Whole-run one executed
+fallback Burst:479builds,477NoProfitableDirection simulations,2capacity skips;
+zero real broadcasts, successes or ATA operations. It is not a predicted pass.
+Three other received Triggers failed wallet readiness. A later independent
+no-fund window needs the client subscribed/ready before eligible new events.
+
+Native1.89.0; full locked/offline workspace564pass/3externalSurfpoolignored.
+Latest added ordering/fresh-cohort cases separately included in8same-transaction passes;
+2capture budget/immutability tests pass. Final strict all-target Clippy,fmt,
+three locked/offline Release builds pass. Initial sandbox port-denied loopbacks
+and helper reactor failure are retained, with passing corrected runs. All owned
+processes stopped; user proxy remains running. Release hashes unchanged during
+observation/final rebuild; overlapping local regression/helper compilation means
+resource numbers are not an isolated latency benchmark. Full details/artifacts:
+[closeout report](shred-router-closeout-2026-11-14.md).
+
 ## Shred router compatibility — implementation/Shadow complete 2026-11-14
 
 Operator approves the revised plan with three constraints: preserve existing

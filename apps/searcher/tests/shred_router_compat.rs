@@ -305,3 +305,353 @@ fn same_controlled_transactions_match_unchanged_yellowstone_event_decoder() {
         }
     }
 }
+
+#[test]
+fn five_real_quote_differences_replay_exactly_at_executed_prestate_without_claiming_old_cohort() {
+    use arb_protocol_adapters::{impact_math, pump};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/router-quote-differences.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["original_live_cohort_retained"], false);
+    assert_eq!(fixture["rows"].as_array().unwrap().len(), 5);
+    for row in fixture["rows"].as_array().unwrap() {
+        let events: Vec<_> = row["execution_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| {
+                let d = STANDARD
+                    .decode(l.as_str()?.strip_prefix("Program data: ")?)
+                    .ok()?;
+                if d.get(..8) != Some(&pump::SELL_EVENT_DISCRIMINATOR) {
+                    return None;
+                }
+                Some(d)
+            })
+            .collect();
+        assert_eq!(events.len(), 1);
+        let data = &events[0];
+        let event = pump::parse_swap_event(data).unwrap().unwrap();
+        assert_eq!(event.pool.to_string(), row["pool"]);
+        let values = sell_event_values(data);
+        for (name, n) in &values {
+            assert_eq!(*n, row["executed_event"][name].as_u64().unwrap());
+        }
+        let fee = |name: &str| u16::try_from(values[name]).unwrap();
+        let actual_state = impact_math::pump_sell_base_in(
+            event.base_amount,
+            event.pool_base_token_reserves,
+            event.pool_quote_token_reserves,
+            u64::try_from(event.virtual_quote_reserves.unwrap()).unwrap(),
+            fee("lp_fee_basis_points"),
+            fee("protocol_fee_basis_points"),
+            fee("coin_creator_fee_basis_points"),
+        )
+        .unwrap();
+        assert_eq!(actual_state.amount_out, event.quote_amount);
+        assert_eq!(actual_state.amount_out, row["same_executed_prestate_quote"]);
+        assert_ne!(
+            actual_state.amount_out,
+            row["entry_estimate"]["quote_lamports"]
+        );
+    }
+}
+
+#[test]
+fn three_real_axiom_executions_match_original_input_actual_cpi_and_executed_reserve_math() {
+    use arb_protocol_adapters::{impact_math, large_trade::RouterProfile, pump};
+    use sol_arb_searcher::swap_observation::{decode_successful_swap_logs, SwapObservation};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/axiom-real-executions.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["rows"].as_array().unwrap().len(), 3);
+    for row in fixture["rows"].as_array().unwrap() {
+        let tx = original(row);
+        let keys = transaction::resolve_keys(&tx, row["slot"].as_u64().unwrap(), &[]).unwrap();
+        let (_, intent) = transaction::extract(&tx, &keys).unwrap();
+        assert_eq!(intent.router_profile(), Some(RouterProfile::AxiomPumpSell));
+        let inputs = axiom_executed_inputs(row, &keys);
+        assert_eq!(inputs.len(), 1);
+        let input = Some(inputs[0]);
+        // Outer input is independently pinned by the original fixture test and CPI below.
+        let target = targets()["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["signature"] == row["signature"])
+            .unwrap()
+            .clone();
+        let bytes: Vec<_> = target["instructions"][1]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| u8::try_from(n.as_u64().unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            input,
+            Some(u64::from_le_bytes(bytes[1..9].try_into().unwrap()))
+        );
+        let logs: Vec<_> = row["executed_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap().to_string())
+            .collect();
+        let observed = decode_successful_swap_logs(
+            row["slot"].as_u64().unwrap(),
+            0,
+            std::time::Instant::now(),
+            row["signature"].as_str().unwrap(),
+            &logs,
+        )
+        .unwrap();
+        assert_eq!(observed.len(), 1);
+        let SwapObservation::Pump {
+            pool,
+            kind,
+            base_amount,
+            quote_amount,
+            ..
+        } = &observed[0]
+        else {
+            panic!("not Pump")
+        };
+        assert_eq!(*pool, intent.pool());
+        assert_eq!(*kind, pump::PumpSwapKind::Sell);
+        assert_eq!(Some(*base_amount), input);
+        let mut replayed = false;
+        for log in &logs {
+            let Some(s) = log.strip_prefix("Program data: ") else {
+                continue;
+            };
+            let Ok(d) = STANDARD.decode(s) else { continue };
+            if d.get(..8) != Some(&pump::SELL_EVENT_DISCRIMINATOR) {
+                continue;
+            }
+            let event = pump::parse_swap_event(&d).unwrap().unwrap();
+            let values = sell_event_values(&d);
+            let fee = |s: &str| u16::try_from(values[s]).unwrap();
+            let quote = impact_math::pump_sell_base_in(
+                event.base_amount,
+                event.pool_base_token_reserves,
+                event.pool_quote_token_reserves,
+                u64::try_from(event.virtual_quote_reserves.unwrap()).unwrap(),
+                fee("lp_fee_basis_points"),
+                fee("protocol_fee_basis_points"),
+                fee("coin_creator_fee_basis_points"),
+            )
+            .unwrap();
+            assert_eq!(quote.amount_out, *quote_amount);
+            replayed = true;
+        }
+        assert!(replayed);
+    }
+}
+
+// Expected-value fields are laid out by the pinned IDL only; production keeps
+// using pump::parse_swap_event. No independent production decoder is introduced.
+fn sell_event_values(data: &[u8]) -> std::collections::BTreeMap<String, u64> {
+    let idl: Value = serde_json::from_str(include_str!("../../../idl/pump_amm.json")).unwrap();
+    let fields = idl["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "SellEvent")
+        .unwrap()["type"]["fields"]
+        .as_array()
+        .unwrap();
+    let mut offset = 8;
+    let mut values = std::collections::BTreeMap::new();
+    for field in fields {
+        let t = field["type"].as_str().unwrap();
+        let width = match t {
+            "u64" | "i64" => 8,
+            "pubkey" => 32,
+            "i128" => 16,
+            "bool" => 1,
+            _ => panic!("unreviewed IDL field"),
+        };
+        if t == "u64" {
+            values.insert(
+                field["name"].as_str().unwrap().to_string(),
+                u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap()),
+            );
+        }
+        offset += width;
+    }
+    values
+}
+
+fn axiom_executed_inputs(row: &Value, keys: &[arb_contracts::Address]) -> Vec<u64> {
+    let mut result = Vec::new();
+    for group in row["executed_inner_instructions"].as_array().unwrap() {
+        for ix in group["instructions"].as_array().unwrap() {
+            let program = keys[usize::try_from(ix["programIdIndex"].as_u64().unwrap()).unwrap()];
+            if program != arb_protocol_adapters::pump::program_id() {
+                continue;
+            }
+            let data = bs58::decode(ix["data"].as_str().unwrap())
+                .into_vec()
+                .unwrap();
+            if data.get(..8) == Some(&[93, 246, 130, 60, 231, 233, 64, 178]) {
+                result.push(u64::from_le_bytes(data[8..16].try_into().unwrap()));
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn all_five_quote_differences_have_an_exact_ordered_state_and_fee_explanation() {
+    use arb_protocol_adapters::impact_math;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/router-quote-ordering.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["rows"].as_array().unwrap().len(), 5);
+    for row in fixture["rows"].as_array().unwrap() {
+        let first = &row["ordered_swaps"][0];
+        let rates = &row["baseline_fees_used"];
+        let quote = impact_math::pump_sell_base_in(
+            row["target_input"].as_u64().unwrap(),
+            first["pre_base"].as_u64().unwrap(),
+            first["pre_quote"].as_u64().unwrap(),
+            first["virtual_quote"].as_u64().unwrap(),
+            u16::try_from(rates[0].as_u64().unwrap()).unwrap(),
+            u16::try_from(rates[1].as_u64().unwrap()).unwrap(),
+            u16::try_from(rates[2].as_u64().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(quote.amount_out, row["original_estimate"]);
+        let sequence = row["ordered_swaps"].as_array().unwrap();
+        for pair in sequence.windows(2) {
+            let before = &pair[0];
+            let after = &pair[1];
+            let base = before["pre_base"].as_u64().unwrap();
+            let amount = before["base_amount"].as_u64().unwrap();
+            let effective = before["pre_quote"]
+                .as_u64()
+                .unwrap()
+                .checked_add(before["virtual_quote"].as_u64().unwrap())
+                .unwrap();
+            let delta = before["quote_vault_delta"].as_u64().unwrap();
+            let sell = before["side"] == "Sell";
+            let post_base = if sell {
+                base.checked_add(amount)
+            } else {
+                base.checked_sub(amount)
+            }
+            .unwrap();
+            let post_effective = if sell {
+                effective.checked_sub(delta)
+            } else {
+                effective.checked_add(delta)
+            }
+            .unwrap();
+            assert_eq!(post_base, after["pre_base"].as_u64().unwrap());
+            assert_eq!(
+                post_effective,
+                after["pre_quote"]
+                    .as_u64()
+                    .unwrap()
+                    .checked_add(after["virtual_quote"].as_u64().unwrap())
+                    .unwrap()
+            );
+        }
+        assert!(
+            row["original_state_slot"].as_u64().unwrap() < row["target_slot"].as_u64().unwrap()
+        );
+    }
+}
+
+#[test]
+fn three_fresh_axiom_original_cohorts_and_executed_state_replay_independently() {
+    use arb_protocol_adapters::{impact::ImpactMovement, impact_math, pump, AccountSnapshot};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/axiom-live-cohorts.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["rows"].as_array().unwrap().len(), 3);
+    let mut exact = 0;
+    for row in fixture["rows"].as_array().unwrap() {
+        let tx = original(row);
+        let keys = transaction::resolve_keys(&tx, row["slot"].as_u64().unwrap(), &[]).unwrap();
+        let (_, intent) = transaction::extract(&tx, &keys).unwrap();
+        let cohort = &row["cohort"];
+        assert!(cohort["state_slot"].as_u64().unwrap() < row["slot"].as_u64().unwrap());
+        let accounts: Vec<_> = cohort["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| AccountSnapshot {
+                address: serde_json::from_value(a["address"].clone()).unwrap(),
+                owner: serde_json::from_value(a["owner"].clone()).unwrap(),
+                slot: a["slot"].as_u64().unwrap(),
+                local_sequence: a["local_sequence"].as_u64().unwrap(),
+                data: STANDARD.decode(a["data_base64"].as_str().unwrap()).unwrap(),
+            })
+            .collect();
+        assert!(accounts
+            .iter()
+            .all(|a| Some(a.slot) <= cohort["state_slot"].as_u64()));
+        let estimate = intent
+            .predict_detailed(
+                &accounts,
+                i64::try_from(row["received_at_unix_ms"].as_u64().unwrap() / 1000).unwrap(),
+                256,
+            )
+            .unwrap();
+        assert_eq!(estimate.quote_lamports, cohort["quote_lamports"]);
+        let ImpactMovement::Pump {
+            base_amount,
+            pre_base,
+            pre_quote,
+            virtual_quote,
+            ..
+        } = estimate.movement
+        else {
+            panic!("not Pump")
+        };
+        let payloads: Vec<_> = row["executed_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| {
+                let d = STANDARD
+                    .decode(l.as_str()?.strip_prefix("Program data: ")?)
+                    .ok()?;
+                let event = pump::parse_swap_event(&d).ok()??;
+                (event.pool == intent.pool()).then_some((d, event))
+            })
+            .collect();
+        assert_eq!(payloads.len(), 1);
+        let (data, event) = &payloads[0];
+        assert_eq!(event.kind, pump::PumpSwapKind::Sell);
+        assert_eq!(base_amount, event.base_amount);
+        let values = sell_event_values(data);
+        let rate = |name: &str| u16::try_from(values[name]).unwrap();
+        let at_execution = impact_math::pump_sell_base_in(
+            event.base_amount,
+            event.pool_base_token_reserves,
+            event.pool_quote_token_reserves,
+            u64::try_from(event.virtual_quote_reserves.unwrap()).unwrap(),
+            rate("lp_fee_basis_points"),
+            rate("protocol_fee_basis_points"),
+            rate("coin_creator_fee_basis_points"),
+        )
+        .unwrap();
+        assert_eq!(at_execution.amount_out, event.quote_amount);
+        if estimate.quote_lamports == event.quote_amount {
+            exact += 1;
+        } else {
+            assert!(
+                pre_base != event.pool_base_token_reserves
+                    || pre_quote != event.pool_quote_token_reserves
+                    || Some(i128::from(virtual_quote)) != event.virtual_quote_reserves
+            );
+        }
+    }
+    assert_eq!(exact, 2);
+}

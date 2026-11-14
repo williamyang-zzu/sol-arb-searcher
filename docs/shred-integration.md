@@ -518,3 +518,21 @@ and same-signature stage traces. It does not change signal eligibility, queue
 budgets, subscriptions or RPC policy. See [shred-diagnostics.md](shred-diagnostics.md).
 Absence of a cached trace or a raw queue drop in the same slot cannot prove
 which transaction was lost. Monitor schema v5 and Trigger v3 stay unchanged.
+
+### Original router evidence for numerical replay
+
+ADR-098 follow-up uses the existing optional diagnostics flag to retain finite
+recognized new-router lifecycle stages and successful immutable public pricing
+accounts. See `.env.example` for exact fixed bounds; exports may drop and report
+loss. It does not capture trader accounts or private policy, issue RPC, add
+subscriptions, authorize early work, or alter prediction/executed semantics.
+Keep artifacts private. Compare the original cohort separately from the actual
+execution prestate; matching arithmetic at the latter is not proof that the
+prior-slot prediction had identical reserves. Unknown historical cohorts remain
+Unknown. Current gates are recorded in work-status.md.
+
+2026-11-14 closeout: all five old quote differences have exact ordered reserve/
+fee explanations, and three fresh Axiom original-cohort replays are retained.
+Actual future-state equality is separate. The only material prediction was
+before client subscription; no predicted full-client simulation pass is claimed.
+See [closeout evidence](shred-router-closeout-2026-11-14.md).

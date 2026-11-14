@@ -55,3 +55,10 @@ mode, not permission to send; prediction cannot become an executed observation.
   Empty allowlist blocks new predicted activation even in Early; it cannot block
   executed fallback or silently authorize sends/account operations. Unknown
   auxiliary writes/route flags/fees remain unsupported.
+
+- Opt-in router evidence may export finite recognized-wrapper lifecycle records
+  and exact successful immutable public pricing cohorts even without a Material
+  join (ADR-098 follow-up). No trader accounts/thresholds, event RPC, awaited
+  encoding/I/O or unbounded per-transaction logging. Preserve fixed per-profile
+  queue/record/account/byte budgets and loss counters; absent old cohorts cannot
+  be reconstructed by substituting a later state.

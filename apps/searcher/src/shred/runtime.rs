@@ -83,8 +83,18 @@ impl ShredHandle {
         let slot = event.slot;
         let reason = match self.commands.try_send(StateCommand::Predict(event)) {
             Ok(()) => return,
-            Err(mpsc::error::TrySendError::Full(_)) => "full",
-            Err(mpsc::error::TrySendError::Closed(_)) => "closed",
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                if let StateCommand::Predict(event) = command {
+                    self.stats.router_stage(&event, "prediction-queue-full");
+                }
+                "full"
+            }
+            Err(mpsc::error::TrySendError::Closed(command)) => {
+                if let StateCommand::Predict(event) = command {
+                    self.stats.router_stage(&event, "prediction-queue-closed");
+                }
+                "closed"
+            }
         };
         self.stats
             .diagnostics
@@ -114,6 +124,7 @@ impl ShredHandle {
 #[derive(Default)]
 pub struct ShredStats {
     pub diagnostics: Diagnostics,
+    router_audit: super::router_audit::RouterAudit,
     valued: AtomicU64,
     below_threshold: AtomicU64,
     amount_pass: AtomicU64,
@@ -205,8 +216,12 @@ impl ShredStats {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        let values = serde_json::json!({"local_state_hits":self.local_state_hits.load(Ordering::Relaxed),"local_state_misses":self.local_state_misses.load(Ordering::Relaxed),"history_misses":reasons,"dependency_misses":dependencies,"impact_failure_stages":impact,"impact_failure_details":impact_details,"supported_estimate_comparisons":self.parity.snapshot(),"alt_background_started":self.alt_background_started.load(Ordering::Relaxed),"alt_background_ok":self.alt_background_ok.load(Ordering::Relaxed),"alt_background_failed":self.alt_background_failed.load(Ordering::Relaxed)});
+        let values = serde_json::json!({"local_state_hits":self.local_state_hits.load(Ordering::Relaxed),"local_state_misses":self.local_state_misses.load(Ordering::Relaxed),"history_misses":reasons,"dependency_misses":dependencies,"impact_failure_stages":impact,"impact_failure_details":impact_details,"supported_estimate_comparisons":self.parity.snapshot(),"router_evidence":self.router_audit.snapshot(),"alt_background_started":self.alt_background_started.load(Ordering::Relaxed),"alt_background_ok":self.alt_background_ok.load(Ordering::Relaxed),"alt_background_failed":self.alt_background_failed.load(Ordering::Relaxed)});
         tracing::info!(diagnostic_json=%values,"shred local state counters");
+    }
+    /// Bounded opt-in evidence for recognized wrapper inputs, including pre-prediction gates.
+    pub fn router_stage(&self, event: &IntentEvent, stage: &'static str) {
+        self.router_audit.stage(event, stage, None);
     }
     #[must_use]
     pub fn snapshot(&self) -> arb_contracts::monitor::ShredCounters {
@@ -243,6 +258,9 @@ pub fn spawn(
     let (commands, command_receiver) = mpsc::channel(config.queue_capacity);
     let (signal_sender, signals) = mpsc::channel(config.queue_capacity);
     let stats = Arc::new(ShredStats {
+        router_audit: super::router_audit::RouterAudit::new(
+            config.diagnostics_enabled && config.mode != super::config::SignalMode::Yellowstone,
+        ),
         parity: super::parity::ParityDiagnostics::new(
             config.diagnostics_enabled && config.mode != super::config::SignalMode::Yellowstone,
         ),
@@ -454,6 +472,7 @@ async fn parse_loop(
                 intent,
             };
             diagnostics.point(&signature, batch.slot, "intent-enqueue-attempt");
+            stats.router_audit.stage(&event, "recognized", None);
             if sender.try_send(event).is_err() {
                 diagnostics.point(&signature, batch.slot, "intent-queue-rejected");
                 stats.queue_dropped.fetch_add(1, Ordering::Relaxed);
@@ -537,8 +556,10 @@ pub(crate) fn predict_local(
         "prediction-queue-wait",
     );
     diagnostics.point(&event.signature, event.slot, "prediction-start");
+    stats.router_audit.stage(event, "prediction-start", None);
     if event.received_at.elapsed() > config.max_age {
         diagnostics.point(&event.signature, event.slot, "prediction-expired");
+        stats.router_audit.stage(event, "expired", None);
         return;
     }
     let dependencies = event.intent.prediction_dependencies();
@@ -570,7 +591,10 @@ pub(crate) fn predict_local(
             stats.local_state_misses.fetch_add(1, Ordering::Relaxed);
             stats.history_miss_reasons[failure.reason as usize].fetch_add(1, Ordering::Relaxed);
             stats.unknown_state.fetch_add(1, Ordering::Relaxed);
-            diagnostics.prediction_failure(&event.signature, event.slot, failure);
+            diagnostics.prediction_failure(&event.signature, event.slot, failure.clone());
+            stats
+                .router_audit
+                .stage(event, "history-unavailable", Some(failure));
             return;
         }
     };
@@ -591,6 +615,9 @@ pub(crate) fn predict_local(
         .intent
         .impact_dependencies(&baseline.accounts, config.max_visited_bins)
     else {
+        stats
+            .router_audit
+            .stage(event, "dependency-plan-unavailable", None);
         stats.unknown_state.fetch_add(1, Ordering::Relaxed);
         return;
     };
@@ -611,6 +638,9 @@ pub(crate) fn predict_local(
             config.state_max_lag_slots,
         ) else {
             diagnostics.point(&event.signature, event.slot, "valuation-state-unavailable");
+            stats
+                .router_audit
+                .stage(event, "valuation-state-unavailable", None);
             stats.unknown_state.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -638,6 +668,9 @@ pub(crate) fn predict_local(
             {
                 return;
             }
+            stats
+                .router_audit
+                .estimate(event, &baseline, &signal, config.max_visited_bins);
             stats.valued.fetch_add(1, Ordering::Relaxed);
             diagnostics.point(&event.signature, event.slot, "impact-estimated");
             let amount_ok = signal.trigger_trade_quote_lamports >= policy.minimum_quote_lamports;
@@ -678,6 +711,7 @@ pub(crate) fn predict_local(
             }
         }
         Err(failure) => {
+            stats.router_audit.stage(event, "impact-unsupported", None);
             stats.record_impact_failure(event, failure);
         }
     }
