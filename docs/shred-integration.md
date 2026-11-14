@@ -1,5 +1,14 @@
 # Optional Entry-derived signals
 
+Latest bounded no-send client observation:
+[2026-11-14 predicted-source acceptance](shred-predicted-chain-acceptance-2026-11-14.md).
+Client subscription precedes synchronization;600 effective seconds completed.
+278 numeric predictions have257 successful counterparts/21 target failures;
+none qualifies for predicted activation. Three executed Triggers reach the client
+but fail target-specific wallet certificates. No Burst/build/simulation or fund
+operation occurs. Predicted-source full client simulation remains open; this
+observation does not authorize production activation or live sending.
+
 Current Entry admission: [predicted movement with inherited amount floor](shred-impact-admission.md),ADR-096. It supersedes amount-only admission and its executed-fallback veto;new verification is tracked separately in work-status.md. Earlier amount-only trials below are historical,not acceptance of this change.
 
 Latest movement-policy live trial:

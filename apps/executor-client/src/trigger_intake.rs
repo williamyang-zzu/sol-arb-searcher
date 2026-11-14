@@ -52,6 +52,7 @@ impl TriggerIntake {
             })
             .await?
             .into_inner();
+        tracing::info!("execution trigger feed subscribed");
         while let Some(message) = stream.message().await? {
             let received = std::time::Instant::now();
             let envelope = TriggerEnvelope::try_from(message)?;

@@ -1,5 +1,44 @@
 # Current work status
 
+## Predicted-source client acceptance — observation completed 2026-11-14
+
+Base HEAD `e84ad225f8c8a8b1c655ddfa8bb6155038e5e8c5`, initially clean.
+Only Rust change is a credential-free actual Trigger Subscribe success log;
+no parsing/scheduling/account/policy/wire/ABI/dependency change. Two existing
+Trigger-intake tests, fmt, strict locked/offline all-target workspace Clippy and
+all three Release builds pass with actual Rust/Cargo1.89.0. Full workspace not
+repeated for this log. No installation, fund operation, commit or push.
+
+Run `/root/mev/arb-runtime/runs/shred-predicted-chain-10m-20261114T045423Z-a44f2b`:
+client actual subscription04:54:24.023UTC precedes Synced; source/pool/history/
+wallet readiness then gates effective04:57:24.166–05:07:24.169UTC,600.0s.
+Simulate/send=false/create=false/close=false independently verified. No replay,
+threshold relaxation, production config inspection/change or window extension.
+
+**Predicted-source full client simulation remains unpassed.** Exact window:
+278 numeric predictions,257 successful counterparts,21 known target failures,
+zero unmatched within that observed identity set; no qualifying material
+prediction or predicted publication. Three executed Trigger publications reach
+the client; all fail wallet ingress with certificate-missing. No Burst, build,
+simulation, broadcast or ATA operation. Missing certificate does not prove a
+missing ATA. Whole lifetime also has no material comparison or predicted Trigger.
+
+Local matched receipt lead P50/P95=11.620/27.657ms; estimate-ready lead
+10.504/26.706ms. These are reception evidence, not chain execution timestamps.
+READY19–55, sampled event RPC fallback zero. Background baseline reads1016 /
+minimum-slot failures114 remain distinct from event RPC. Exact logs85intent
+queue rejects; sampled diagnostic contention30277/export drops0. No visible
+429/reconnect/frame marker; no zero-loss or exhaustive coverage claim. Unknown
+state2386, impact failures26 show limits beyond non-material supported estimates.
+
+Owned Executor→Searcher→Monitor stopped05:07:24.772UTC; user proxy retained.
+SQLite quick_check ok; explicit-database Release exports pass; all seven fixed
+deployment fences and three Release hashes agree before/after. Full report,
+resource counts, coverage limits, exact errors and retained evidence:
+[predicted-source acceptance](shred-predicted-chain-acceptance-2026-11-14.md).
+Next gate remains a new qualified predicted event with original-ingress route/
+wallet proof through actual client simulation; no new live-send/account authority.
+
 ## Router evidence closeout — partial acceptance completed 2026-11-14
 
 Operator requests five quote attributions, fresh real Axiom comparison and
