@@ -73,7 +73,7 @@ Input journals are bounded to 1 MiB. Files are atomically persisted with mode060
 `ATA_PREPARER_MAX_TARGET_ATAS` bounds the shared journal/validation directory,
 not just new creations or active Searcher routes. It counts distinct
 `(mint, token_program)` records across Managed, LegacyUnverified and External
-ownership, defaults to50, and accepts1..50. Multiple routes share one record.
+ownership, defaults to50, and accepts1..80. Multiple routes share one record.
 Protected retained records continue occupying capacity even if inactive. New
 targets can be deferred despite an already existing ATA when no safely replaceable
 External descriptor is available. Do not delete management provenance to recover
@@ -205,3 +205,12 @@ certificate or that a Trigger passed the production Feed. See the
 [2026-11-11 sample and its limits](candidate-route-simulation-2026-11-11.md).
 `--accounts-only` makes no simulation and checks ABI metadata in batches<=8;
 empty unchecked/optional PDAs require interpretation, not automatic creation.
+
+2026-11-14 directed no-fund audit:three received Triggers share one admitted
+Token-2022 target with target-ata-missing before ingress. Six public-key-only
+RPC reads corroborate current absence; shared/mint prerequisites are valid.
+Certificate-missing is expected with independent create=false and is distinct
+from admission capacity. A new actor regression verifies this boundary and
+forbids rescuing old ingress after later mock external preparation. See
+[the directed audit](shred-readiness-gap-audit-2026-11-14.md); no account operation
+or positive real predicted-source client simulation is performed.

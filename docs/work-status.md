@@ -1,5 +1,39 @@
 # Current work status
 
+## Wallet and missed-Material diagnosis — completed 2026-11-14
+
+Base `387e755d96a928bf011dc618d84e2f31efa6a3ed`, main, initially clean.
+All three received Triggers concern one admitted Token-2022 mint. Historical
+04:56:33.309UTC background target-ata-missing precedes all3 ingress certificate-
+missing results. A fresh six-call public-key-only EXECUTOR_RPC_URL audit confirms
+current canonical ATA absent, mint/shared prerequisites valid. Creation was
+independently prohibited, so no proof is expected; no catalog/RPC-error cause
+or production wallet defect is established. Unsigned one-ATA proposal:
+rent1513840lamports/base-fee estimate5000; no account operation authorized/performed.
+
+All124 original material identities classified:96 input/extraction/structure
+unsupported,17 outside intersection,2 local ALT missing,2 OutsideRetained cohort
+misses,7 original diagnostic Unknown.62 bounded SEARCHER_RPC_URL transaction
+reads all pass (48v1/10v0/4Legacy). The three actual Triggers reproduce unsupported
+input:two Pump App70-byte variants/one Axiom nonmatching sell encoding. Adding
+an ATA alone cannot make these supported Shred inputs. The two cohort misses
+lack four unsubscribed dependencies each; no late-state substitution or cap change.
+
+Minimal repair only to diagnostic shred-event-audit: reuse official production
+wire projection for Legacy/v0/v1, detailed extraction stage, strict identity/key/
+raw-padding checks, no redirects; v1 mutation probe explicitly unrun. Three
+helper tests and40 wallet-preparer tests pass, including new missing-ATA/no-create/
+no-cold-rescue actor regression. Actual1.89.0,locked/offline Release audit tools,
+fmt and strict workspace/all-target Clippy pass. No production parser/prediction/
+Trigger/Executor/Program/ABI/wire/config/threshold change, installation, live
+observation, fund action, commit or push. Full workspace and unchanged application
+Release binaries not repeated for this diagnostic/test change.
+
+[Full audit and next gates](shred-readiness-gap-audit-2026-11-14.md).
+Evidence `/root/mev/arb-runtime/runs/shred-readiness-audit-20261114T052533Z-fefdd8`.
+Predicted-source real client simulation remains unpassed; new branches require
+separate schema/execution evidence, missing ATA requires explicit fund authority.
+
 ## Predicted-source client acceptance — observation completed 2026-11-14
 
 Base HEAD `e84ad225f8c8a8b1c655ddfa8bb6155038e5e8c5`, initially clean.

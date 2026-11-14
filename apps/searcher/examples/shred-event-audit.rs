@@ -1,5 +1,7 @@
 //! Bounded post-run public transaction audit; never starts ingestion or loads a wallet.
 //! Execution metadata is used ONLY to replay extraction, never as pre-Entry proof.
+//! Legacy/v0/v1 reuse the production official wire decoder. V1 leave-one-out
+//! mutation is deliberately unrun; the original projection remains immutable.
 //! The application privately loads `SEARCHER_RPC_URL` (required; no fallback).
 //! At most64 getTransaction calls, 1s spacing, 10s timeout, 512KiB per response.
 //! Explicit current-dependency inspection adds at most8 separate bounded cohort
@@ -9,14 +11,16 @@ use anyhow::{bail, ensure, Context, Result};
 use arb_contracts::Address;
 use arb_protocol_adapters::{impact::SwapIntent, meteora, pump};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use bincode::Options;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sol_arb_searcher::shred::transaction::{extract, is_entry_target};
+use sol_arb_searcher::shred::{
+    transaction::{extract, extract_detailed, is_entry_target},
+    view::{EntryTransaction, TransactionView},
+    wire,
+};
 use sol_arb_searcher::{config::SnapshotRpcMode, rpc::RpcReconciler};
 use solana_message::VersionedMessage;
 use solana_signature::Signature;
-use solana_transaction::versioned::VersionedTransaction;
 use std::{
     io::{Read, Write},
     path::Path,
@@ -85,7 +89,7 @@ async fn current_dependencies(inspection: &Value, endpoint: &str) -> Result<Valu
 async fn fetch(client: &reqwest::Client, endpoint: &str, signature: &str) -> Value {
     let response = client
         .post(endpoint)
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"getTransaction","params":[signature,{"encoding":"base64","commitment":"confirmed","maxSupportedTransactionVersion":0}]}))
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"getTransaction","params":[signature,{"encoding":"base64","commitment":"confirmed","maxSupportedTransactionVersion":1}]}))
         .send()
         .await;
     let Ok(mut response) = response else {
@@ -118,6 +122,27 @@ async fn fetch(client: &reqwest::Client, endpoint: &str, signature: &str) -> Val
     )
 }
 
+fn decode_transaction(bytes: &[u8]) -> Result<EntryTransaction> {
+    ensure!(
+        bytes.len() <= wire::MAX_ENTRY_BYTES - 56,
+        "transaction byte budget"
+    );
+    // Reuse the production official wire decoder, including its per-version limits.
+    // This synthetic one-transaction Entry is only a post-run parsing container.
+    let mut batch = wire::fixture_batch(&[]);
+    batch[48..56].copy_from_slice(&1_u64.to_le_bytes());
+    batch.extend_from_slice(bytes);
+    let mut decoded = wire::decode_batch(&batch)?;
+    ensure!(
+        decoded.transactions.len() == 1 && decoded.counters.padding_bytes == 0,
+        "one exact transaction required; raw RPC bytes cannot contain Entry padding"
+    );
+    let tx = decoded.transactions.remove(0);
+    tx.validate()
+        .map_err(|_| anyhow::anyhow!("transaction sanitize failed"))?;
+    Ok(tx)
+}
+
 #[allow(clippy::too_many_lines)] // All post-run validation remains auditable together.
 fn inspect(request: &Request, result: &Value) -> Result<Value> {
     ensure!(
@@ -129,33 +154,19 @@ fn inspect(request: &Request, result: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .context("missing public transaction bytes")?;
     let bytes = STANDARD.decode(encoded).context("invalid public base64")?;
-    ensure!(bytes.len() <= 1232, "business transaction byte budget");
-    let tx: VersionedTransaction = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(1232)
-        .reject_trailing_bytes()
-        .deserialize(&bytes)
-        .context("business transaction decoding failed")?;
+    let tx = decode_transaction(&bytes)?;
     ensure!(
-        tx.signatures.first().map(ToString::to_string).as_deref() == Some(&request.signature),
+        tx.signatures().first().map(ToString::to_string).as_deref() == Some(&request.signature),
         "signature mismatch"
     );
-    tx.sanitize()
-        .map_err(|_| anyhow::anyhow!("transaction sanitize failed"))?;
     let mut keys: Vec<Address> = tx
-        .message
-        .static_account_keys()
+        .keys()
         .iter()
         .map(|p| Address::new(p.to_bytes()))
         .collect();
-    let (expected_writable, expected_readonly, lookups) = match &tx.message {
-        VersionedMessage::Legacy(_) => (0, 0, vec![]),
-        VersionedMessage::V0(message) => (
-            message.address_table_lookups.iter().map(|l| l.writable_indexes.len()).sum(),
-            message.address_table_lookups.iter().map(|l| l.readonly_indexes.len()).sum(),
-            message.address_table_lookups.iter().map(|l| json!({"table":l.account_key.to_string(),"writable_indexes":l.writable_indexes,"readonly_indexes":l.readonly_indexes})).collect::<Vec<_>>(),
-        ),
-    };
+    let expected_writable: usize = tx.lookups().iter().map(|l| l.writable_indexes.len()).sum();
+    let expected_readonly: usize = tx.lookups().iter().map(|l| l.readonly_indexes.len()).sum();
+    let lookups: Vec<_> = tx.lookups().iter().map(|l| json!({"table":l.account_key.to_string(),"writable_indexes":l.writable_indexes,"readonly_indexes":l.readonly_indexes})).collect();
     for (name, expected) in [
         ("writable", expected_writable),
         ("readonly", expected_readonly),
@@ -179,7 +190,7 @@ fn inspect(request: &Request, result: &Value) -> Result<Value> {
     }
     ensure!(keys.len() <= 256, "resolved key budget");
     let mut instructions = vec![];
-    for (index, ix) in tx.message.instructions().iter().enumerate() {
+    for (index, ix) in tx.instructions().iter().enumerate() {
         let program = *keys
             .get(usize::from(ix.program_id_index))
             .context("program index invalid")?;
@@ -213,33 +224,35 @@ fn inspect(request: &Request, result: &Value) -> Result<Value> {
         }
         instructions.push(item);
     }
-    let extraction = match extract(&tx, &keys) {
+    let extraction = match extract_detailed(&tx, &keys) {
         Ok((index, intent)) => {
             json!({"status":"supported","instruction_index":index,"pool":intent.pool().to_string(),"pool_matches_observed":request.expected_pools.contains(&intent.pool().to_string())})
         }
-        Err(error) => json!({"status":format!("{error:?}")}),
+        Err(failure) => json!({"status":format!("{:?}",failure.error),"stage":failure.stage}),
     };
     // Leave-one-out replays identify blocking instructions through the production
     // extractor itself. Modified messages are diagnostics, never signed/sent.
     let mut removals = vec![];
-    if extraction["status"] != "supported" {
-        for index in 0..tx.message.instructions().len() {
-            let mut subset = tx.clone();
-            match &mut subset.message {
-                VersionedMessage::Legacy(m) => {
-                    m.instructions.remove(index);
+    if let EntryTransaction::LegacyOrV0(original) = &tx {
+        if extraction["status"] != "supported" {
+            for index in 0..original.message.instructions().len() {
+                let mut subset = original.clone();
+                match &mut subset.message {
+                    VersionedMessage::Legacy(m) => {
+                        m.instructions.remove(index);
+                    }
+                    VersionedMessage::V0(m) => {
+                        m.instructions.remove(index);
+                    }
                 }
-                VersionedMessage::V0(m) => {
-                    m.instructions.remove(index);
+                if extract(&subset, &keys).is_ok() {
+                    removals.push(index);
                 }
-            }
-            if extract(&subset, &keys).is_ok() {
-                removals.push(index);
             }
         }
     }
     Ok(
-        json!({"version":result["version"],"executed_successfully":result.pointer("/meta/err").is_some_and(Value::is_null),"direct_prefilter":is_entry_target(&tx),"lookups":lookups,"instructions":instructions,"extraction":extraction,"removing_instruction_allows_extraction":removals,"transaction_base64":encoded,"resolved_execution_keys":keys.iter().map(ToString::to_string).collect::<Vec<_>>(),"proof_scope":"post-run executed bytes/loaded keys only; no historical ALT/cache/READY proof"}),
+        json!({"version":result["version"],"executed_successfully":result.pointer("/meta/err").is_some_and(Value::is_null),"direct_prefilter":is_entry_target(&tx),"lookups":lookups,"instructions":instructions,"extraction":extraction,"removal_probe_supported":matches!(tx,EntryTransaction::LegacyOrV0(_)),"removing_instruction_allows_extraction":removals,"transaction_base64":encoded,"resolved_execution_keys":keys.iter().map(ToString::to_string).collect::<Vec<_>>(),"proof_scope":"post-run executed bytes/loaded keys only; no historical ALT/cache/READY proof"}),
     )
 }
 
@@ -287,6 +300,7 @@ async fn main() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("SEARCHER_RPC_URL is required"))?;
     ensure!(!endpoint.is_empty(), "SEARCHER_RPC_URL is empty");
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|_| anyhow::anyhow!("HTTP client unavailable"))?;
@@ -342,4 +356,125 @@ async fn main() -> Result<()> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn original_v1_router_inputs_use_production_extraction_and_preserve_identity() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../crates/protocol-adapters/fixtures/router-original-targets.json"
+        ))
+        .unwrap();
+        for row in cases["rows"].as_array().unwrap() {
+            let request = Request {
+                signature: row["signature"].as_str().unwrap().into(),
+                slot: row["slot"].as_u64().unwrap(),
+                reason: "offline-regression".into(),
+                expected_pools: vec![row["expected"]["pool"].as_str().unwrap().into()],
+                inspect_current_dependencies: false,
+            };
+            let result = json!({"slot":request.slot,"version":1,"transaction":[row["transaction_base64"],"base64"],"meta":{"err":null}});
+            let inspected = inspect(&request, &result).unwrap();
+            assert_eq!(inspected["extraction"]["status"], "supported");
+            assert_eq!(inspected["extraction"]["pool_matches_observed"], true);
+            assert_eq!(inspected["removal_probe_supported"], false);
+            let mut raw = STANDARD
+                .decode(row["transaction_base64"].as_str().unwrap())
+                .unwrap();
+            assert!(decode_transaction(&raw[..raw.len() - 1]).is_err());
+            raw.push(0);
+            assert!(decode_transaction(&raw).is_err());
+            let mut wrong_signature = request;
+            wrong_signature.signature = "wrong-public-identity".into();
+            assert!(inspect(&wrong_signature, &result).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_v0_remain_valid_and_raw_transaction_padding_is_not_entry_padding() {
+        use solana_message::{v0, Message, MessageHeader};
+        use solana_pubkey::Pubkey;
+        use solana_transaction::versioned::VersionedTransaction;
+        let header = MessageHeader {
+            num_required_signatures: 1,
+            num_readonly_unsigned_accounts: 1,
+            ..MessageHeader::default()
+        };
+        let keys = vec![Pubkey::new_unique(), Pubkey::new_unique()];
+        for message in [
+            VersionedMessage::Legacy(Message {
+                header,
+                account_keys: keys.clone(),
+                ..Message::default()
+            }),
+            VersionedMessage::V0(v0::Message {
+                header,
+                account_keys: keys.clone(),
+                ..v0::Message::default()
+            }),
+        ] {
+            let tx = VersionedTransaction {
+                signatures: vec![Signature::default()],
+                message,
+            };
+            let bytes = bincode::serialize(&tx).unwrap();
+            assert_eq!(
+                decode_transaction(&bytes).unwrap(),
+                EntryTransaction::LegacyOrV0(tx)
+            );
+            assert!(decode_transaction(&bytes[..bytes.len() - 1]).is_err());
+            let mut padded = bytes;
+            padded.push(0);
+            assert!(decode_transaction(&padded).is_err());
+        }
+        assert!(decode_transaction(&[]).is_err());
+        assert!(decode_transaction(&[0x82]).is_err());
+    }
+
+    #[test]
+    fn retrospective_v0_loaded_keys_require_exact_metadata_counts() {
+        use solana_message::{v0, MessageHeader};
+        use solana_pubkey::Pubkey;
+        use solana_transaction::versioned::VersionedTransaction;
+        let tx = VersionedTransaction {
+            signatures: vec![Signature::default()],
+            message: VersionedMessage::V0(v0::Message {
+                header: MessageHeader {
+                    num_required_signatures: 1,
+                    ..MessageHeader::default()
+                },
+                account_keys: vec![Pubkey::new_unique()],
+                address_table_lookups: vec![v0::MessageAddressTableLookup {
+                    account_key: Pubkey::new_unique(),
+                    writable_indexes: vec![0],
+                    readonly_indexes: vec![1],
+                }],
+                ..v0::Message::default()
+            }),
+        };
+        let request = Request {
+            signature: tx.signatures[0].to_string(),
+            slot: 100,
+            reason: "post-run-key-validation".into(),
+            expected_pools: vec![],
+            inspect_current_dependencies: false,
+        };
+        let mut result = json!({"slot":100,"version":0,"transaction":[STANDARD.encode(bincode::serialize(&tx).unwrap()),"base64"],"meta":{"err":null}});
+        assert!(inspect(&request, &result).is_err());
+        result["meta"]["loadedAddresses"] = json!({"writable":[Pubkey::new_unique().to_string()],"readonly":[Pubkey::new_unique().to_string()]});
+        let inspected = inspect(&request, &result).unwrap();
+        assert_eq!(
+            inspected["resolved_execution_keys"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(inspected["extraction"]["status"], "Unsupported");
+        result["meta"]["loadedAddresses"]["readonly"] = json!([]);
+        assert!(inspect(&request, &result).is_err());
+    }
 }

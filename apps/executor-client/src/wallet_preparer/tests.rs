@@ -726,6 +726,70 @@ async fn actor_batches_existing_accounts_without_mutations_and_hot_reads_do_not_
 }
 
 #[tokio::test]
+async fn missing_target_without_create_permission_stays_cold_until_independent_readiness() {
+    let mut settings = config();
+    settings.refresh = Duration::from_millis(50);
+    assert!(!settings.allow_create && !settings.allow_close);
+    let trader = Pubkey::new_from_array([9; 32]);
+    let mock = Arc::new(Mock::default());
+    let missing = key(1);
+    let existing = key(2);
+    mock.existing(trader, missing, false);
+    mock.existing(trader, existing, false);
+    mock.accounts
+        .lock()
+        .unwrap()
+        .insert(missing.spec(trader).address, None);
+    let (_sender, receiver) =
+        watch::channel(Some(directory(&[(missing, false), (existing, false)])));
+    let (local, task) = start(
+        settings,
+        mock.clone(),
+        trader,
+        receiver,
+        Duration::from_secs(10),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while local.acquire_key(existing, false, Instant::now()).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let cold_ingress = Instant::now();
+    assert_eq!(
+        local
+            .acquire_key_diagnosed(missing, false, cold_ingress)
+            .err(),
+        Some(WalletAdmissionMiss::CertificateMissing)
+    );
+    assert_eq!(mock.mutations.load(Ordering::Relaxed), 0);
+    // External preparation is represented only in the mock bank; the actor must
+    // validate it in a later batch and may not rescue the original cold event.
+    mock.existing(trader, missing, false);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while local.acquire_key(missing, false, Instant::now()).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        local
+            .acquire_key_diagnosed(missing, false, cold_ingress)
+            .err(),
+        Some(WalletAdmissionMiss::ReadyAfterIngress)
+    );
+    assert_eq!(mock.mutations.load(Ordering::Relaxed), 0);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn slow_background_rpc_cannot_rescue_an_old_event_or_block_other_ready_keys() {
     let settings = config();
     let trader = Pubkey::new_from_array([9; 32]);

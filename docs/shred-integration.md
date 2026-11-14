@@ -1,5 +1,13 @@
 # Optional Entry-derived signals
 
+Latest directed gap diagnosis:
+[2026-11-14 wallet/input audit](shred-readiness-gap-audit-2026-11-14.md).
+Three executed Triggers share one absent target ATA (creation prohibited);
+their original Entry inputs are also unsupported Pump App/Axiom variants.
+The124-event same-signature ledger separates support/scope/local-state/Unknown.
+Only the v1-capable retrospective diagnostic is repaired; no new profile enabled
+and the real predicted-source client gate remains open.
+
 Latest bounded no-send client observation:
 [2026-11-14 predicted-source acceptance](shred-predicted-chain-acceptance-2026-11-14.md).
 Client subscription precedes synchronization;600 effective seconds completed.
