@@ -27,9 +27,19 @@ async fn run() -> Result<()> {
         "absolute output required"
     );
     let spec: Value = serde_json::from_str(include_str!("../../../idl/pump_app_supported.json"))?;
-    let programs = spec["controlled_programs"]
+    let mut programs = spec["controlled_programs"]
         .as_array()
-        .context("pinned programs")?;
+        .context("pinned programs")?
+        .clone();
+    let extra: Value =
+        serde_json::from_str(include_str!("../../../idl/split_prep_supported.json"))?;
+    programs.extend(
+        extra["controlled_programs"]
+            .as_array()
+            .context("split/prep programs")?
+            .iter()
+            .cloned(),
+    );
     let mut keys = Vec::new();
     let mut pinned = BTreeMap::new();
     for p in programs {
@@ -40,14 +50,19 @@ async fn run() -> Result<()> {
         let program: solana_pubkey::Pubkey = p["program"].as_str().context("program")?.parse()?;
         let data =
             solana_pubkey::Pubkey::find_program_address(&[program.as_ref()], &LOADER.parse()?).0;
-        keys.extend([program.to_string(), data.to_string()]);
-        pinned.insert(program.to_string(), (data.to_string(), slot));
+        let value = (data.to_string(), slot);
+        if let Some(old) = pinned.insert(program.to_string(), value.clone()) {
+            ensure!(old == value, "conflicting deployment pins");
+        } else {
+            keys.extend([program.to_string(), data.to_string()]);
+        }
     }
     ensure!(keys.len() <= 32, "read bound");
     dotenvy::dotenv().ok();
     let endpoint = std::env::var("MONITOR_RPC_URL")?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut response = client.post(endpoint).json(&json!({"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[keys,{"encoding":"base64","commitment":"confirmed","dataSlice":{"offset":0,"length":45}}]})).send().await?.error_for_status()?;
     let mut bytes = Vec::new();

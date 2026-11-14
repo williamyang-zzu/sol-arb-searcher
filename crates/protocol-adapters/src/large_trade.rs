@@ -27,6 +27,8 @@ pub enum RouterProfile {
     AxiomPumpSell,
     JupiterPumpV2,
     AxiomPumpBuy,
+    JupiterPumpSplitBuy,
+    StbotPumpSell,
 }
 
 impl RouterProfile {
@@ -37,6 +39,8 @@ impl RouterProfile {
             Self::AxiomPumpSell => "axiom-pump-sell",
             Self::JupiterPumpV2 => "jupiter-pump-v2",
             Self::AxiomPumpBuy => "axiom-pump-buy",
+            Self::JupiterPumpSplitBuy => "jupiter-pump-split-buy",
+            Self::StbotPumpSell => "stbot-pump-sell",
         }
     }
 
@@ -47,6 +51,8 @@ impl RouterProfile {
             "axiom-pump-sell" => Some(Self::AxiomPumpSell),
             "jupiter-pump-v2" => Some(Self::JupiterPumpV2),
             "axiom-pump-buy" => Some(Self::AxiomPumpBuy),
+            "jupiter-pump-split-buy" => Some(Self::JupiterPumpSplitBuy),
+            "stbot-pump-sell" => Some(Self::StbotPumpSell),
             _ => None,
         }
     }
@@ -203,7 +209,11 @@ impl TargetIntent {
                         .predict_detailed(accounts, timestamp, bins)?;
                 if matches!(
                     v.2,
-                    Some(RouterProfile::JupiterPumpV2 | RouterProfile::AxiomPumpBuy)
+                    Some(
+                        RouterProfile::JupiterPumpV2
+                            | RouterProfile::AxiomPumpBuy
+                            | RouterProfile::JupiterPumpSplitBuy
+                    )
                 ) {
                     crate::router::compat::normalize_buy_quote(prediction, accounts, v.0.amount)
                         .map_err(Into::into)

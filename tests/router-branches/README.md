@@ -1,5 +1,23 @@
 # Fixed-deployment branch checks
 
+The two-target Jupiter parallel-Pump-leg/Stbot repair additionally uses
+`split-prep-capture`, `split-prep-variants` and `split-prep-oracle` Release examples.
+Capture accepts the same public-target JSON and internally selected MONITOR_RPC_URL,
+at most12 reads, one-second spacing, no retry/redirect, and verifies all eight full
+pinned images from `idl/split_prep_supported.json`. It retains original v0 loaded
+keys and ALT accounts; these are not historical pre-ingress cache evidence.
+
+Run variants/oracle with the same bank/variants/results/output arguments shown
+below for the older tools. The shared local engine runner accepts an explicit
+`local_token_funding` field only for the public direct-Pump input account, with
+owner/mint/authority checks and recorded local modifications. This is isolated
+fixture preparation, never a mainnet funding operation. The original scenario
+retains each complete v0/v1 message; smaller/odd scenarios are unsigned changes.
+Jupiter Pump-component parity can pass while the whole plan rolls back at the
+known sibling DLMM coverage error. The oracle marks these component-only cases
+explicitly; they must not be reported as successful complete transactions.
+See [repair record](../../docs/split-prep-compat-2026-11-14.md).
+
 These are offline controlled fixtures for the narrow `axiom-pump-buy` Entry
 adapter. They do not authorize signing, mainnet sending or account operations.
 Pump App70-byte USDC/WSOL/Token multi-hop cases remain rejected.

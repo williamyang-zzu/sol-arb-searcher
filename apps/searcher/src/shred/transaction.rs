@@ -249,8 +249,8 @@ pub fn extract_detailed(
             .is_some_and(|program| {
                 router::compat::is_wrapper(*program)
                     || (*program == router::program_id()
-                        && ix.accounts.len() == 30
-                        && ix.data.len() == 40)
+                        && ((ix.accounts.len() == 30 && ix.data.len() == 40)
+                            || router::compat::is_supported_split_plan(&ix.data)))
             })
     });
     if !compatible {
@@ -294,15 +294,27 @@ pub fn extract_detailed(
         .collect::<Result<Vec<_>, router::compat::Reject>>()?;
     let result = router::compat::decode(&instructions)?;
     let dependencies = result.intent.prediction_dependencies();
+    if result.intent.router_profile()
+        == Some(arb_protocol_adapters::large_trade::RouterProfile::StbotPumpSell)
+    {
+        let prep = &transaction.instructions()[result.consumed[0]];
+        let payer = usize::from(prep.accounts[1]);
+        if payer >= transaction.signatures().len()
+            || !transaction.writable(payer)
+            || !transaction.writable(usize::from(prep.accounts[0]))
+        {
+            return Err(router::compat::Reject::Envelope.into());
+        }
+    }
     for (index, ix) in transaction.instructions().iter().enumerate() {
-        if result.consumed.contains(&index) {
+        if index == result.instruction_index {
             continue;
         }
         let program = keys
             .get(usize::from(ix.program_id_index))
             .copied()
             .ok_or(router::compat::Reject::Accounts)?;
-        if !benign_program(program) {
+        if !result.consumed.contains(&index) && !benign_program(program) {
             return Err(router::compat::Reject::Envelope.into());
         }
         if ix.accounts.iter().any(|i| {

@@ -1,5 +1,13 @@
 # Optional Entry-derived signals
 
+Latest narrow input repair: [Jupiter parallel Pump leg / Stbot preparation](split-prep-compat-2026-11-14.md), ADR-100.
+Independent default-off profiles `jupiter-pump-split-buy` and `stbot-pump-sell`
+cover the two original Smoke inputs. The former estimates only an attributed
+Pump component, not both markets or whole-route success; the latter does not
+make arbitrary Stbot calls benign. Legacy/v0/v1 wire handling and Yellowstone
+remain unchanged. Original-input/CPI and same-state controlled checks are distinct
+from new live Shadow, predicted Trigger/client readiness and landing acceptance.
+
 Latest new-buy-enabled exploratory live result:
 [2026-11-14 twenty-minute Smoke](shred-buy-live-2026-11-14.md).
 User explicitly allowed the independently gated buy profile;this does not change

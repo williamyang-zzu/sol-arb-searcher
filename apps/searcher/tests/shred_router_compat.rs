@@ -23,6 +23,239 @@ fn original(row: &Value) -> sol_arb_searcher::shred::view::EntryTransaction {
 }
 
 #[test]
+fn both_smoke_originals_reach_exact_input_profiles_without_execution_metadata() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/split-prep-originals.json"
+    ))
+    .unwrap();
+    for row in fixture["rows"].as_array().unwrap() {
+        let tx = original(row);
+        assert_eq!(tx.signatures()[0].to_string(), row["signature"]);
+        assert!(transaction::is_entry_target(&tx));
+        // Original executed loaded addresses are fixture evidence for v0 only.
+        // This does not assert historical ALT cache readiness.
+        let keys: Vec<_> = row["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap().parse().unwrap())
+            .collect();
+        let (index, intent) = transaction::extract_detailed(&tx, &keys).unwrap();
+        assert_eq!(index, if row["sample"] == 1 { 4 } else { 3 });
+        assert_eq!(intent.pool().to_string(), row["expected"]["pool"]);
+        assert_eq!(
+            intent.router_profile().unwrap().as_str(),
+            row["expected"]["profile"]
+        );
+        assert_eq!(keys.len(), row["keys"].as_array().unwrap().len());
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Complete original-input, cohort and actual-component comparisons stay adjacent.
+fn split_pump_components_and_complete_stbot_sells_match_fixed_deployed_sbf() {
+    use arb_protocol_adapters::{impact::ImpactMovement, AccountSnapshot};
+    use sol_arb_searcher::swap_observation::{decode_successful_swap_logs, SwapObservation};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/split-prep-controlled.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["rows"].as_array().unwrap().len(), 5);
+    let originals: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/split-prep-originals.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        fixture["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["original_message_unchanged"] == true)
+            .count(),
+        2
+    );
+    for row in fixture["rows"].as_array().unwrap() {
+        if row["original_message_unchanged"] == true {
+            let original = originals["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["signature"] == row["original_signature"])
+                .unwrap();
+            assert_eq!(row["transaction_base64"], original["transaction_base64"]);
+        }
+        let tx = original(row);
+        let keys: Vec<_> = row["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().parse().unwrap())
+            .collect();
+        let (_, intent) = transaction::extract(&tx, &keys).unwrap();
+        let accounts: Vec<_> = row["cohort"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| AccountSnapshot {
+                address: a["address"].as_str().unwrap().parse().unwrap(),
+                owner: a["owner"].as_str().unwrap().parse().unwrap(),
+                slot: row["context_slot"].as_u64().unwrap(),
+                local_sequence: 0,
+                data: a["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| u8::try_from(n.as_u64().unwrap()).unwrap())
+                    .collect(),
+            })
+            .collect();
+        let p = intent
+            .predict_detailed(&accounts, row["timestamp"].as_i64().unwrap(), 256)
+            .unwrap();
+        let logs: Vec<_> = row["executed_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap().to_owned())
+            .collect();
+        let events = decode_successful_swap_logs(
+            row["context_slot"].as_u64().unwrap(),
+            0,
+            std::time::Instant::now(),
+            "fixed-split-prep-component",
+            &logs,
+        )
+        .unwrap();
+        let actual: Vec<_> = events.iter().filter(|e| e.pool() == p.pool).collect();
+        assert_eq!(actual.len(), 1);
+        let SwapObservation::Pump {
+            kind,
+            base_amount,
+            quote_amount,
+            pool_quote_reserve_delta,
+            pool_base_token_reserves,
+            pool_quote_token_reserves,
+            ..
+        } = actual[0]
+        else {
+            panic!("Pump")
+        };
+        let ImpactMovement::Pump {
+            kind: p_kind,
+            base_amount: p_base,
+            quote_vault_delta,
+            pre_base,
+            pre_quote,
+            ..
+        } = p.movement
+        else {
+            panic!("Pump")
+        };
+        assert_eq!(
+            (
+                *kind,
+                *base_amount,
+                *quote_amount,
+                *pool_quote_reserve_delta,
+                *pool_base_token_reserves,
+                *pool_quote_token_reserves
+            ),
+            (
+                p_kind,
+                p_base,
+                p.quote_lamports,
+                quote_vault_delta,
+                pre_base,
+                pre_quote
+            )
+        );
+        if intent.router_profile() == Some(RouterProfile::JupiterPumpSplitBuy) {
+            assert_eq!(row["component_only"], true);
+            assert_eq!(row["whole_transaction_success"], false);
+        } else {
+            assert_eq!(row["whole_transaction_success"], true);
+            assert_eq!(row["component_only"], false);
+        }
+    }
+}
+
+#[test]
+fn split_prep_evidence_is_pinned_and_explicitly_component_scoped() {
+    let bytes = include_bytes!("../../../idl/split_prep_supported.json");
+    let spec: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(spec["official_idl"], false);
+    assert!(include_str!("../../../protocol-versions.lock")
+        .contains(&format!("{:x}", Sha256::digest(bytes))));
+    for (path, content) in [
+        (
+            "crates/protocol-adapters/fixtures/split-prep-originals.json",
+            include_bytes!("../../../crates/protocol-adapters/fixtures/split-prep-originals.json")
+                .as_slice(),
+        ),
+        (
+            "crates/protocol-adapters/fixtures/split-prep-controlled.json",
+            include_bytes!("../../../crates/protocol-adapters/fixtures/split-prep-controlled.json")
+                .as_slice(),
+        ),
+    ] {
+        let pin = spec["fixtures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == path)
+            .unwrap();
+        assert_eq!(pin["sha256"], format!("{:x}", Sha256::digest(content)));
+    }
+}
+
+struct ReadonlyOverride<'a> {
+    tx: &'a sol_arb_searcher::shred::view::EntryTransaction,
+    readonly: usize,
+}
+impl TransactionView for ReadonlyOverride<'_> {
+    fn validate(&self) -> Result<(), arb_protocol_adapters::impact::ImpactError> {
+        self.tx.validate()
+    }
+    fn signatures(&self) -> &[solana_signature::Signature] {
+        self.tx.signatures()
+    }
+    fn keys(&self) -> &[solana_pubkey::Pubkey] {
+        self.tx.keys()
+    }
+    fn instructions(&self) -> &[solana_message::compiled_instruction::CompiledInstruction] {
+        self.tx.instructions()
+    }
+    fn lookups(&self) -> &[solana_message::v0::MessageAddressTableLookup] {
+        self.tx.lookups()
+    }
+    fn writable(&self, index: usize) -> bool {
+        index != self.readonly && self.tx.writable(index)
+    }
+}
+
+#[test]
+fn stbot_preparation_needs_writable_signer_and_output_account() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/split-prep-originals.json"
+    ))
+    .unwrap();
+    let row = &fixture["rows"][1];
+    let tx = original(row);
+    let keys: Vec<_> = row["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k.as_str().unwrap().parse().unwrap())
+        .collect();
+    let prep = &tx.instructions()[2];
+    for readonly in [usize::from(prep.accounts[0]), usize::from(prep.accounts[1])] {
+        assert!(
+            transaction::extract_detailed(&ReadonlyOverride { tx: &tx, readonly }, &keys).is_err()
+        );
+    }
+}
+
+#[test]
 fn all_six_original_v1_messages_reach_the_new_parser_with_original_identity() {
     for row in targets()["rows"].as_array().unwrap() {
         let tx = original(row);

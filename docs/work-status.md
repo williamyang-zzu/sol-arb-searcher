@@ -1,5 +1,42 @@
 # Current work status
 
+## Jupiter parallel leg / Stbot preparation — offline acceptance completed 2026-11-14
+
+Base `2089d420002f93c1d1840f8eaf062928a0d6718f`, main, clean at entry.
+User requested narrow repairs against the two original Smoke targets. New
+independent default-off profiles: `jupiter-pump-split-buy`, `stbot-pump-sell`.
+The first attributes only the evidenced parallel plan's Pump input after its
+known input fee, with canonical WSOL fee-ATA proof; no sibling estimate or
+whole-route success is inferred. The second accepts only the exact seed-derived
+WSOL setup/direct-sell/close sequence, not arbitrary Stbot calls. Old decoding,
+Yellowstone, Trigger/Monitor wire, Executor/Program/ABI and policy remain intact.
+No event RPC, new stream, dependency/toolchain or actual configuration change.
+
+Both original v0/v1 messages now extract the correct profile/pool/input and
+preserve original signatures. Same-state fixed deployed SBF verifies3successful
+Jupiter Pump components plus2complete isolated Stbot sells, all5exact in full
+Pump base/quote/reserve output. Each target's first controlled case retains its
+entire original message unchanged. Current pricing banks are not historical
+prestate: original Jupiter whole-plan execution rolls back at moved sibling DLMM
+coverage; initial Stbot execution lacks seller tokens, then explicitly local
+input funding permits complete original-message sell. No original pre-Entry
+cohort or historical ALT readiness proof was retained/substituted.
+
+Final native Rust/Cargo1.89.0: locked/offline workspace591pass/0fail/3external
+Surfpool ignored; fmt and strict workspace/all-target Clippy pass; all3Release
+apps and bounded evidence tools build. New profile loopbacks verify material
+permission-off/on, prior-slot/original-ingress/epoch checks, reconnect dedup,
+disconnect invalidation and0event RPC. Malformed/fee/weight/account alias/opcode/
+writable guards and fixed-spec/fixture hashes are covered. Nine deployment
+headers match after tests; six capture reads plus one final fence use internally
+selected MONITOR_RPC_URL, no retry/redirect/fallback. Existing user proxy retained;
+no app startup, wallet/config inspection, installation, funds action, commit/push.
+
+Real new-profile Shadow parity, qualified predicted Trigger/client readiness/
+simulation and live landing remain unrun/open. No new send/ATA authority follows.
+[Full evidence, exact targets and limits](split-prep-compat-2026-11-14.md), ADR-100.
+Evidence `/root/mev/arb-runtime/runs/split-prep-compat-20261114-2089d42`.
+
 ## New-buy-enabled20-minute Smoke — completed 2026-11-14
 
 Base `909aba8e7c84adaca9dd4596efce069040b320d2`, main, initially clean.

@@ -588,6 +588,148 @@ async fn admitted_axiom_buy_v1_keeps_prior_cohort_ingress_and_zero_event_rpc() {
     .await;
 }
 
+#[tokio::test]
+async fn split_buy_prior_cohort_is_local_and_default_permission_stays_closed() {
+    use arb_protocol_adapters::large_trade::RouterProfile;
+    for allowed in [false, true] {
+        history_prediction_profile(
+            false,
+            false,
+            Some((RouterProfile::JupiterPumpSplitBuy, allowed)),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn stbot_sell_prior_cohort_is_local_and_default_permission_stays_closed() {
+    use arb_protocol_adapters::large_trade::RouterProfile;
+    for allowed in [false, true] {
+        history_prediction_profile(true, false, Some((RouterProfile::StbotPumpSell, allowed)))
+            .await;
+    }
+}
+
+// Generated input/cohort fixture, not a replay of the historical trading state.
+#[allow(clippy::too_many_lines)] // Keep both original role maps and coherent generated message together.
+fn split_prep_pricing_transaction(
+    direct: &VersionedTransaction,
+    split: bool,
+) -> VersionedTransaction {
+    use solana_instruction::{AccountMeta, Instruction};
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/split-prep-originals.json"
+    ))
+    .unwrap();
+    let row = &fixture["rows"][usize::from(!split)];
+    let keys = transaction::resolve_keys(direct, 100, &[]).unwrap();
+    let source: Vec<_> = direct.message.instructions()[0]
+        .accounts
+        .iter()
+        .map(|i| keys[usize::from(*i)])
+        .collect();
+    let main = &row["instructions"][if split { 4 } else { 3 }];
+    let mut replacements = std::collections::BTreeMap::new();
+    for (from, to) in if split {
+        vec![
+            (12, 0),
+            (13, 1),
+            (14, 2),
+            (15, 3),
+            (16, 4),
+            (17, 5),
+            (18, 6),
+            (19, 7),
+            (20, 8),
+            (21, 11),
+            (22, 12),
+        ]
+    } else {
+        vec![
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (5, 5),
+            (7, 7),
+            (8, 8),
+            (11, 11),
+            (12, 12),
+            (19, 19),
+            (20, 20),
+        ]
+    } {
+        replacements.insert(
+            main["accounts"][from]
+                .as_str()
+                .unwrap()
+                .parse::<Address>()
+                .unwrap(),
+            source[to],
+        );
+    }
+    if !split {
+        let temp = Pubkey::create_with_seed(
+            &Pubkey::new_from_array(source[1].to_bytes()),
+            "uK",
+            &Pubkey::new_from_array(source[12].to_bytes()),
+        )
+        .unwrap();
+        replacements.insert(
+            main["accounts"][6].as_str().unwrap().parse().unwrap(),
+            Address::new(temp.to_bytes()),
+        );
+    }
+    let payer = Pubkey::new_from_array(source[1].to_bytes());
+    let selected = if split { vec![4] } else { vec![2, 3, 4] };
+    let instructions: Vec<_> = selected
+        .into_iter()
+        .map(|index| {
+            let ix = &row["instructions"][index];
+            let mut data: Vec<u8> = ix["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| u8::try_from(v.as_u64().unwrap()).unwrap())
+                .collect();
+            if index == if split { 4 } else { 3 } {
+                data[8..16].copy_from_slice(&100_000_000u64.to_le_bytes());
+                data[16..24].copy_from_slice(&1u64.to_le_bytes());
+            }
+            Instruction {
+                program_id: ix["program"].as_str().unwrap().parse().unwrap(),
+                accounts: ix["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| {
+                        let old: Address = v.as_str().unwrap().parse().unwrap();
+                        let key = *replacements.get(&old).unwrap_or(&old);
+                        let pk = Pubkey::new_from_array(key.to_bytes());
+                        // Mint/global/program/config identities stay readonly.
+                        if [
+                            source[2], source[3], source[4], source[11], source[12], source[19],
+                            source[20],
+                        ]
+                        .contains(&key)
+                        {
+                            AccountMeta::new_readonly(pk, false)
+                        } else {
+                            AccountMeta::new(pk, pk == payer)
+                        }
+                    })
+                    .collect(),
+                data,
+            }
+        })
+        .collect();
+    VersionedTransaction {
+        signatures: direct.signatures.clone(),
+        message: VersionedMessage::Legacy(Message::new(&instructions, Some(&payer))),
+    }
+}
+
 async fn history_prediction_kind(use_v1: bool, routed: bool) {
     history_prediction_profile(use_v1, routed, None).await;
 }
@@ -734,7 +876,17 @@ async fn history_prediction_profile(
     if routed {
         tx = routed_pricing_transaction(&tx);
     } else if new_profile.is_some() {
-        tx = if new_profile.unwrap().0
+        tx = if matches!(
+            new_profile.unwrap().0,
+            arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpSplitBuy
+                | arb_protocol_adapters::large_trade::RouterProfile::StbotPumpSell
+        ) {
+            split_prep_pricing_transaction(
+                &tx,
+                new_profile.unwrap().0
+                    == arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpSplitBuy,
+            )
+        } else if new_profile.unwrap().0
             == arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpBuy
         {
             axiom_buy_pricing_transaction(&tx)
@@ -801,7 +953,12 @@ async fn history_prediction_profile(
     .unwrap();
     let amount_qualified = !use_v1
         || new_profile.is_some_and(|(p, _)| {
-            p == arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpBuy
+            matches!(
+                p,
+                arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpBuy
+                    | arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpSplitBuy
+                    | arb_protocol_adapters::large_trade::RouterProfile::StbotPumpSell
+            )
         });
     let config = ShredConfig {
         minimum_price_move_bps: 1,

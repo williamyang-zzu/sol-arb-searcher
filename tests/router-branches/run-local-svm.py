@@ -51,6 +51,22 @@ old = svm.get_account(key)
 assert old and str(old.owner) == "11111111111111111111111111111111"
 svm.set_account(key, Account(max(old.lamports, 50_000_000_000), old.data, old.owner, old.executable, old.rent_epoch))
 modifications = ["local payer funded to at least50SOL"]
+# Explicit isolated Stbot sell fixtures may fund the public input token account.
+# This does not alter pool pricing state or use a real wallet/signature.
+if bank.get("local_token_funding"):
+    funding = bank["local_token_funding"]
+    target = bank["target"]["instructions"][3]
+    assert target["program"] == "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+    assert funding["address"] == target["accounts"][5]
+    account_key = Pubkey.from_string(funding["address"])
+    value = svm.get_account(account_key)
+    assert value and str(value.owner) in ("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+    raw = bytearray(value.data)
+    assert len(raw) >= 165 and Pubkey.from_bytes(bytes(raw[:32])) == Pubkey.from_string(target["accounts"][3])
+    assert Pubkey.from_bytes(bytes(raw[32:64])) == Pubkey.from_string(payer)
+    raw[64:72] = max(int.from_bytes(raw[64:72], "little"), funding["amount"]).to_bytes(8, "little")
+    svm.set_account(account_key, Account(value.lamports, bytes(raw), value.owner, value.executable, value.rent_epoch))
+    modifications.append("explicit local public input token funding; pool cohort unchanged")
 
 def state_hash():
     result = hashlib.sha256()

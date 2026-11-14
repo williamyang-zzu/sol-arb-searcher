@@ -1,7 +1,10 @@
 //! Fixed-deployment, single-Swap input profiles. See protocol-versions.lock.
 //! Execution metadata is evidence for fixtures, never an input to this decoder.
+mod split_prep;
 #[cfg(test)]
 mod tests;
+pub use split_prep::is_supported_split_plan;
+pub const STBOT: &str = "Stbot61LkCD5HE4p1TDtYRt9bzkjX81pKrshZz4Awny";
 use super::plan;
 use crate::{
     impact::{
@@ -54,8 +57,8 @@ pub struct Attributed {
 
 #[must_use]
 pub fn is_wrapper(program: Address) -> bool {
-    static IDS: std::sync::OnceLock<[Address; 2]> = std::sync::OnceLock::new();
-    IDS.get_or_init(|| [address(PUMP_APP), address(AXIOM)])
+    static IDS: std::sync::OnceLock<[Address; 3]> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| [address(PUMP_APP), address(AXIOM), address(STBOT)])
         .contains(&program)
 }
 
@@ -65,6 +68,9 @@ pub fn is_wrapper(program: Address) -> bool {
 pub fn decode(instructions: &[Instruction<'_>]) -> Result<Attributed, Reject> {
     if instructions.is_empty() || instructions.len() > 64 {
         return Err(Reject::Envelope);
+    }
+    if instructions.iter().any(|ix| ix.program == address(STBOT)) {
+        return split_prep::stbot(instructions);
     }
     let wrappers = instructions
         .iter()
@@ -83,7 +89,11 @@ pub fn decode(instructions: &[Instruction<'_>]) -> Result<Attributed, Reject> {
         return Ok(Attributed {
             instruction_index: *index,
             consumed: vec![*index],
-            intent: compact_jupiter(&ix.accounts, ix.data)?,
+            intent: if is_supported_split_plan(ix.data) {
+                split_prep::jupiter_pump_leg(&ix.accounts, ix.data)?
+            } else {
+                compact_jupiter(&ix.accounts, ix.data)?
+            },
         });
     }
     if wrappers[0].1.program == address(PUMP_APP) {

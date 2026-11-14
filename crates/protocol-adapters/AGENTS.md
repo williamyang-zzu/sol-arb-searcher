@@ -19,7 +19,7 @@ targets, sign transactions, or broadcast.
   candidate policy into snapshots.
 - TypeScript may verify official-SDK parity but must not become the production
   decoder or quote source of truth.
-- Optional `impact` adapters estimate one supported direct or explicitly attributed fee-free single-hop target Swap from an
+- Optional `impact` adapters estimate one supported direct or explicitly attributed target Swap from an
   immutable complete cohort. They do not prove whole-transaction success, search
   cross-pool profit, choose the trader's amount, or mutate authoritative state.
   Keep supported Token extensions/input-account subsets explicit. Unknown state,
@@ -39,6 +39,12 @@ targets, sign transactions, or broadcast.
   USDC/WSOL multi-hop remains outside scope. Exact input/curve quote does not
   imply identical output when execution prestate changes; keep both original
   cohort replay and executed-prestate forensic checks.
+
+- ADR-100 permits only the evidenced Pump leg of a two-leg parallel Jupiter
+  input-fee plan and a constrained Stbot setup around a direct Pump sell. No
+  generic fee/split/auxiliary-program permission; no sibling impact, combined
+  quote, or whole-transaction success inference. Keep independent default-off
+  profiles and exact same-state component/full-sell evidence.
 
 ## Verification
 

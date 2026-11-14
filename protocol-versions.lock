@@ -79,3 +79,9 @@ deployment_slot = 467825541
 code_capacity_sha256 = "e7df9a7192dabe0cab52b023a755c9fae16ef7c35c9d1f6b26cc59e29de8a54b"
 idl_path = "idl/axiom_pump_buy_supported.json"
 idl_sha256 = "311eca2d5a50c63f9de1d1d52e7a6046c91069f01aaff935a6b8a6c5398bb6bf"
+
+[split_prep_entry_profiles]
+source = "fixed-deployment-supported-profile-not-official-idl"
+captured_date = "2026-11-14"
+idl_path = "idl/split_prep_supported.json"
+idl_sha256 = "fa52f7b6b16f6f815bcf3d1fb7d59779856d28c9c22dfae4428920cf03cc0e09"

@@ -202,7 +202,7 @@ pub fn decode(
 /// Cheap instruction-only prefilter before admitting any background ALT work.
 #[must_use]
 pub fn is_supported_plan(data: &[u8]) -> bool {
-    plan(data).is_ok()
+    plan(data).is_ok() || compat::is_supported_split_plan(data)
 }
 fn plan(data: &[u8]) -> Result<(u64, u8, u8), ImpactError> {
     if data.get(..8) != Some(&ROUTE_V2) {

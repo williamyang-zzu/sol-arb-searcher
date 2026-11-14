@@ -48,7 +48,9 @@ mode, not permission to send; prediction cannot become an executed observation.
 
 - ADR-096 Entry runtime admits complete local predicted movement AND an inherited amount floor. Keep valid low/zero observations distinct from Unknown;amount-only helpers are diagnostic,not an activation fallback. Known router
   attribution lives in protocol-adapters with pinned schemas; arbitrary CPI,
-  split/ledger/ExactOut and unknown fees stay unsupported. No fake movement bps.
+  ledger/ExactOut and unknown fees stay unsupported. ADR-100 adds only an
+  explicitly attributed Pump leg of one known parallel split/fee shape, not
+  arbitrary split simulation. No fake movement bps.
 - Trigger v4 / Monitor v6 must be upgraded together. Rejected/Unknown Entry evidence must never veto executed movement fallback;already published events retain cross-source dedup.
 - ADR-098 adds only schema-pinned wrapper input profiles. Preserve the original
   decoder first and keep new-profile early permission separate from observation.

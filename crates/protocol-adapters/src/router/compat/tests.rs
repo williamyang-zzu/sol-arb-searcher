@@ -9,6 +9,180 @@ fn fixture() -> Value {
     .unwrap()
 }
 
+fn split_prep_fixture() -> Value {
+    serde_json::from_str(include_str!("../../../fixtures/split-prep-originals.json")).unwrap()
+}
+
+#[test]
+fn two_original_inputs_attribute_only_the_exact_selected_pump_amount() {
+    for row in split_prep_fixture()["rows"].as_array().unwrap() {
+        let data = data(row);
+        let result = decode(&instructions(row, &data)).unwrap();
+        let TargetIntent::Routed(intent) = result.intent else {
+            panic!("profile")
+        };
+        assert_eq!(intent.2.unwrap().as_str(), row["expected"]["profile"]);
+        assert_eq!(intent.0.pool.to_string(), row["expected"]["pool"]);
+        assert_eq!(
+            intent.0.amount,
+            row["expected"]["pump_input"].as_u64().unwrap()
+        );
+        assert_eq!(
+            result.instruction_index,
+            if row["sample"] == 1 { 4 } else { 3 }
+        );
+        if row["sample"] == 1 {
+            let swap = &row["executed_pump_instructions"][0];
+            let d = bytes(&swap["data"]);
+            assert_eq!(
+                u64::from_le_bytes(d[8..16].try_into().unwrap()),
+                intent.0.amount
+            );
+            assert_eq!(intent.0.amount, 4_704_790_500);
+            assert!(intent.0.amount < 5_000_000_000);
+        }
+    }
+}
+
+#[test]
+fn split_plan_rejects_serial_unknown_fee_flag_weight_and_trailing_data() {
+    let row = &split_prep_fixture()["rows"][0];
+    let original = data(row);
+    assert!(is_supported_split_plan(&original[4]));
+    for (index, value) in [
+        (26, 11),
+        (28, 1),
+        (30, 3),
+        (35, 0),
+        (36, 0),
+        (38, 1),
+        (39, 1),
+        (40, 76),
+        (41, 1),
+        (47, 1),
+        (48, 1),
+    ] {
+        let mut bad = original.clone();
+        bad[4][index] = value;
+        assert!(decode(&instructions(row, &bad)).is_err(), "{index}");
+    }
+    for length in 0..49 {
+        assert!(!is_supported_split_plan(&original[4][..length]));
+    }
+    let mut bad = original.clone();
+    bad[4].push(0);
+    assert!(decode(&instructions(row, &bad)).is_err());
+    let mut bad = original;
+    bad[4][8..16].copy_from_slice(&1u64.to_le_bytes());
+    assert!(decode(&instructions(row, &bad)).is_err());
+}
+
+#[test]
+fn stbot_is_not_a_blanket_benign_program_permission() {
+    let row = &split_prep_fixture()["rows"][1];
+    let original = data(row);
+    for index in 0..7 {
+        let mut bad = original.clone();
+        bad[2][index] ^= 1;
+        assert!(decode(&instructions(row, &bad)).is_err());
+    }
+    let mut ixs = instructions(row, &original);
+    ixs[2].accounts[0] = ixs[3].accounts[7];
+    assert!(decode(&ixs).is_err());
+    let mut ixs = instructions(row, &original);
+    ixs[4].accounts[1] = ixs[3].accounts[7];
+    assert!(decode(&ixs).is_err());
+    let mut ixs = instructions(row, &original);
+    ixs.push(Instruction {
+        program: address(STBOT),
+        accounts: ixs[2].accounts.clone(),
+        data: &original[2],
+    });
+    assert!(decode(&ixs).is_err());
+}
+
+#[test]
+fn split_sibling_and_platform_accounts_cannot_alias_selected_pricing_state() {
+    let row = &split_prep_fixture()["rows"][0];
+    let data = data(row);
+    for bad_index in [10, 24, 25, 26, 32, 34, 35, 40, 48, 49, 50] {
+        let mut ixs = instructions(row, &data);
+        ixs[4].accounts[bad_index] = ixs[4].accounts[19];
+        assert!(decode(&ixs).is_err(), "{bad_index}");
+    }
+    for bad_index in [
+        3, 4, 5, 6, 8, 15, 16, 17, 18, 21, 22, 23, 31, 33, 36, 37, 38, 39, 41, 42, 43, 44, 45, 46,
+        47, 51, 52,
+    ] {
+        let mut ixs = instructions(row, &data);
+        ixs[4].accounts[bad_index] = Address::new([221; 32]);
+        assert!(decode(&ixs).is_err(), "{bad_index}");
+    }
+}
+
+#[test]
+fn parallel_shape_tags_and_fields_match_the_pinned_official_jupiter_idl() {
+    let idl: Value =
+        serde_json::from_str(include_str!("../../../../../idl/jupiter_aggregator.json")).unwrap();
+    let types = idl["types"].as_array().unwrap();
+    let swap = types.iter().find(|t| t["name"] == "Swap").unwrap();
+    assert_eq!(swap["type"]["variants"][193]["name"], "PumpSwapBuyV4");
+    assert_eq!(
+        swap["type"]["variants"][193]["fields"][0]["name"],
+        "close_user_volume_accumulator"
+    );
+    assert_eq!(swap["type"]["variants"][193]["fields"][0]["type"], "bool");
+    assert_eq!(swap["type"]["variants"][75]["name"], "MeteoraDlmmSwapV2");
+    let step = types
+        .iter()
+        .find(|t| t["name"] == "RoutePlanStepV2")
+        .unwrap();
+    let fields: Vec<_> = step["type"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, ["swap", "bps", "input_index", "output_index"]);
+}
+
+#[test]
+fn split_fee_denomination_is_proven_by_the_pinned_canonical_wsol_ata() {
+    let spec: Value =
+        serde_json::from_str(include_str!("../../../../../idl/split_prep_supported.json")).unwrap();
+    let proof = &spec["schema"]["jupiter"]["input_fee_account_proof"];
+    let account_data = bytes(&proof["data"]);
+    assert_eq!(account_data.len(), 165);
+    assert_eq!(proof["owner"], token::legacy_program_id().to_string());
+    assert_eq!(&account_data[..32], &wsol().to_bytes());
+    let authority = address(proof["token_authority"].as_str().unwrap());
+    assert_eq!(&account_data[32..64], &authority.to_bytes());
+    assert_eq!(account_data[108], 1);
+    let ata = Pubkey::find_program_address(
+        &[
+            &authority.to_bytes(),
+            &token::legacy_program_id().to_bytes(),
+            &wsol().to_bytes(),
+        ],
+        &"ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+            .parse()
+            .unwrap(),
+    )
+    .0;
+    assert_eq!(ata.to_string(), proof["address"]);
+    let row = &split_prep_fixture()["rows"][0];
+    let data = data(row);
+    for fee in [
+        system(),
+        super::super::program_id(),
+        Address::new([211; 32]),
+    ] {
+        let mut ixs = instructions(row, &data);
+        ixs[4].accounts[10] = fee;
+        assert!(decode(&ixs).is_err());
+    }
+}
+
 #[test]
 fn retained_real_shadow_inputs_match_actual_pump_cpi_attribution() {
     let fixture: Value =

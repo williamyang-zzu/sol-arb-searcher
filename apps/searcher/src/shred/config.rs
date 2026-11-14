@@ -178,6 +178,16 @@ mod tests {
             .unwrap();
             assert_eq!(profiles.len(), 3);
             assert!(!profiles.contains(&RouterProfile::AxiomPumpBuy));
+            assert!(!profiles.contains(&RouterProfile::JupiterPumpSplitBuy));
+            assert!(!profiles.contains(&RouterProfile::StbotPumpSell));
+            assert_eq!(
+                router_early_allowlist(mode, Some("jupiter-pump-split-buy,stbot-pump-sell"))
+                    .unwrap(),
+                BTreeSet::from([
+                    RouterProfile::JupiterPumpSplitBuy,
+                    RouterProfile::StbotPumpSell
+                ])
+            );
             assert_eq!(
                 router_early_allowlist(mode, Some("axiom-pump-buy")).unwrap(),
                 BTreeSet::from([RouterProfile::AxiomPumpBuy])

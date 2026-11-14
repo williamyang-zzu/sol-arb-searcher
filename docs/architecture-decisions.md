@@ -2887,3 +2887,54 @@ fixed-input quote match proof of identical Token output. No qualifying material
 prediction in the600s Shadow,so real predicted-source client acceptance remains
 open and independent early permission stays disabled. See
 [branch evidence](axiom-buy-compat-2026-11-14.md) for losses and exact boundaries.
+
+## ADR-100: Attributed parallel Pump leg and constrained Stbot preparation
+
+Date: 2026-11-14. Status: accepted narrow repair requested against two original
+Smoke targets. Extends ADR-098/099 input coverage only; does not add general
+multi-hop/split execution, cross-pool quotes or change Yellowstone, Trigger,
+Executor, Program ABI, pricing math, admission policy or fund permissions.
+
+The first target uses route_v2 with two parallel same-input/same-output legs,
+Pump V4 buy then DLMM SwapV2, and an input-side platform fee. Its Pump input is
+independently attributable from original outer parameters. Add a strict profile
+for this exact instruction/account/fee/flag shape, including the sibling's fixed
+layout, mint/user/program identities and non-aliasing of selected pricing state.
+Restrict the fee account to the independently captured canonical legacy-WSOL
+ATA, with pinned public mint/authority/derivation proof. A nonzero rate alone
+cannot establish input-fee denomination; different/output-fee accounts reject.
+Use checked bounded integer allocation, never the full outer notional. Predict
+only that Pump component with the existing complete prior-slot cohort. Do not
+emit another Entry signal for the sibling, predict its fill, check combined
+output or assert whole-plan success. Executed sibling observations keep existing
+per-pool identities; no detector/dedup identity is rewritten. This explicit
+parallel-leg exception does not admit the serial multi-hop cases rejected by
+ADR-099. Unknown fees, flags, plan shapes or auxiliary pricing writes fail closed.
+
+The second target is a direct outer Pump sell, preceded by a Stbot instruction
+that prepares its temporary WSOL output. Permit only the evidenced opcode/data,
+seed/address derivation and adjacent setup/sell/close sequence. Check identical
+payer/authority/output, required writability/signing and no pricing-dependency
+overlap. Do not add Stbot to the generic benign-program list. Other seeds/opcodes,
+duplicate swaps and unknown programs retain executed fallback. Original direct
+sell math/output remains unchanged; metadata uses a new profile for rollout.
+
+Add independent default-off `jupiter-pump-split-buy` and `stbot-pump-sell`
+permissions to the existing allowlist. Existing `jupiter-pump-v2` cannot grant the
+new split permission. Shadow remains observation-only. Keep all cohort/epoch/
+original-ingress/freshness checks, bounded queues and local-only event path.
+Evidence counters gain two fixed profile slots with unchanged per-profile and
+export budgets. No new stream, event RPC, schema version or production dependency.
+
+The new supported-profile spec is explicitly nonofficial. Pin original v0/v1
+messages, original executed CPI/log attribution, fixed deployed images and
+controlled fixtures together. No historical pre-Entry pricing cohorts were
+retained for these two targets. Current-bank controlled execution verifies three
+Jupiter Pump components (then whole-route rollback at stale sibling coverage)
+and two complete funded Stbot sells, with exact existing predictor/event-decoder
+base/quote/reserve parity. Component parity is not successful whole-route replay.
+Local funding, changed fixture limits/inputs and invalid counterfactual signatures
+are explicit; none may enter a real-send workflow. Separate real Shadow/client
+acceptance and renewed fund authorization remain necessary for live rollout.
+
+See [two-target repair evidence](split-prep-compat-2026-11-14.md).
