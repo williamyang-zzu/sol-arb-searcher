@@ -85,3 +85,53 @@ source = "fixed-deployment-supported-profile-not-official-idl"
 captured_date = "2026-11-14"
 idl_path = "idl/split_prep_supported.json"
 idl_sha256 = "fa52f7b6b16f6f815bcf3d1fb7d59779856d28c9c22dfae4428920cf03cc0e09"
+
+# Independent Entry schema addition. Existing Pump account/executor ABI pin stays intact.
+[pump_amm_entry_v2]
+program_id = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+repository = "https://github.com/pump-fun/pump-public-docs"
+git_commit = "8cda1fa30ea658b20909d8aedf002047119388d2"
+source_path = "idl/pump_amm.json"
+idl_path = "idl/pump_amm_entry_v2.json"
+idl_sha256 = "b7d8c57a4d9c4dd0109a9ab893052352333252d4eedced10ac091d4d66cab89b"
+
+[sell_v2_entry_profiles]
+source = "fixed-deployment-supported-profile-not-official-idl"
+captured_date = "2026-11-14"
+idl_path = "idl/sell_v2_supported.json"
+idl_sha256 = "cd9e8f6d4037f5ddf305418505d864efc41a1df288770ab8f9ffdd956debb21a"
+
+[isolated_buy_entry_profile]
+source = "bounded-independent-component-not-official-idl"
+idl_path = "idl/isolated_buy_supported.json"
+idl_sha256 = "35de285d3bfecb43bf0227486be12111737001e1326338a1d759ba063d713f8a"
+
+# Current OKX deployment schema; old public-source address is not substituted.
+[okx_router]
+program_id = "proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u"
+source = "on-chain-anchor-idl"
+captured_date = "2026-11-15"
+idl_account = "8wXL8gQduvMr6pmzhJnbUqsnnegJnmnPiZVPzehLjoeT"
+captured_context_slot = 469561296
+idl_path = "idl/okx_router.json"
+idl_sha256 = "2984309d31f11ed1ce0c3cb563c824ab196c9e68cb3a3ab540fd12b1bd94ec13"
+
+[okx_pump_split_entry_profile]
+source = "fixed-deployment-supported-profile-not-official-idl"
+idl_path = "idl/okx_pump_split_supported.json"
+idl_sha256 = "93aa5b51b6dc28a03e34fc32f431637107dec8d3b61ed5bad8fb5306c8151dd8"
+
+# DFlow schema and fail-closed amount evidence; no new early profile.
+[dflow_router]
+program_id = "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH"
+source = "on-chain-anchor-idl"
+captured_date = "2026-11-15"
+idl_account = "Cp2dCjxCWdktak2JiSrh87X6sz31EnDVKoTGtsHJvhYq"
+captured_context_slot = 469576662
+idl_path = "idl/dflow_router.json"
+idl_sha256 = "f4a6f4564bdfd670c4265144c5a628f8a73578a3b2c0d2a04b94166a0cccd19c"
+
+[dflow_entry_evidence]
+source = "fixed-deployment-unsupported-amount-evidence-not-official-idl"
+idl_path = "idl/dflow_entry_evidence.json"
+idl_sha256 = "f240bf63ecf233a6b9157f531e62a40d08c460a39baed4b1f8eba42ecd41ac98"

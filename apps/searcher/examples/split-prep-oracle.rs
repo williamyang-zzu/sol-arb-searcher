@@ -35,13 +35,15 @@ fn run() -> Result<()> {
     );
     let mut rows = Vec::new();
     for case in results["rows"].as_array().context("cases")? {
-        let component_only = case["success"] == false
-            && bank["target"]["sample"] == 1
-            && case["error"].as_str().is_some_and(|e| e.contains("6036"))
-            && case["logs"].as_array().is_some_and(|logs| {
-                logs.iter()
-                    .any(|l| l == "Program pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA success")
-            });
+        let isolated_component = results["isolated_component_only"] == true;
+        let component_only = isolated_component
+            || (case["success"] == false
+                && bank["target"]["sample"] == 1
+                && case["error"].as_str().is_some_and(|e| e.contains("6036"))
+                && case["logs"].as_array().is_some_and(|logs| {
+                    logs.iter()
+                        .any(|l| l == "Program pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA success")
+                }));
         ensure!(
             (case["success"] == true || component_only)
                 && case["state_unchanged"] == true
@@ -133,10 +135,10 @@ fn run() -> Result<()> {
             && format!("{kind:?}") == actual["kind"];
         println!(
             "{}",
-            json!({"scenario":case["scenario"],"exact":exact,"predicted_quote":prediction.quote_lamports,"executed_quote":actual["quote_amount"]})
+            json!({"scenario":case["scenario"],"exact":exact,"predicted_quote":prediction.quote_lamports,"executed_quote":actual["quote_amount"],"predicted_base":base_amount,"executed_base":actual["base_amount"],"predicted_vault_delta":quote_vault_delta,"executed_vault_delta":actual["quote_vault_delta"]})
         );
         ensure!(exact, "same-bank prediction must agree");
-        rows.push(json!({"scenario":case["scenario"],"amount":case["declared_amount"],"keys":bank["target"]["keys"],"original_signature":bank["target"]["signature"],"original_message_unchanged":variant["original_message_unchanged"],"transaction_base64":variant["transaction_base64"],"context_slot":slot,"timestamp":timestamp,"cohort":snapshots.iter().map(|a|json!({"address":a.address.to_string(),"owner":a.owner.to_string(),"data":a.data})).collect::<Vec<_>>(),"expected":actual,"executed_logs":logs,"prestate_hash":case["prestate_hash"],"exact":exact,"whole_transaction_success":case["success"],"component_only":component_only}));
+        rows.push(json!({"scenario":case["scenario"],"amount":case["declared_amount"],"keys":bank["target"]["keys"],"original_signature":bank["target"]["signature"],"original_message_unchanged":variant["original_message_unchanged"],"transaction_base64":variant["transaction_base64"],"execution_transaction_base64":variant["execution_transaction_base64"],"context_slot":slot,"timestamp":timestamp,"cohort":snapshots.iter().map(|a|json!({"address":a.address.to_string(),"owner":a.owner.to_string(),"data":a.data})).collect::<Vec<_>>(),"expected":actual,"executed_logs":logs,"prestate_hash":case["prestate_hash"],"exact":exact,"whole_transaction_success":if isolated_component {Value::Null}else{case["success"].clone()},"component_only":component_only}));
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -145,6 +147,6 @@ fn run() -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&args[4])?.write_all(&serde_json::to_vec_pretty(&json!({"provenance":"Fixed deployed SBF, one atomic current pricing bank, original v0/v1 and unsigned controlled amounts; explicit local payer/token funding. Jupiter component-only cases execute Pump successfully then roll back at stale sibling DLMM coverage; they are not successful whole-route executions. Expected values from unchanged executed decoder, never a predictor input. Not historical prestate.","programs":results["programs"],"rows":rows}))?)?;
+    options.open(&args[4])?.write_all(&serde_json::to_vec_pretty(&json!({"provenance":"Fixed deployed SBF, atomic current pricing bank and explicit local payer/token funding; original and unsigned controlled inputs. component_only marks selected Swap evidence, never whole-route success; isolated component execution sets whole_transaction_success to null. Expected values come from the unchanged executed decoder. Not historical prestate or original ALT readiness.","programs":results["programs"],"rows":rows}))?)?;
     Ok(())
 }

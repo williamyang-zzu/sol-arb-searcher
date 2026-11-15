@@ -2938,3 +2938,106 @@ are explicit; none may enter a real-send workflow. Separate real Shadow/client
 acceptance and renewed fund authorization remain necessary for live rollout.
 
 See [two-target repair evidence](split-prep-compat-2026-11-14.md).
+
+## ADR-101 — Bounded sell_v2, output-fee sell and isolated outer Pump input
+
+Status: accepted for implementation 2026-11-14; real rollout acceptance is
+separate. Partially supersedes the earlier instruction-v2 deferral for official
+sell_v2 only. ADR-098/100's old profiles, local-only immutable state and default-off
+early permissions remain in force. No generic CPI reconstruction or SVM hot path.
+
+The latest five executed-fallback targets justify three narrow additions:
+`pump-sell-v2`, `jupiter-pump-fee-sell`, `pump-isolated-buy`. The old decoder runs
+first. Sell_v2 has a separately pinned official17-account/24-byte schema;
+existing pool-state and executor ABI pins stay unchanged. The evidenced Jupiter
+single-hop SellV4 transfers its platform fee out of WSOL output after Pump, so
+the declared Token input is preserved. Only the fixed fee destination and tested
+route/flag/fee bounds are accepted; other fees/accounts/structures remain Unknown.
+
+An explicit outer Pump input may be attributed within the one evidenced adjacent
+Raydium/DLMM/Pump/DLMM shape only when every other instruction cannot write any
+selected pricing dependency at message level. This is account-access isolation,
+not a quote of the siblings or a whole-route success claim. Complete cohort,
+signer, original ingress, epoch and freshness guards still apply. Normalize the
+new buy profile's curve-quote observation with the existing helper only; no old
+direct/router arithmetic or output changes. Do not admit a DynamicV2 predecessor
+whose unknown output determines the Pump input; executed fallback is retained.
+
+All additions have independent default-off permissions. Allowlist input is bounded
+at256bytes to accommodate9known names. Optional diagnostic counters gain3fixed
+profile slots, with unchanged16export queue/2048records/512cohorts per profile and
+unchanged per-record account/byte budgets. No stream, event RPC, wire version,
+dependency, wallet operation, sending or Program change accompanies this adapter.
+
+Hash-pin local evidence specs (explicitly not official IDLs), original messages,
+fixed deployed SBF and controlled same-current-bank fixtures. Nine complete local
+sell executions and three isolated buy components have exact existing predictor/
+executed-decoder parity. Two original minimum failures are retained/excluded;
+component success and locally funded current banks never become historical or
+whole-route success evidence. Real provider parity, new qualifying prediction
+through Trigger/client and separate renewed fund authorization remain gates.
+See [sample scope and verification](shred-fallback-compat-2026-11-14.md).
+
+## ADR-102 — Attribute one evidenced OKX split-sell Pump component
+
+Accepted 2026-11-15 for bounded input compatibility; real early/client acceptance
+is separate. Extends ADR-098/101 without changing executed ingestion, estimator
+arithmetic, Trigger, wallet management, Sender or Program semantics.
+
+Use the current `proVF4...` deployment's on-chain Anchor IDL, hash-pinned separately
+from a local supported-profile specification. The old OKX Labs public source
+declares another Program and a different argument layout; community decoders are
+not authorities for this deployment. Pin captured SBF and account-bank provenance.
+
+Support only one complete finite SwapTob envelope: a first-stage Token split
+across three DLMM legs and one Pump sell_v2, followed by the evidenced two-candidate
+WSOL/USDC dynamic branch. Attribute only the Pump first-stage weighted exact input
+with checked integer floor rounding. No predecessor output, downstream JIT quote,
+sibling movement, combined success or profitability is inferred. Unknown fees,
+layouts, candidate types, route count/indexing, account roles or incomplete local
+state fail closed. Entire-message auxiliary guards and complete selected-pricing
+dependency isolation remain mandatory; shared pricing mints must be read-only.
+
+Add independent default-off `okx-pump-split-sell` permission and one fixed optional
+diagnostic slot (10 total); retain per-profile record/cohort/export bounds,256byte
+allowlist limit, local immutable pre-target cohorts and original receipt rules.
+No additional subscription, event RPC, production dependency or wire change.
+
+Historical successful execution metadata is a test oracle, never Entry input.
+In a current atomic bank, the original whole message and four unsigned amount/
+weight variants reach a successful Pump CPI, then revert in a later DLMM branch.
+Record those as five exact component comparisons and five whole-message failures,
+not five successful routes. Explicit local funding/current snapshots do not prove
+historical pre-Entry state. Fresh Shadow comparison and a qualifying new-profile
+prediction through Trigger/client simulation remain distinct gates. No real send
+or account operation is authorized by enabling the parsing profile.
+
+
+## ADR-103 — DFlow input recognition with an unproven-amount boundary (2026-11-15)
+
+Status: accepted conservative boundary; DFlow predictive compatibility NOT passed.
+Extends the input evidence discipline of ADR-098/102; no replacement of existing
+Yellowstone, prediction arithmetic, Trigger, Executor, Monitor or Program roles.
+
+The current canonical on-chain DFlow IDL contains PumpFunAmmBuyV2, unlike the
+older inspected community decoder. Pin this IDL separately from local evidence.
+The observed8-action envelope includes upstream dynamic Bison/Pump selection,
+Whirlpool, an explicit Pump budget and downstream DLMM. Current-bank original
+execution fails upstream15999 and is not a successful historical replay.
+
+Eight fixed-SBF single-action controls prove a stated budget is clamped to the
+available WSOL balance, under both observed flag controls. Five ample-balance
+component executions do not prove the original future amount. Its intermediate
+balance depends on upstream execution outside our qualified pricing cohort.
+Therefore recognize the bounded envelope and emit route-balance-dependent-input,
+retaining Unknown/executed fallback. Do not add an unusable early permission,
+trader-account fanout, event-time RPC, heuristic input amount or whole-route SVM.
+A naive old exact-quote projection also differs in base-output rounding; leave
+existing math unchanged rather than masking the difference with tolerance.
+
+Rejected alternative: map the declared cap directly to an exact-in prediction.
+It overstates impact when the source balance is lower; post-execution metadata
+cannot repair pre-Entry evidence. Full upstream dependency execution or another
+validated input-proof design would be a separate scope decision. Read-only
+provider observation is regression evidence, never DFlow prediction acceptance.
+See [DFlow evidence](dflow-shred-compat-2026-11-15.md).

@@ -264,6 +264,81 @@ fn data(row: &Value) -> Vec<Vec<u8>> {
         .collect()
 }
 
+#[test]
+fn original_sell_v2_and_output_fee_inputs_keep_pool_and_full_token_input() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../fixtures/sell-v2-originals.json")).unwrap();
+    for row in fixture["rows"].as_array().unwrap() {
+        let d = data(row);
+        let result = decode(&instructions(row, &d)).unwrap();
+        assert_eq!(
+            result.intent.router_profile().unwrap().as_str(),
+            row["expected"]["profile"]
+        );
+        assert_eq!(result.intent.pool().to_string(), row["expected"]["pool"]);
+        let TargetIntent::Routed(v) = result.intent else {
+            panic!("profile")
+        };
+        assert_eq!(v.0.amount, row["expected"]["token_input"].as_u64().unwrap());
+        assert!(v.1.is_some());
+    }
+}
+
+#[test]
+fn sell_v2_and_fee_shape_do_not_relax_old_instruction_or_account_guards() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../fixtures/sell-v2-originals.json")).unwrap();
+    for row in fixture["rows"].as_array().unwrap() {
+        let original = data(row);
+        let index = if row["sample"] == 2 { 1 } else { 3 };
+        for position in [0, 7] {
+            let mut bad = original.clone();
+            bad[index][position] ^= 1;
+            assert!(decode(&instructions(row, &bad)).is_err());
+        }
+        for size in 0..original[index].len() {
+            let mut bad = original.clone();
+            bad[index].truncate(size);
+            assert!(decode(&instructions(row, &bad)).is_err());
+        }
+        let mut bad = original.clone();
+        bad[index].push(0);
+        assert!(decode(&instructions(row, &bad)).is_err());
+        let mut bad = instructions(row, &original);
+        bad[index].accounts[4] = address("11111111111111111111111111111111");
+        assert!(decode(&bad).is_err());
+        if row["sample"] == 2 {
+            for fee in [0_u16, 10_000, u16::MAX] {
+                let mut bad = original.clone();
+                bad[index][26..28].copy_from_slice(&fee.to_le_bytes());
+                assert!(decode(&instructions(row, &bad)).is_err());
+            }
+            for at in [10, 11, 13, 16, 17, 18, 21, 22, 23, 24, 25, 27, 28, 29, 30] {
+                let mut bad = instructions(row, &original);
+                bad[index].accounts[at] = Address::new([99; 32]);
+                assert!(decode(&bad).is_err(), "{at}");
+            }
+            for (at, b) in [(28, 1), (30, 2), (34, 193), (35, 1), (38, 1), (39, 2)] {
+                let mut bad = original.clone();
+                bad[index][at] = b;
+                assert!(decode(&instructions(row, &bad)).is_err(), "{at}");
+            }
+        } else {
+            for at in [2, 9, 10, 11, 12, 13, 15, 16] {
+                let mut bad = instructions(row, &original);
+                bad[index].accounts[at] = Address::new([99; 32]);
+                assert!(decode(&bad).is_err(), "{at}");
+            }
+            let mut bad = instructions(row, &original);
+            bad[index].accounts[14] = bad[index].accounts[8];
+            assert!(decode(&bad).is_err());
+        }
+        let mut zero = original.clone();
+        zero[index][8..16].fill(0);
+        assert!(decode(&instructions(row, &zero)).is_err());
+    }
+}
+
 fn branch_fixture() -> Value {
     serde_json::from_str(include_str!("../../../fixtures/router-branch-inputs.json")).unwrap()
 }

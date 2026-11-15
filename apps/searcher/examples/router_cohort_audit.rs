@@ -97,7 +97,7 @@ async fn audit(
         tx.signatures().first().map(ToString::to_string).as_deref() == Some(sig),
         "identity"
     );
-    let keys = transaction::resolve_keys(&tx, row["slot"].as_u64().context("slot")?, &[])?;
+    let keys = execution_keys(&tx, &r["meta"])?;
     let (index, intent) = transaction::extract(&tx, &keys)?;
     let profile = intent
         .router_profile()
@@ -138,6 +138,64 @@ async fn audit(
     Ok(
         json!({"cohort_replay":replay,"executed_pump_instructions":inner,"signature":sig,"slot":r["slot"],"profile":profile,"classification":if profile.is_some(){"new-profile"}else{"existing-path"},"main_instruction_index":index,"input_pool":intent.pool().to_string(),"executed_pool_matches":matched,"entry_estimate":row,"original_transaction_base64":encoded,"executed_logs":logs,"pool_identity_exact":matched.len()==1&&intent.pool().to_string()==matched[0]["pool"],"side_exact":matched.len()==1&&row["side"]==matched[0]["side"],"quote_exact":matched.len()==1&&row["quote_lamports"]==matched[0]["quote_lamports"]}),
     )
+}
+
+// Post-execution forensic evidence only. These addresses cannot establish an
+// original Entry-time ALT cache hit or be passed into production ingestion.
+fn execution_keys(tx: &impl TransactionView, meta: &Value) -> Result<Vec<arb_contracts::Address>> {
+    tx.validate()
+        .map_err(|_| anyhow::anyhow!("message validation"))?;
+    let mut keys: Vec<_> = tx
+        .keys()
+        .iter()
+        .map(|k| arb_contracts::Address::new(k.to_bytes()))
+        .collect();
+    for (kind, count) in [
+        (
+            "writable",
+            tx.lookups()
+                .iter()
+                .map(|l| l.writable_indexes.len())
+                .sum::<usize>(),
+        ),
+        (
+            "readonly",
+            tx.lookups()
+                .iter()
+                .map(|l| l.readonly_indexes.len())
+                .sum::<usize>(),
+        ),
+    ] {
+        if count == 0 {
+            ensure!(
+                meta["loadedAddresses"][kind]
+                    .as_array()
+                    .is_none_or(Vec::is_empty),
+                "unexpected executed loaded addresses"
+            );
+            continue;
+        }
+        let loaded = meta["loadedAddresses"][kind]
+            .as_array()
+            .context("executed loaded addresses")?;
+        ensure!(
+            loaded.len() == count && keys.len().saturating_add(count) <= 256,
+            "executed loaded-address count"
+        );
+        keys.extend(
+            loaded
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .context("loaded address")?
+                        .parse::<arb_contracts::Address>()
+                        .map_err(Into::into)
+                })
+                .collect::<Result<Vec<_>>>()?,
+        );
+    }
+    ensure!(keys.len() <= 256, "execution key budget");
+    Ok(keys)
 }
 
 #[allow(clippy::too_many_lines)] // Keep immutable replay checks and comparison in one audit-only function.
@@ -208,4 +266,49 @@ fn replay_cohort(
         )
     })();
     result.unwrap_or_else(|_| json!({"status":"unknown-replay-rejected"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn original_v0_forensic_keys_require_exact_executed_loaded_counts() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../crates/protocol-adapters/fixtures/split-prep-originals.json"
+        ))
+        .unwrap();
+        let row = &fixture["rows"][0];
+        let mut batch = wire::fixture_batch(&[]);
+        batch[48..56].copy_from_slice(&1_u64.to_le_bytes());
+        batch.extend(
+            STANDARD
+                .decode(row["transaction_base64"].as_str().unwrap())
+                .unwrap(),
+        );
+        let tx = wire::decode_batch(&batch).unwrap().transactions.remove(0);
+        let offset = tx.keys().len();
+        let writable = tx
+            .lookups()
+            .iter()
+            .map(|l| l.writable_indexes.len())
+            .sum::<usize>();
+        let keys = row["keys"].as_array().unwrap();
+        let mut meta = json!({"loadedAddresses":{"writable":keys[offset..offset+writable],"readonly":keys[offset+writable..]}});
+        assert_eq!(
+            execution_keys(&tx, &meta)
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            keys.iter()
+                .map(|k| k.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        );
+        meta["loadedAddresses"]["writable"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(execution_keys(&tx, &meta).is_err());
+        assert!(execution_keys(&tx, &Value::Null).is_err());
+    }
 }

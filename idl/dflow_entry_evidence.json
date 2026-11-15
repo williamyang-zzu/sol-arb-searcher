@@ -1,0 +1,69 @@
+{
+  "format_version": 1,
+  "official_idl": false,
+  "program": "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH",
+  "source": "Current on-chain Anchor IDL and fixed deployed SBF; evidence of a conservative unsupported amount boundary, NOT an enabled prediction profile.",
+  "idl_account": "Cp2dCjxCWdktak2JiSrh87X6sz31EnDVKoTGtsHJvhYq",
+  "idl_captured_context_slot": 469576662,
+  "controlled_programs": [
+    {
+      "program": "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH",
+      "deployment_slot": 469017374,
+      "code_sha256": "5636b105fe4a56336f29ccc7b9e9855f895d886160005fcf7cd7426a77e1f76c"
+    },
+    {
+      "program": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+      "deployment_slot": 458921517,
+      "code_sha256": "6a7ad34596d83b4c435b32f458a56e718e9f82eb4ad38e4316616d15d24d8ff7"
+    },
+    {
+      "program": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+      "deployment_slot": 423977638,
+      "code_sha256": "d296c6771cec945601027613ca637c1be6721044c5859009d41c453477844c1f"
+    },
+    {
+      "program": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+      "deployment_slot": 457152296,
+      "code_sha256": "c422b22f3eefe86dd55878a4f505b9c68c26e241dc96af1573ca032b24b8ee3f"
+    },
+    {
+      "program": "BiSoNHVpsVZW2F7rx2eQ59yQwKxzU5NvBcmKshCSUypi",
+      "deployment_slot": 464563291,
+      "code_sha256": "7eab5123b4424b89d88b8914bc48e9288f494c4cc3ff4757c2da466f5949d668"
+    },
+    {
+      "program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
+      "deployment_slot": 456132171,
+      "code_sha256": "4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e"
+    },
+    {
+      "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      "deployment_slot": 419472000,
+      "code_sha256": "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697"
+    },
+    {
+      "program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "deployment_slot": 460497271,
+      "code_sha256": "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d"
+    },
+    {
+      "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+      "deployment_slot": null,
+      "code_sha256": "6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d"
+    }
+  ],
+  "original_signature": "2KGb4euLV6hi6jqnyQdAwkD38nKn3byHxb8pRft3arwJ8TicqL6tG2SJ4DUZGAUYzWaLn1dkEXtTwYVWgt5vmGXo",
+  "original_slot": 469570374,
+  "scope": "182-byte Swap with8actions and82account references; current Action82 PumpFunAmmBuyV2/non-cashback. Stated WSOL budget is NOT proved actual input. Eight fixed-bank balance/flag controls and5ample-balance isolated components. Original full current-bank message fails upstream before selected Pump, not a historical replay pass.",
+  "admission": "Always Unknown: route-balance-dependent-input. No early-allowlist entry. No trader-account hydration or event RPC.",
+  "fixtures": [
+    {
+      "path": "crates/protocol-adapters/fixtures/dflow-original.json",
+      "sha256": "fe84a2304210282fae11ccd8228cbf4234b4cc4bbc9a5f62079d02abc01716e1"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/dflow-balance-controlled.json",
+      "sha256": "171b3758cc893fc1ccba615b7f22a4a0f18f7f437c707bf8c1c83fd4c33a56c5"
+    }
+  ]
+}

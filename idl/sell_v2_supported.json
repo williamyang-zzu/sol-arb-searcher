@@ -1,0 +1,87 @@
+{
+  "format_version": 1,
+  "official_idl": false,
+  "evidence_kind": "fixed-deployment-supported-profile",
+  "profiles": [
+    "pump-sell-v2",
+    "jupiter-pump-fee-sell"
+  ],
+  "schema": {
+    "pump": "official sell_v2:17 accounts,24 bytes; input unchanged; existing state/extension subset only",
+    "jupiter": "route_v2,31 accounts,40 bytes,one PumpSwapSellV4(close_volume=false),full weight10000,input0/output1,positive slippage fee0,platform output fee1..9999bps",
+    "fee_account": {
+      "address": "6Wzuv7vLc6Vq8HJcHwwSCE9SKcdJiuoJmJm3EMFkWERN",
+      "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      "mint": "So11111111111111111111111111111111111111112",
+      "scope": "Exact known WSOL destination only; arbitrary fee accounts/assets unsupported. Fee transfer follows Pump and equals floor(Pump quote*fee_bps/10000); never subtract from input."
+    }
+  },
+  "controlled_programs": [
+    {
+      "code_sha256": "aab7dc4985e5bee9afe431b60fa71e411b9624d2898062ef49e5f19cb336b3d6",
+      "deployment_slot": 468023491,
+      "program": "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+    },
+    {
+      "code_sha256": "6a7ad34596d83b4c435b32f458a56e718e9f82eb4ad38e4316616d15d24d8ff7",
+      "deployment_slot": 458921517,
+      "program": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+    },
+    {
+      "code_sha256": "4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e",
+      "deployment_slot": 456132171,
+      "program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+    },
+    {
+      "code_sha256": "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
+      "deployment_slot": 419472000,
+      "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "code_sha256": "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d",
+      "deployment_slot": 460497271,
+      "program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "code_sha256": "6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d",
+      "deployment_slot": null,
+      "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    },
+    {
+      "code_sha256": "bea263b3e3fd994bea1eccd1ee74e5f5f3e9909cdc2a2f09cff00990f6118552",
+      "deployment_slot": 425699477,
+      "program": "Stbot61LkCD5HE4p1TDtYRt9bzkjX81pKrshZz4Awny"
+    },
+    {
+      "code_sha256": "d296c6771cec945601027613ca637c1be6721044c5859009d41c453477844c1f",
+      "deployment_slot": 423977638,
+      "program": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+    }
+  ],
+  "controlled_evidence": "Fixed deployed SBF, atomic current banks, unchanged executed decoder. Nine whole-transaction successful cases with explicit in-memory payer/token funding. One original unchanged message; other controlled variants change only declared input/minimum and stated output fee. Two original minimum failures excluded and retained in run svm-results. Not historical pre-Entry state or historical ALT/cache readiness.",
+  "original_targets": [
+    {
+      "signature": "2TJxfCQV3XiKUvcpSL6BDmmuTXymV4KsLaqmRynf9Xq9xBxM1uf1BUD5WUZG2LTBhQydVd12WSJ1kAZxxrHfMDvP",
+      "slot": 469348533
+    },
+    {
+      "signature": "3vT3AimxFiyy2iinEfecN3kfJFHvTVR4wgWQyqvCJoz1bTEE33dRYB96xdc9aWEVw97ky2aNs7ycSnz52HCpYbYN",
+      "slot": 469348741
+    },
+    {
+      "signature": "fqFQ3CrcPwY5fAcktQ1mwSrsyzt9nFo5ZbpCmEBbP8xva9KYNLzXNt8iNgqAff8577UEozJA6oW3t8Vjq3Ygxqf",
+      "slot": 469352301
+    }
+  ],
+  "fixtures": [
+    {
+      "path": "crates/protocol-adapters/fixtures/sell-v2-originals.json",
+      "sha256": "ed0bedc26913987a6385a18f7251575897fe0733659fb5a0abed07b573f1648b"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/sell-v2-controlled.json",
+      "sha256": "84177c25c93bd9b52a8515d00e5c31422cf103367afe8d61bb1e09ef067c40ba"
+    }
+  ],
+  "rollout": "Independent default-off early permissions; fresh supported local cohort, unchanged impact/material admission and real Shadow/client gates still required. No fund-operation permission."
+}

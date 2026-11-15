@@ -248,9 +248,12 @@ pub fn extract_detailed(
         keys.get(usize::from(ix.program_id_index))
             .is_some_and(|program| {
                 router::compat::is_wrapper(*program)
+                    || router::compat::is_isolation_wrapper(*program)
+                    || (*program == pump::program_id() && router::compat::is_sell_v2(&ix.data))
                     || (*program == router::program_id()
                         && ((ix.accounts.len() == 30 && ix.data.len() == 40)
-                            || router::compat::is_supported_split_plan(&ix.data)))
+                            || router::compat::is_supported_split_plan(&ix.data)
+                            || router::compat::is_fee_sell_plan(&ix.data)))
             })
     });
     if !compatible {
@@ -293,6 +296,7 @@ pub fn extract_detailed(
         })
         .collect::<Result<Vec<_>, router::compat::Reject>>()?;
     let result = router::compat::decode(&instructions)?;
+    validate_new_profile_signer(transaction, &result)?;
     let dependencies = result.intent.prediction_dependencies();
     if result.intent.router_profile()
         == Some(arb_protocol_adapters::large_trade::RouterProfile::StbotPumpSell)
@@ -328,6 +332,51 @@ pub fn extract_detailed(
         u32::try_from(result.instruction_index).map_err(|_| router::compat::Reject::Envelope)?,
         result.intent,
     ))
+}
+
+fn validate_new_profile_signer(
+    transaction: &impl TransactionView,
+    result: &router::compat::Attributed,
+) -> Result<(), ExtractionFailure> {
+    use arb_protocol_adapters::large_trade::RouterProfile;
+    let profile = result.intent.router_profile();
+    if matches!(
+        profile,
+        Some(
+            RouterProfile::PumpSellV2
+                | RouterProfile::JupiterPumpFeeSell
+                | RouterProfile::PumpIsolatedBuy
+                | RouterProfile::OkxPumpSplitSell
+        )
+    ) {
+        let position = usize::from(!matches!(
+            profile,
+            Some(RouterProfile::JupiterPumpFeeSell | RouterProfile::OkxPumpSplitSell)
+        ));
+        let user = transaction
+            .instructions()
+            .get(result.instruction_index)
+            .and_then(|ix| ix.accounts.get(position))
+            .copied()
+            .ok_or(router::compat::Reject::Accounts)?;
+        if usize::from(user) >= transaction.signatures().len()
+            || !transaction.writable(usize::from(user))
+        {
+            return Err(router::compat::Reject::Envelope.into());
+        }
+    }
+    if profile == Some(RouterProfile::OkxPumpSplitSell) {
+        let ix = &transaction.instructions()[result.instruction_index];
+        // Shared mints are passed through all sibling CPIs. This profile models
+        // transfers only, never mint mutations or a token transfer hook.
+        if [3, 4, 24, 25, 41, 42, 60, 61, 79, 80, 97, 98]
+            .iter()
+            .any(|i| transaction.writable(usize::from(ix.accounts[*i])))
+        {
+            return Err(router::compat::Reject::Envelope.into());
+        }
+    }
+    Ok(())
 }
 
 fn extract_existing(

@@ -610,6 +610,179 @@ async fn stbot_sell_prior_cohort_is_local_and_default_permission_stays_closed() 
     }
 }
 
+#[tokio::test]
+async fn sell_v2_profiles_keep_prior_cohort_permission_ingress_and_zero_event_rpc() {
+    use arb_protocol_adapters::large_trade::RouterProfile;
+    for profile in [RouterProfile::PumpSellV2, RouterProfile::JupiterPumpFeeSell] {
+        for allowed in [false, true] {
+            history_prediction_profile(true, false, Some((profile, allowed))).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn isolated_buy_keeps_prior_cohort_and_independent_permission() {
+    for allowed in [false, true] {
+        history_prediction_profile(
+            true,
+            false,
+            Some((
+                arb_protocol_adapters::large_trade::RouterProfile::PumpIsolatedBuy,
+                allowed,
+            )),
+        )
+        .await;
+    }
+}
+
+fn isolated_buy_pricing_transaction(direct: &VersionedTransaction) -> VersionedTransaction {
+    use solana_instruction::{AccountMeta, Instruction};
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/isolated-buy-original.json"
+    ))
+    .unwrap();
+    let row = &fixture["rows"][0];
+    let main = &row["instructions"][4];
+    let keys = transaction::resolve_keys(direct, 100, &[]).unwrap();
+    let source: Vec<_> = direct.message.instructions()[0]
+        .accounts
+        .iter()
+        .map(|i| keys[usize::from(*i)])
+        .collect();
+    let mut replacements = std::collections::BTreeMap::new();
+    for (from, to) in [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (4, 4),
+        (5, 5),
+        (6, 6),
+        (7, 7),
+        (8, 8),
+        (11, 11),
+        (12, 12),
+        (21, 19),
+        (22, 20),
+    ] {
+        replacements.insert(
+            main["accounts"][from]
+                .as_str()
+                .unwrap()
+                .parse::<Address>()
+                .unwrap(),
+            source[to],
+        );
+    }
+    let payer = Pubkey::new_from_array(source[1].to_bytes());
+    let instructions: Vec<_> = (2..=5)
+        .map(|index| {
+            let ix = &row["instructions"][index];
+            let mut data: Vec<_> = ix["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| u8::try_from(b.as_u64().unwrap()).unwrap())
+                .collect();
+            if index == 4 {
+                data[8..16].copy_from_slice(&100_000_000_u64.to_le_bytes());
+                data[16..24].copy_from_slice(&1_u64.to_le_bytes());
+            }
+            Instruction {
+                program_id: ix["program"].as_str().unwrap().parse().unwrap(),
+                accounts: ix["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let old = a.as_str().unwrap().parse::<Address>().unwrap();
+                        let key = Pubkey::new_from_array(
+                            replacements.get(&old).unwrap_or(&old).to_bytes(),
+                        );
+                        if ix["writable"][i] == true {
+                            AccountMeta::new(key, key == payer)
+                        } else {
+                            AccountMeta::new_readonly(key, key == payer)
+                        }
+                    })
+                    .collect(),
+                data,
+            }
+        })
+        .collect();
+    VersionedTransaction {
+        signatures: direct.signatures.clone(),
+        message: VersionedMessage::Legacy(Message::new(&instructions, Some(&payer))),
+    }
+}
+
+fn sell_v2_pricing_transaction(direct: &VersionedTransaction, fee: bool) -> VersionedTransaction {
+    use solana_instruction::{AccountMeta, Instruction};
+    let keys = transaction::resolve_keys(direct, 100, &[]).unwrap();
+    let source: Vec<_> = direct.message.instructions()[0]
+        .accounts
+        .iter()
+        .map(|i| keys[usize::from(*i)])
+        .collect();
+    let program = Pubkey::new_from_array(pump::program_id().to_bytes());
+    let payer = Pubkey::new_from_array(source[1].to_bytes());
+    let volume =
+        Pubkey::find_program_address(&[b"user_volume_accumulator", payer.as_ref()], &program).0;
+    let event = Pubkey::find_program_address(&[b"__event_authority"], &program).0;
+    let mut compact = source[..9].to_vec();
+    compact.extend([
+        source[11],
+        source[12],
+        "11111111111111111111111111111111".parse().unwrap(),
+        Address::new(volume.to_bytes()),
+        source[19],
+        Address::new([199; 32]),
+        Address::new(event.to_bytes()),
+        pump::program_id(),
+    ]);
+    let (program_id, accounts, data) = if fee {
+        let jup = arb_protocol_adapters::router::program_id();
+        let mut a = vec![jup; 31];
+        a[..7].copy_from_slice(&[
+            source[1], source[5], source[6], source[3], source[4], source[11], source[12],
+        ]);
+        a[8] = "D8cy77BBepLMngZx6ZukaTff5hCt1HrWyKk3Hnd9oitf"
+            .parse()
+            .unwrap();
+        a[10] = "6Wzuv7vLc6Vq8HJcHwwSCE9SKcdJiuoJmJm3EMFkWERN"
+            .parse()
+            .unwrap();
+        a[11] = pump::program_id();
+        a[12..29].copy_from_slice(&compact);
+        a[29] = source[1];
+        let mut d = vec![187, 100, 250, 204, 49, 196, 175, 20];
+        d.extend(100_000_000_u64.to_le_bytes());
+        d.extend(1_u64.to_le_bytes());
+        d.extend(100_u16.to_le_bytes());
+        d.extend(85_u16.to_le_bytes());
+        d.extend([0, 0, 1, 0, 0, 0, 194, 0, 16, 39, 0, 1]);
+        (Pubkey::new_from_array(jup.to_bytes()), a, d)
+    } else {
+        let mut d = vec![93, 246, 130, 60, 231, 233, 64, 178];
+        d.extend(100_000_000_u64.to_le_bytes());
+        d.extend(1_u64.to_le_bytes());
+        (program, compact, d)
+    };
+    let ix = Instruction {
+        program_id,
+        accounts: accounts
+            .into_iter()
+            .map(|k| AccountMeta::new(Pubkey::new_from_array(k.to_bytes()), k == source[1]))
+            .collect(),
+        data,
+    };
+    VersionedTransaction {
+        signatures: direct.signatures.clone(),
+        message: VersionedMessage::Legacy(Message::new(&[ix], Some(&payer))),
+    }
+}
+
 // Generated input/cohort fixture, not a replay of the historical trading state.
 #[allow(clippy::too_many_lines)] // Keep both original role maps and coherent generated message together.
 fn split_prep_pricing_transaction(
@@ -887,6 +1060,20 @@ async fn history_prediction_profile(
                     == arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpSplitBuy,
             )
         } else if new_profile.unwrap().0
+            == arb_protocol_adapters::large_trade::RouterProfile::PumpIsolatedBuy
+        {
+            isolated_buy_pricing_transaction(&tx)
+        } else if matches!(
+            new_profile.unwrap().0,
+            arb_protocol_adapters::large_trade::RouterProfile::PumpSellV2
+                | arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpFeeSell
+        ) {
+            sell_v2_pricing_transaction(
+                &tx,
+                new_profile.unwrap().0
+                    == arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpFeeSell,
+            )
+        } else if new_profile.unwrap().0
             == arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpBuy
         {
             axiom_buy_pricing_transaction(&tx)
@@ -958,6 +1145,9 @@ async fn history_prediction_profile(
                 arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpBuy
                     | arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpSplitBuy
                     | arb_protocol_adapters::large_trade::RouterProfile::StbotPumpSell
+                    | arb_protocol_adapters::large_trade::RouterProfile::PumpSellV2
+                    | arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpFeeSell
+                    | arb_protocol_adapters::large_trade::RouterProfile::PumpIsolatedBuy
             )
         });
     let config = ShredConfig {

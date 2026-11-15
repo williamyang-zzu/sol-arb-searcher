@@ -1,8 +1,15 @@
 //! Fixed-deployment, single-Swap input profiles. See protocol-versions.lock.
 //! Execution metadata is evidence for fixtures, never an input to this decoder.
+mod dflow;
+mod isolated_buy;
+mod okx;
+mod sell_v2;
 mod split_prep;
 #[cfg(test)]
 mod tests;
+pub use dflow::PROGRAM as DFLOW;
+pub use okx::PROGRAM as OKX;
+pub use sell_v2::{is_fee_sell_plan, is_sell_v2};
 pub use split_prep::is_supported_split_plan;
 pub const STBOT: &str = "Stbot61LkCD5HE4p1TDtYRt9bzkjX81pKrshZz4Awny";
 use super::plan;
@@ -29,6 +36,7 @@ pub enum Reject {
     Envelope,
     Fee,
     UnsupportedProtocol,
+    BalanceDependentInput,
 }
 impl Reject {
     #[must_use]
@@ -39,6 +47,7 @@ impl Reject {
             Self::Envelope => "route-envelope-unsupported",
             Self::Fee => "route-fee-unsupported",
             Self::UnsupportedProtocol => "route-protocol-unsupported",
+            Self::BalanceDependentInput => "route-balance-dependent-input",
         }
     }
 }
@@ -57,20 +66,52 @@ pub struct Attributed {
 
 #[must_use]
 pub fn is_wrapper(program: Address) -> bool {
-    static IDS: std::sync::OnceLock<[Address; 3]> = std::sync::OnceLock::new();
-    IDS.get_or_init(|| [address(PUMP_APP), address(AXIOM), address(STBOT)])
-        .contains(&program)
+    static IDS: std::sync::OnceLock<[Address; 5]> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        [
+            address(PUMP_APP),
+            address(AXIOM),
+            address(STBOT),
+            address(OKX),
+            address(DFLOW),
+        ]
+    })
+    .contains(&program)
+}
+
+#[must_use]
+pub fn is_isolation_wrapper(program: Address) -> bool {
+    program == address(isolated_buy::RAYDIUM)
 }
 
 /// Interpret only the pinned complete profiles; unknown combinations fail closed.
 /// # Errors
 /// Unknown opcodes, multiple swaps, account mismatches and unmodelled fees reject.
+#[allow(clippy::too_many_lines)] // Keep old dispatch unchanged; new branches delegate to isolated adapters.
 pub fn decode(instructions: &[Instruction<'_>]) -> Result<Attributed, Reject> {
     if instructions.is_empty() || instructions.len() > 64 {
         return Err(Reject::Envelope);
     }
+    if instructions.iter().any(|ix| ix.program == address(DFLOW)) {
+        return dflow::decode(instructions);
+    }
+    if instructions.iter().any(|ix| ix.program == address(OKX)) {
+        return okx::decode(instructions);
+    }
     if instructions.iter().any(|ix| ix.program == address(STBOT)) {
         return split_prep::stbot(instructions);
+    }
+    if instructions
+        .iter()
+        .any(|ix| ix.program == address(isolated_buy::RAYDIUM))
+    {
+        return isolated_buy::decode(instructions);
+    }
+    if instructions
+        .iter()
+        .any(|ix| ix.program == pump::program_id() && is_sell_v2(ix.data))
+    {
+        return sell_v2::direct_envelope(instructions);
     }
     let wrappers = instructions
         .iter()
@@ -89,7 +130,9 @@ pub fn decode(instructions: &[Instruction<'_>]) -> Result<Attributed, Reject> {
         return Ok(Attributed {
             instruction_index: *index,
             consumed: vec![*index],
-            intent: if is_supported_split_plan(ix.data) {
+            intent: if is_fee_sell_plan(ix.data) {
+                sell_v2::jupiter(&ix.accounts, ix.data)?
+            } else if is_supported_split_plan(ix.data) {
                 split_prep::jupiter_pump_leg(&ix.accounts, ix.data)?
             } else {
                 compact_jupiter(&ix.accounts, ix.data)?

@@ -1,0 +1,68 @@
+{
+  "format_version": 1,
+  "official_idl": false,
+  "profiles": [
+    "pump-isolated-buy"
+  ],
+  "evidence_kind": "bounded-independent-outer-component",
+  "programs": [
+    {
+      "code_sha256": "aab7dc4985e5bee9afe431b60fa71e411b9624d2898062ef49e5f19cb336b3d6",
+      "deployment_slot": 468023491,
+      "program": "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+    },
+    {
+      "code_sha256": "6a7ad34596d83b4c435b32f458a56e718e9f82eb4ad38e4316616d15d24d8ff7",
+      "deployment_slot": 458921517,
+      "program": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+    },
+    {
+      "code_sha256": "4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e",
+      "deployment_slot": 456132171,
+      "program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+    },
+    {
+      "code_sha256": "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
+      "deployment_slot": 419472000,
+      "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "code_sha256": "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d",
+      "deployment_slot": 460497271,
+      "program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "code_sha256": "6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d",
+      "deployment_slot": null,
+      "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    },
+    {
+      "code_sha256": "bea263b3e3fd994bea1eccd1ee74e5f5f3e9909cdc2a2f09cff00990f6118552",
+      "deployment_slot": 425699477,
+      "program": "Stbot61LkCD5HE4p1TDtYRt9bzkjX81pKrshZz4Awny"
+    },
+    {
+      "code_sha256": "d296c6771cec945601027613ca637c1be6721044c5859009d41c453477844c1f",
+      "deployment_slot": 423977638,
+      "program": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+    }
+  ],
+  "schema": "Adjacent RaydiumAMMv4(18 accounts/opcode9/17bytes),DLMM(20accounts/28bytes/no remaining slices),Pump exact-quote buy(26accounts/25bytes/volume=true),DLMM(19accounts/same opcode28bytes). Only explicit selected Pump input/minimum used. Other outer instructions must not write any complete selected pricing dependency, including globally writable aliases.",
+  "scope": "No Raydium/DLMM quotes or arbitrary CPI/swap enumeration. No sibling impact, combined profit or whole transaction success. Unknown auxiliary program/shape, missing state or selected dependency interference is rejected.",
+  "controlled_evidence": "Three fixed-Pump-deployment same-current-bank COMPONENT successes with local WSOL input funding, original whole v1 envelope retained for extraction; one selected instruction unchanged. Every amount/reserve matches unchanged executed decoder. Entire multi-Swap message was NOT locally executed. Pricing isolation checked independently against full original message.",
+  "fixtures": [
+    {
+      "path": "crates/protocol-adapters/fixtures/isolated-buy-original.json",
+      "sha256": "589ac7e654a947ec985971ae057e79b55079a68f97f0f6fa1677da271e6c797c"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/isolated-buy-controlled.json",
+      "sha256": "4683da907882e8be6b7e269f0625353a51ca93018379eec567b461e8abcd63ba"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/dynamic-route-unsupported.json",
+      "sha256": "2c3b8ba9ce60c8aa4eeb46ca67db825608e01d31990355dc7a02ed2050304ea4"
+    }
+  ],
+  "rollout": "Default-off pump-isolated-buy, fresh local prior-slot cohort and inherited material checks required; real Shadow/Trigger/client gate remains separate. DynamicV2 remains unsupported."
+}

@@ -48,7 +48,26 @@ targets, sign transactions, or broadcast.
 
 ## Verification
 
+ADR-101 adds only official sell_v2, the evidenced Jupiter output-fee sell and an
+explicit isolated outer Pump buy. Keep the old decoder first, default-off profile
+permissions, exact same-bank SBF fixtures and complete pricing-write isolation.
+DynamicV2 predecessor output is not the declared Pump input; keep it Unknown.
+Component evidence must never be labelled whole-transaction or historical success.
+
+ADR-102 adds only the evidenced OKX SwapTob split-sell Pump component. Pin the
+current on-chain IDL separately from local supported-profile evidence; old public
+source and community decoders are not authorities for the current deployment.
+Validate the entire finite route/account envelope, exact input share/rounding,
+canonical SA and selected CPI roles, and sibling pricing isolation. Do not quote
+the dynamic branch or infer success from a later-reverted transaction's Pump CPI.
+
 Require deterministic Rust fixtures and parity tests for every decoder or quote
 change. Any IDL update must be atomic with `protocol-versions.lock` and its
 fixture review.
 
+
+ADR-103 DFlow evidence establishes balance-clamped PumpBuyV2 input, not an exact
+input adapter. Preserve the explicit Unsupported classification, fixed-SBF
+balance controls and separately pinned current on-chain IDL. The same declared
+budget produces different inputs; no amount/rounding tolerance or historical
+CPI substitution may authorize prediction. Existing math and fallback stay intact.

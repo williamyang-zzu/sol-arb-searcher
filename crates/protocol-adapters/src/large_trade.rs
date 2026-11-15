@@ -29,6 +29,10 @@ pub enum RouterProfile {
     AxiomPumpBuy,
     JupiterPumpSplitBuy,
     StbotPumpSell,
+    PumpSellV2,
+    JupiterPumpFeeSell,
+    PumpIsolatedBuy,
+    OkxPumpSplitSell,
 }
 
 impl RouterProfile {
@@ -41,6 +45,10 @@ impl RouterProfile {
             Self::AxiomPumpBuy => "axiom-pump-buy",
             Self::JupiterPumpSplitBuy => "jupiter-pump-split-buy",
             Self::StbotPumpSell => "stbot-pump-sell",
+            Self::PumpSellV2 => "pump-sell-v2",
+            Self::JupiterPumpFeeSell => "jupiter-pump-fee-sell",
+            Self::PumpIsolatedBuy => "pump-isolated-buy",
+            Self::OkxPumpSplitSell => "okx-pump-split-sell",
         }
     }
 
@@ -53,6 +61,10 @@ impl RouterProfile {
             "axiom-pump-buy" => Some(Self::AxiomPumpBuy),
             "jupiter-pump-split-buy" => Some(Self::JupiterPumpSplitBuy),
             "stbot-pump-sell" => Some(Self::StbotPumpSell),
+            "pump-sell-v2" => Some(Self::PumpSellV2),
+            "jupiter-pump-fee-sell" => Some(Self::JupiterPumpFeeSell),
+            "pump-isolated-buy" => Some(Self::PumpIsolatedBuy),
+            "okx-pump-split-sell" => Some(Self::OkxPumpSplitSell),
             _ => None,
         }
     }
@@ -213,6 +225,7 @@ impl TargetIntent {
                         RouterProfile::JupiterPumpV2
                             | RouterProfile::AxiomPumpBuy
                             | RouterProfile::JupiterPumpSplitBuy
+                            | RouterProfile::PumpIsolatedBuy
                     )
                 ) {
                     crate::router::compat::normalize_buy_quote(prediction, accounts, v.0.amount)

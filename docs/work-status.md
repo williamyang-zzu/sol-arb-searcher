@@ -1,5 +1,157 @@
 # Current work status
 
+## DFlow amount boundary — bounded verification complete; predictive compatibility NOT accepted 2026-11-15
+
+User authorized bounded DFlow compatibility/no-fund verification. Preserve prior
+ADR-101/102 uncommitted work; base eb4d2de unchanged. Three MONITOR_RPC_URL reads
+captured original2KGb4eu…5vmGXo (slot469570374), canonical IDL and atomic70-account
+bank at469576662. Current IDL includes actual Action82 PumpFunAmmBuyV2. Eight
+fixed-SBF balance/flag controls prove declared budget can be clamped;5additional
+ample-balance isolated components succeed. Original current-bank whole-message
+run fails upstream15999, not a historical replay pass. Old exact-quote projection
+also differs in base-output rounding; existing arithmetic unchanged.
+
+Deliver finite envelope recognition + route-balance-dependent-input, NOT an
+accurate DFlow prediction adapter. No early permission or new env variable,
+trader hydration, event RPC, wire/ABI/Program/Executor/Monitor change. Exact-input
+proof and BuyV2 projection remain unaccepted; DFlow Trigger/client gate OPEN.
+Three new adapter+3wire/evidence tests pass; workspace620pass/0fail/3external
+Surfpool ignored; strict all-target Clippy/fmt/diff and3Release+examples pass,
+Rust/Cargo1.89.0,locked/offline. No install/dependency update/commit/push.
+
+Monitor+Searcher-only Shadow completed03:43:03.785368–03:53:03.788220UTC,600s
+AFTER stable readiness; applications stopped by03:53:04.190024,manual proxy left.
+Native no-fund config,empty early permissions,unchanged policy; actual.env,
+wallet and journal untouched. Sampled26382batches/864933transactions/92349intents;
+519unknown state/7unsupported impact/254nonmaterial/0material estimates.
+255ordinary counterpart matches,not material or DFlow samples;163equal nominal
+quotes/92different, latter not individually attributed. No new qualifying DFlow
+sample or client simulation.133effective intent rejects/1prewarm disconnect,
+recovered; no observed429/frame/raw-Entry warning,not zero-loss proof.
+Source-ready throughout,READY2–59;sampled eventRPCfallback0,background933reads/
+78minimum-slot failures,0rate-limit. Diagnostic contention34818/export drops0.
+Sources/binaries/deployment headers/SQLite fences pass. Resources overlap some
+offline testing and are not an isolated benchmark. No sending/create/close.
+Evidence: `/root/mev/arb-runtime/runs/shred-dflow-compat-20261115T033611Z-fd9856`.
+Next: separately review intermediate-input proof/complete dependencies before
+predictive support; keep this original branch Unknown/executed fallback.
+[DFlow detailed evidence and limits](dflow-shred-compat-2026-11-15.md), ADR-103.
+
+## OKX attributed Pump split sell — implemented; bounded verification complete, new-profile gate OPEN 2026-11-15
+
+User authorized bounded OKX adapter, offline fixed-deployment comparison and
+read-only Shadow/no-send validation; no sending/account operations or Program
+change. Preserve prior uncommitted ADR-101 work. Base remains eb4d2de27a1a9efad16f3a96b1baff42825d7f18.
+Current on-chain OKX IDL exists and is captured separately from the old public
+source which declares another Program address. Three read-only MONITOR_RPC_URL
+calls captured original target, discovery/IDL and atomic current73-account bank
+at469561296. Local original+4counterfactual whole-message runs reach Pump but
+subsequently revert at another DLMM branch with6036; they are NOT whole-route
+success. All5successful Pump components match unchanged prediction/executed decoder in
+full amounts/reserve deltas; all5whole messages still fail later (not passed).
+4adapter+4integration tests and full workspace614pass/3externalignored; strict
+all-target Clippy/fmt and3Release bins pass. Initial sandbox2loopback permission
+failures pass unchanged on host. Shadow02:40:37–02:50:37UTC completed600effective
+seconds with source/fixed-deployment/SQLite fences true,425positive observations
+(421successful counterparts/4known failed), no recorded OKX sample,147intent
+queue rejects and no observed429/frame/reconnect/raw-entry warning. Effective
+READY11–53,eventRPCfallback0sampled; background1026reads/97minimum-slot failures.
+No real send/account operation. Early simulate-only02:53:23–03:03:23UTC completed600effective seconds:
+247Material Events,7Triggers (6executed/1predicted),6certificate-missing wallet
+skips,1executed-fallback Burst/49builds/49NoProfitableDirection simulations,
+0real broadcasts/create/close. The lone predicted target is previously supported/
+direct and ultimately failed,classified via1public getTransaction,not account
+or wallet queries. No recorded new OKX sample or completed new-profile chain.
+246positive observations/242successful counterpart/4known failed targets;
+159intent rejects/25733diagnostic contention misses,no observed429/frame/
+reconnect/raw-entry warning. Source-ready throughout,READY14–52,wallet51–55;
+eventRPCfallback0sampled,background1058reads/84failures (80minimum-slot,0rate-limit),
+wallet query errors0. Historical journal costs are not current spending; no journal
+or receipt inspection. Sources/binaries/deployment headers/SQLite pass. Owned
+apps stopped by03:03:23.716344UTC,manual proxy retained. Actual.env untouched;
+new profile default-off,no account operations,real send,commit or push.
+New-profile real parity/Trigger/client gates remain OPEN. See
+[OKX evidence and limits](okx-shred-compat-2026-11-15.md).
+
+## Five-fallback Shred compatibility — implemented; bounded verification complete, client gate OPEN 2026-11-14
+
+Base `eb4d2de27a1a9efad16f3a96b1baff42825d7f18`; staged input-adapter work only.
+Four original messages (Bursts1/2/4/6) now extract direct Pump sell_v2, the
+evidenced Jupiter single-hop output-fee sell, or an isolated explicit Pump buy.
+Three independent default-off profiles;
+Yellowstone/impact math/Trigger/Executor/Program unchanged. No event RPC added.
+The official instruction-v2 schema is pinned separately, not substituted for
+the existing pool-state/Executor schema. Offline evidence/regressions and bounded
+real observations are complete below;new-profile live activation is not certified.
+
+Three current atomic banks and fixed deployed SBF were captured read-only.
+11offline execution cases:9successful controlled cases match the unchanged
+executed decoder exactly in full Pump amounts/reserve deltas;2original messages
+fail their original minimum in the current bank and are excluded, not passed.
+One original message succeeds unchanged. Current banks plus explicit local
+payer/token funding are not historical pre-Entry state or ALT readiness proof.
+Jupiter output fee is measured after Swap with exact1/85/9999bps floor rounding.
+Burst4's explicit Pump leg has3same-bank successful component executions, all
+numerically exact; entire multi-Swap execution remains Unknown. Full original
+message isolation, signer and globally writable dependency-alias negatives pass.
+Burst5 DynamicV2 output feeds the Pump input and cannot be inferred from outer
+input; original-message rejection is retained. No claim that all5fallbacks are
+repaired or that historical targets would have predictively triggered.
+
+Rust/Cargo1.89.0:workspace605pass/0fail/3external Surfpool ignored;fmt,strict
+workspace/all-target Clippy and three explicit Release targets pass. Final
+conservative guard rechecks:62adapter+26Entry/loopback+7fixed-bank/wire tests pass,
+plus1forensic v0 loaded-address test. Full605workspace run predates the final
+additional v0 wire test;the7test recheck and strict all-target Clippy cover it.
+The existing Monitor4000attempt pressure test passes in193.70s;no Monitor fix.
+Monitor+Searcher-only Shadow completed15:44:09.888576–15:54:09.891578UTC,600.0s
+after60s stable Synced/source/local-history readiness;apps stopped normally,
+new early permissions empty. Sampled35363batches/1216124transactions,
+exact-window2834ordinary+material positive observations,2777successful matches/
+57known failed;25material estimates across all inputs,not new-profile admission.
+New-profile captured effective matches3sell_v2+7output-fee sells;none material.
+13distinct original targets+1v0 forensic re-read establish exact pool/side/input
+for12successful samples (8identical quotes,4changed pricing prestates);1known
+failed target. All12original cohorts reproduce recorded quotes. No isolated-buy
+live sample;post-execution loaded addresses never count as prior ALT proof.
+110intent rejection logs/43216diagnostic contention misses;no observed raw-Entry,
+decode,429,frame or reconnect warning,not zero-loss proof. Per-profile evidence
+budgets truncate later records. Executed-event RPC fallbacks0sampled;
+background1056reads/93failures (87minimum-slot),not event RPC waits. Source-ready
+throughout;READY10–49. Source/binary fence andSQLite check pass.
+
+Independent Early simulate-only round completed16:03:24.199418–16:13:24.204390UTC,
+600.0s after source/history/prewarm readiness60s stable. Only the3new profiles
+enabled in this scoped override,actual.env unchanged. Native parser and startup
+log verify Simulate/no live Smoke,legacy ATA preparer disabled,create/close
+separately false,fund budgets0and empty acknowledgements. 150Material Events,
+16published/received executed-fallback Triggers:13certificate-missing skips,
+1Burst,1same-target context refresh and1same-target activation ignored without
+restart/extension.42builds/42simulation reverts,all NoProfitableDirection,
+0QuoteIncomplete/RPC simulation errors;CU62511–66440,P50/P95 66053. Simulated
+signatures are not broadcast/landed identities. Triggered original signature
+and simulation identity remain in early-summary.json;no own chain index exists.
+The13misses cover2targets;chronological native validation logs report target ATA
+missing before each miss. This uses existing logs,not new wallet/account reads;
+creation was deliberately disabled. READY49–55,wallet RPC errors0,creations/closures0;historical rent/fee counters
+are not this run's spending. 841observations/795successful counterparts/46known
+failed targets,not841major events. No new-profile qualifying full client chain;
+no isolated-buy live sample. 42intent rejection warnings,no observed429/frame/
+reconnect/raw-entry warning. Sources/binaries/SQLite checks pass. All3owned apps
+stopped by16:13:24.606751UTC;manual proxy retained. No threshold reduction,event
+replay,window extension or funded rescue. Previous wallet journal/receipts were
+not inspected by tooling. No real send,account creation/closure,wallet/config inspection,
+dependency update, package install, commit or push. Prior run state is retained.
+Evidence run: `/root/mev/arb-runtime/runs/shred-phase1-compat-20261114T145450Z-be1bed`.
+`verification/offline-verification.json` and copied logs/tools retain exact
+offline evidence; `shadow/` and `early-sim/` retain observations/deadlines/stops.
+Next gate remains a fresh qualifying NEW-profile prediction through local Trigger
+materialization,wallet admission,build and simulation;sample absence is not pass.
+Keep these3early permissions default-off. If the qualifying target lacks account
+readiness,any create/close/spending needs separate authorization. DynamicV2 input
+remains deliberately unsupported rather than assigned a guessed amount.
+[Scope and original samples](shred-fallback-compat-2026-11-14.md),ADR-101.
+
 ## Five-profile20-minute Smoke retry — completed 2026-11-14
 
 Base `7bb8a61b0343657dfa81858265046212b1f963d0`, main, clean at entry;

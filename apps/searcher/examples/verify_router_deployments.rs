@@ -15,6 +15,7 @@ async fn main() {
     }
 }
 
+#[allow(clippy::too_many_lines)] // Keep finite deployment-fence capture and provenance together.
 async fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     ensure!(
@@ -37,6 +38,24 @@ async fn run() -> Result<()> {
         extra["controlled_programs"]
             .as_array()
             .context("split/prep programs")?
+            .iter()
+            .cloned(),
+    );
+    let okx: Value =
+        serde_json::from_str(include_str!("../../../idl/okx_pump_split_supported.json"))?;
+    programs.extend(
+        okx["controlled_programs"]
+            .as_array()
+            .context("OKX controlled programs")?
+            .iter()
+            .cloned(),
+    );
+    let dflow: Value =
+        serde_json::from_str(include_str!("../../../idl/dflow_entry_evidence.json"))?;
+    programs.extend(
+        dflow["controlled_programs"]
+            .as_array()
+            .context("DFlow controlled programs")?
             .iter()
             .cloned(),
     );

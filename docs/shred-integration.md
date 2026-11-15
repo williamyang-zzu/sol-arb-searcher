@@ -1,5 +1,23 @@
 # Optional Entry-derived signals
 
+OKX input extension (ADR-102): independent default-off `okx-pump-split-sell`
+attributes only the Pump sell_v2 component of the evidenced zero-router-fee
+SwapTob split envelope. Current on-chain IDL and fixed-deployment local evidence
+are pinned separately; old public-source layouts are not substituted. Sibling
+pricing isolation and read-only shared mints remain required. No JIT/sibling
+quote or whole-route success claim; later-reverted local messages can establish
+only a successful component comparison. Real Shadow and predicted Trigger/client
+acceptance remain separately recorded in work-status.md.
+
+Current staged input extension (ADR-101):
+[five executed-fallback compatibility](shred-fallback-compat-2026-11-14.md).
+Independent default-off `pump-sell-v2`, `jupiter-pump-fee-sell` and
+`pump-isolated-buy` add only evidenced inputs; the DynamicV2 intermediate-input
+sample remains unsupported. This supersedes the instruction-v2 deferral below
+only for the supported sell_v2 subset, not new pool modes or general CPI.
+Original-message parsing and offline fixed-bank parity do not close real
+Shadow/Trigger/client gates. See work-status for exact acceptance.
+
 Latest narrow input repair: [Jupiter parallel Pump leg / Stbot preparation](split-prep-compat-2026-11-14.md), ADR-100.
 Independent default-off profiles `jupiter-pump-split-buy` and `stbot-pump-sell`
 cover the two original Smoke inputs. The former estimates only an attributed
@@ -579,3 +597,16 @@ fee explanations, and three fresh Axiom original-cohort replays are retained.
 Actual future-state equality is separate. The only material prediction was
 before client subscription; no predicted full-client simulation pass is claimed.
 See [closeout evidence](shred-router-closeout-2026-11-14.md).
+
+
+### DFlow amount boundary (ADR-103, 2026-11-15)
+
+The pinned current DFlow Swap envelope is recognized but intentionally returns
+`route-balance-dependent-input`. Its PumpFunAmmBuyV2 WSOL field is a budget,
+clamped by the available intermediate balance. Fixed-SBF controls establish
+that this cannot be treated as an exact input using only the existing pricing
+cohort. No DFlow early-allowlist name is accepted; existing profiles and executed
+fallback remain unchanged. No new stream, trader-account cache or event RPC.
+Original whole current-bank execution fails before selected Pump; successful
+isolated component controls are not whole-route/historical acceptance.
+Details and remaining gates: [DFlow evidence](dflow-shred-compat-2026-11-15.md).

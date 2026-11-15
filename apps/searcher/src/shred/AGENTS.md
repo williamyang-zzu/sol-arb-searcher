@@ -64,3 +64,18 @@ mode, not permission to send; prediction cannot become an executed observation.
   encoding/I/O or unbounded per-transaction logging. Preserve fixed per-profile
   queue/record/account/byte budgets and loss counters; absent old cohorts cannot
   be reconstructed by substituting a later state.
+- ADR-101 input extensions retain independent default-off permissions and9fixed
+  diagnostic profile slots. Do not bypass whole-message pricing-write guards for
+  an isolated outer Pump leg. Dynamic predecessor output remains Unknown, never
+  the outer gross input; no additional event-time RPC or stream is permitted.
+- ADR-102 adds one default-off OKX split-sell component profile and a tenth fixed
+  diagnostic slot. Use the separately pinned current on-chain IDL, not the old
+  public source's deployment. Only first-stage Pump input is attributed; sibling
+  pools/bins/JIT accounts cannot alias complete pricing dependencies and shared
+  pricing mints must be read-only. Full-route failures stay failures even when
+  a successful Pump CPI supplies numerical component evidence.
+
+- ADR-103 recognizes a pinned DFlow envelope but rejects balance-dependent Pump
+  budgets with route-balance-dependent-input. This is NOT an enabled prediction
+  profile. Never substitute its declared cap or historical CPI for input proof;
+  do not hydrate arbitrary trader accounts or add event RPC to bypass this gate.

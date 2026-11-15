@@ -59,7 +59,7 @@ pub fn router_early_allowlist(
         return Ok(result);
     }
     let value = value.unwrap_or("");
-    if value.len() > 128 {
+    if value.len() > 256 {
         bail!("invalid SEARCHER_SHRED_ROUTER_EARLY_ALLOWLIST");
     }
     if value.trim().is_empty() {
@@ -180,6 +180,12 @@ mod tests {
             assert!(!profiles.contains(&RouterProfile::AxiomPumpBuy));
             assert!(!profiles.contains(&RouterProfile::JupiterPumpSplitBuy));
             assert!(!profiles.contains(&RouterProfile::StbotPumpSell));
+            assert!(!profiles.contains(&RouterProfile::PumpSellV2));
+            assert!(!profiles.contains(&RouterProfile::JupiterPumpFeeSell));
+            assert!(!profiles.contains(&RouterProfile::PumpIsolatedBuy));
+            assert!(!profiles.contains(&RouterProfile::OkxPumpSplitSell));
+            let all = "pump-app-sell,axiom-pump-sell,jupiter-pump-v2,axiom-pump-buy,jupiter-pump-split-buy,stbot-pump-sell,pump-sell-v2,jupiter-pump-fee-sell,pump-isolated-buy,okx-pump-split-sell";
+            assert_eq!(router_early_allowlist(mode, Some(all)).unwrap().len(), 10);
             assert_eq!(
                 router_early_allowlist(mode, Some("jupiter-pump-split-buy,stbot-pump-sell"))
                     .unwrap(),
@@ -197,7 +203,7 @@ mod tests {
                 "Pump-app-sell",
                 "pump-app-sell,",
                 "pump-app-sell,pump-app-sell",
-                &"x".repeat(129),
+                &"x".repeat(257),
             ] {
                 assert!(router_early_allowlist(mode, Some(invalid)).is_err());
                 assert!(

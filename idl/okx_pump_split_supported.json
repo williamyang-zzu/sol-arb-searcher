@@ -1,0 +1,69 @@
+{
+  "format_version": 1,
+  "official_idl": false,
+  "profile": "okx-pump-split-sell",
+  "source": "Fixed current deployed SBF and on-chain Anchor IDL; bounded supported envelope, not an official complete router implementation.",
+  "idl_account": "8wXL8gQduvMr6pmzhJnbUqsnnegJnmnPiZVPzehLjoeT",
+  "idl_captured_context_slot": 469561296,
+  "controlled_programs": [
+    {
+      "program": "proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u",
+      "deployment_slot": 467648565,
+      "code_sha256": "1ca9fb7cbb9f67837af2ebdffddd583bcca5f4b6f80e400c56a5f990a39e609a"
+    },
+    {
+      "program": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+      "deployment_slot": 458921517,
+      "code_sha256": "6a7ad34596d83b4c435b32f458a56e718e9f82eb4ad38e4316616d15d24d8ff7"
+    },
+    {
+      "program": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+      "deployment_slot": 423977638,
+      "code_sha256": "d296c6771cec945601027613ca637c1be6721044c5859009d41c453477844c1f"
+    },
+    {
+      "program": "3TK9D8aoBFYjYZtKCjciPrVrRStsnvo7KmpcJqDavpaU",
+      "deployment_slot": 469507336,
+      "code_sha256": "85b66e65a5f4a8492b17c69172e2376d7239cc0ff6ee04a7e64da1933172fb6e"
+    },
+    {
+      "program": "BiSoNHVpsVZW2F7rx2eQ59yQwKxzU5NvBcmKshCSUypi",
+      "deployment_slot": 464563291,
+      "code_sha256": "7eab5123b4424b89d88b8914bc48e9288f494c4cc3ff4757c2da466f5949d668"
+    },
+    {
+      "program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
+      "deployment_slot": 456132171,
+      "code_sha256": "4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e"
+    },
+    {
+      "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      "deployment_slot": 419472000,
+      "code_sha256": "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697"
+    },
+    {
+      "program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "deployment_slot": 460497271,
+      "code_sha256": "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d"
+    },
+    {
+      "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+      "deployment_slot": null,
+      "code_sha256": "6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d"
+    }
+  ],
+  "schema": "Exactly171bytes SwapTob/116accounts, 5routes: DLMM46,Pump146,DLMM46,DLMM46,Dynamic126; first-stage weights sum10000, indexes1/1/1/2 then0x12. Zero router commission/platform/trim. Auto candidates exactly Kipseli19 and BisonWithSig10. Only Pump floor(amount_in*weight/10000) uses the complete immutable local cohort.",
+  "scope": "Only selected Pump component; source and intermediate WSOL/USDC mints read-only, canonical router SA/event and Pump volume/config/event PDAs; every sibling account isolated from complete pricing cohort. No sibling impact, dynamic quote, whole-route success or arbitrary CPI permission. Missing/unknown data fails closed; no event RPC.",
+  "rollout": "Independent default-off early permission. Shadow and predicted Trigger/client simulation are separate real-provider gates.",
+  "fixtures": [
+    {
+      "path": "crates/protocol-adapters/fixtures/okx-split-original.json",
+      "sha256": "d5582024b8b35e3fe96ca119bfe5d42033b71ca252fa4fccbd544e08fcd7a2f7"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/okx-split-controlled.json",
+      "sha256": "0b7ee305a8cabb7d08b7841a551908efdf16a98736199e1947be491f0d87d22f"
+    }
+  ],
+  "controlled_evidence": "Original whole v1 message plus4unsigned amount/weight variants all reach successful Pump CPI and then fail at a later DLMM6036 in the current atomic bank; whole-route success=false. Five selected-component full amount/reserve matches, local payer/token funding, no committed state. No historical pre-Entry or original ALT claim."
+}
