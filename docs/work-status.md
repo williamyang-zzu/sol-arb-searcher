@@ -1,5 +1,63 @@
 # Current work status
 
+## Nine-profile20-minute exploratory Smoke — completed 2026-11-15
+
+Operator manually launched funded client07:36:57UTC after stable readiness;
+actual1200s window07:37:20.428–07:57:20.428UTC (15:37:20–15:57:20Beijing),
+duration-limit stop. Exact manifest167unique broadcasts/all167ACK/all167reverted:
+149NoProfitableDirection,18QuoteIncomplete,0success/expiry/unknown. Terminal,
+detail,financial and block-index records complete; fees852535lamports,paid tip0,
+net−852535lamports for arbitrage ONLY. ATA rent/maintenance costs remain Unknown.
+168Material Events,12published/11received Triggers,5Bursts/3Tokens; all sources
+executed Yellowstone fallback.1pending eviction;2wallet certificate misses,
+2same-target context refreshes,2same-target activations without restart account
+for remaining non-Bursts.30context-refresh tick skips,0Sender-capacity markers.
+Five detect-to-first-submit latencies217/30/200/43/396ms;first ACK deltas0/0/1/1/1ms
+at integer-ms resolution,not exact landing times. Full original/first signatures,
+slots/indexes and traces retained in the detailed report.
+
+Entry same-signature traces:4no-supported-target-program,1route-account-layout
+for the activated originals.887positive estimates reconcile to880successful
+counterparts/7known target failures; movement823exact,nominal quotes408exact.
+Differences not individually attributed; no all-parity pass.1material prediction
+with prior-slot cohort reaches local route check but all Meteora windows empty;
+no predicted Trigger or Burst. Thus predicted-source full-chain gate still OPEN.
+Receive lead P50/P95118.631/220.174ms,estimate-ready116.953/219.265ms.
+306intent-rejection warnings; no observed raw-full/429/frame/disconnect warning,
+not zero-loss proof. Diagnostic contention65228. Source ready240/240samples,
+pool READY41–63,eventRPCfallback0sampled; background1392reads/143minimum-slot
+failures,0rate-limit. Client lifecycle diagnostics20creates/15closes (incl.startup),
+query errors0.5wallet READY0samples07:42:42–07:44:57UTC,positive52at07:45:27UTC;
+coincides with maintenance,root cause not established. Do not weaken expiry.
+
+User authorized9profiles and existing fund bounds:1200s/30000broadcasts,
+Burst1s/50attempts/20ms,activation1000ms,best-direction/dynamic0.005–0.25WSOL,
+CU350000/price300micro-lamports,tip5000lamports,official AMS HTTP SWQoS-only;
+60NEW ATA attempts,catalog80/create+guarded-close/idle300s,rent0.2SOL,
+rolling24h100creations,cumulative maintenance0.2SOL. DFlow remains unsupported.
+Base218f803 plus known uncommitted OKX evidence/lock/test renewal. Preflight
+caught Kipseli deployment469507336->469615968;user chose recheck before9profiles.
+Atomic bank469645117:5exact selected Pump comparisons,all whole messages fail
+later and never invoke Kipseli. Same-bank old/new image controls have identical
+logs/error/CU,not candidate execution acceptance. Historical fixture retained;
+new fixture/current evidence+lock updated together. Production hot path unchanged.
+5wire/evidence+4adapter tests,fmt,strict all-target Clippy,4offline Bash-wrapper
+cases,3fresh Release bins/deployment example pass under Rust/Cargo1.89.0.
+Full workspace not rerun for evidence-only change;previous620/3ignored historical;
+zsh fixture not run (unavailable). No install/dependency/Program change.
+
+Client/tee/export/completeness exits0;Release exact-manifest collection complete,
+SQLite/source/binary/deployment-before+after fences pass. Owned apps stopped by
+07:57:23.035UTC,manual proxy retained;read-only final analysis07:57:26UTC.
+No actual.env/wallet/journal/receipt inspection,commit/push,automatic live retry,
+window extension or postrun fund operation. Earlier preparation expired without
+Executor/trading and remains separate. Current funded authority has ended.
+Evidence: `/root/mev/arb-runtime/runs/shred-nine-resume-live-20m-20261115T072300Z-43b815`.
+[Full run report and five signature pairs](shred-nine-live-2026-11-15.md).
+Next: separately scope wallet certificate-refresh/maintenance availability issue,
+retained unsupported-input/layout traces,and remaining prediction parity/gates;
+no automatic further funded test or wallet receipt lookup.
+
 ## DFlow amount boundary — bounded verification complete; predictive compatibility NOT accepted 2026-11-15
 
 User authorized bounded DFlow compatibility/no-fund verification. Preserve prior

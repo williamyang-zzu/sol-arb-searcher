@@ -3013,6 +3013,16 @@ prediction through Trigger/client simulation remain distinct gates. No real send
 or account operation is authorized by enabling the parsing profile.
 
 
+ADR-102 deployment follow-up (2026-11-15): the next Smoke preflight rejected
+Kipseli's changed deployment469615968. User requested revalidation before keeping
+OKX enabled. Renewed atomic bank469645117 gives5exact selected Pump comparisons;
+all whole messages still fail later and never invoke Kipseli. Same-bank old/new
+Kipseli image controls have identical logs/error/CU, not proof of that candidate's
+execution. Preserve historical fixture, add separately hashed renewed fixture,
+update current evidence/lock together; retain component-only scope, write
+isolation and open real-provider gates. User-authorized exploratory Smoke is
+separate from compatibility acceptance. See the OKX evidence document.
+
 ## ADR-103 — DFlow input recognition with an unproven-amount boundary (2026-11-15)
 
 Status: accepted conservative boundary; DFlow predictive compatibility NOT passed.

@@ -1,5 +1,14 @@
 # Optional Entry-derived signals
 
+Latest completed exploratory trial:
+[2026-11-15 nine-profile20-minute Smoke](shred-nine-live-2026-11-15.md).
+167broadcasts/allACK/allreverted,complete arbitrage financials/indexes;all5Bursts
+use executed fallback. One qualifying predicted movement fails the local empty
+Meteora-window check before Trigger. This does not close predicted-source/client
+gates or new-profile parity. Deployment recheck retained the component-only OKX
+scope; wallet certificate availability and queue/numeric limitations are recorded.
+The run's fund authority ended; separate ATA maintenance costs remain unverified.
+
 OKX input extension (ADR-102): independent default-off `okx-pump-split-sell`
 attributes only the Pump sell_v2 component of the evidenced zero-router-fee
 SwapTob split envelope. Current on-chain IDL and fixed-deployment local evidence

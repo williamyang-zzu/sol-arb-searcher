@@ -118,12 +118,32 @@ fn message_signer_shared_mint_and_auxiliary_write_guards_are_preserved() {
 #[test]
 #[allow(clippy::too_many_lines)] // Keep independent SBF event and full prediction comparison adjacent.
 fn fixed_bank_pump_components_match_without_claiming_whole_route_success() {
+    assert_fixed_bank_components(include_bytes!(
+        "../../../crates/protocol-adapters/fixtures/okx-split-controlled.json"
+    ));
+}
+
+#[test]
+fn renewed_sibling_deployment_preserves_selected_pump_components() {
+    let bytes = include_bytes!(
+        "../../../crates/protocol-adapters/fixtures/okx-split-renewed-controlled.json"
+    );
+    let fixture: Value = serde_json::from_slice(bytes).unwrap();
+    let spec: Value =
+        serde_json::from_str(include_str!("../../../idl/okx_pump_split_supported.json")).unwrap();
+    assert_eq!(fixture["programs"], spec["controlled_programs"]);
+    for row in fixture["rows"].as_array().unwrap() {
+        assert_eq!(row["kipseli_invoked"], false);
+        assert_eq!(row["state_unchanged"], true);
+    }
+    assert_fixed_bank_components(bytes);
+}
+
+#[allow(clippy::too_many_lines)] // Keep independent SBF event and full prediction comparison adjacent.
+fn assert_fixed_bank_components(bytes: &[u8]) {
     use arb_protocol_adapters::{impact::ImpactMovement, AccountSnapshot};
     use sol_arb_searcher::swap_observation::{decode_successful_swap_logs, SwapObservation};
-    let f: Value = serde_json::from_str(include_str!(
-        "../../../crates/protocol-adapters/fixtures/okx-split-controlled.json"
-    ))
-    .unwrap();
+    let f: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(f["rows"].as_array().unwrap().len(), 5);
     for r in f["rows"].as_array().unwrap() {
         assert_eq!(r["whole_transaction_success"], false);
@@ -291,6 +311,10 @@ fn onchain_schema_and_local_scope_evidence_have_separate_hash_pins() {
             .as_slice(),
         include_bytes!("../../../crates/protocol-adapters/fixtures/okx-split-controlled.json")
             .as_slice(),
+        include_bytes!(
+            "../../../crates/protocol-adapters/fixtures/okx-split-renewed-controlled.json"
+        )
+        .as_slice(),
     ]
     .iter()
     .enumerate()

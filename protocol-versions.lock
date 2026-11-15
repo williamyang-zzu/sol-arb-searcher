@@ -119,7 +119,7 @@ idl_sha256 = "2984309d31f11ed1ce0c3cb563c824ab196c9e68cb3a3ab540fd12b1bd94ec13"
 [okx_pump_split_entry_profile]
 source = "fixed-deployment-supported-profile-not-official-idl"
 idl_path = "idl/okx_pump_split_supported.json"
-idl_sha256 = "93aa5b51b6dc28a03e34fc32f431637107dec8d3b61ed5bad8fb5306c8151dd8"
+idl_sha256 = "97d1f108ae44a033f4925cc6f163577ae8f5d6061c67cea2508e2d55f006fb98"
 
 # DFlow schema and fail-closed amount evidence; no new early profile.
 [dflow_router]

@@ -1,5 +1,44 @@
 # OKX attributed Pump split-sell compatibility
 
+## Later deployment recheck before the nine-profile Smoke
+
+The first prepared run expired at04:52:14UTC before any manual Executor launch;
+it had no trading window. On renewed preparation the deployment fence rejected
+Kipseli (`3TK9D8aoBFYjYZtKCjciPrVrRStsnvo7KmpcJqDavpaU`): deployment
+469507336 changed to469615968, with code SHA256
+`ec6853d8e7b9661e913c677c738d02d1ca377191a3093b3f450554b3cbf90c6c`.
+The other13deployment headers matched. The user selected renewed verification
+before keeping all9exploratory permissions, rather than disabling OKX this run.
+
+Three bounded public reads captured an atomic73-account bank at469645117.
+Canonical OKX IDL and the other8captured executable code hashes are unchanged.
+Five actual local SBF runs (original message plus4unsigned variants) all execute
+the selected Pump sell; complete pool/side/input/output/reserve/virtual-reserve
+values exactly match the existing estimator and independent executed decoder.
+All5whole messages still fail later: original DLMM3005, other4DLMM6036.
+They do NOT invoke Kipseli. Swapping only the old Kipseli SBF into that same
+bank yields identical full logs, errors and CU in all5cases; simulated state
+remains unchanged. This establishes selected-component evidence and retained
+account-isolation behavior, NOT successful Kipseli execution or whole-route
+compatibility. Actual new-profile Shadow/client gates remain OPEN; the user's
+exploratory live authorization does not turn them into passed gates.
+
+Preserve the old fixture and its original deployment. Add a separately hashed
+`okx-split-renewed-controlled.json`, update the current supported-profile pin
+and its lock hash together. Existing production parsing, prediction, Trigger,
+Executor and Program behavior are unchanged. The existing sibling dependency
+alias and shared-mint writability guards remain mandatory. No amount/movement
+or freshness protection is relaxed. Offline targeted checks:5wire/evidence tests
+and4adapter tests pass; strict workspace/all-target Clippy andfmt pass.
+The earlier620-pass workspace run is historical, not rerun for this evidence-only
+change; external ignored scenarios remain unrun.
+
+Renewal evidence and the prepared (not yet started) Smoke directory:
+`/root/mev/arb-runtime/runs/shred-nine-resume-live-20m-20261115T072300Z-43b815/okx-recheck`.
+Full bank/SBF/logs, same-bank code comparison and local harness are retained.
+No real Executor, account operation, send, install, commit or push occurred in
+this recheck. Runtime initiation and actual funded results are recorded separately.
+
 Status: implemented; offline input/component/regression verification passed.
 Two bounded real-provider observations complete; NEW OKX real parity and
 prediction-to-client gate remain OPEN (no recorded new-profile sample).
