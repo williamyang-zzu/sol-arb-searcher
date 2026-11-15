@@ -46,7 +46,10 @@ pub(super) fn jupiter_pump_leg(a: &[Address], d: &[u8]) -> Result<TargetIntent, 
         || a[10] != address("EUvpCGh4qiMtq9wKgp28f9Bjv5Xz2WJqrM83XmYAqkEq")
         || a[8] != address("D8cy77BBepLMngZx6ZukaTff5hCt1HrWyKk3Hnd9oitf")
         || [a[7], a[9], a[30], a[51]] != [jup; 4]
-        || a[52] != address("jitodontfront11111111111JustUseJupiterU1tra")
+        || ![
+            address("jitodontfront11111111111JustUseJupiterU1tra"),
+            address("jitodontfront1111111111111111JustUseJupiter"),
+        ].contains(&a[52])
         || [a[11], a[28]] != [pump::program_id(); 2]
         || [a[13], a[29], a[42]] != [a[0]; 3]
         || [a[15], a[38]] != [a[4]; 2]

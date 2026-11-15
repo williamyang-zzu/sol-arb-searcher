@@ -33,6 +33,7 @@ pub enum RouterProfile {
     JupiterPumpFeeSell,
     PumpIsolatedBuy,
     OkxPumpSplitSell,
+    JupiterPumpParallelBuy,
 }
 
 impl RouterProfile {
@@ -49,6 +50,7 @@ impl RouterProfile {
             Self::JupiterPumpFeeSell => "jupiter-pump-fee-sell",
             Self::PumpIsolatedBuy => "pump-isolated-buy",
             Self::OkxPumpSplitSell => "okx-pump-split-sell",
+            Self::JupiterPumpParallelBuy => "jupiter-pump-parallel-buy",
         }
     }
 
@@ -65,6 +67,7 @@ impl RouterProfile {
             "jupiter-pump-fee-sell" => Some(Self::JupiterPumpFeeSell),
             "pump-isolated-buy" => Some(Self::PumpIsolatedBuy),
             "okx-pump-split-sell" => Some(Self::OkxPumpSplitSell),
+            "jupiter-pump-parallel-buy" => Some(Self::JupiterPumpParallelBuy),
             _ => None,
         }
     }
@@ -225,6 +228,7 @@ impl TargetIntent {
                         RouterProfile::JupiterPumpV2
                             | RouterProfile::AxiomPumpBuy
                             | RouterProfile::JupiterPumpSplitBuy
+                            | RouterProfile::JupiterPumpParallelBuy
                             | RouterProfile::PumpIsolatedBuy
                     )
                 ) {

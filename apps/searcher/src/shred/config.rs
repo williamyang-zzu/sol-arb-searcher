@@ -184,6 +184,11 @@ mod tests {
             assert!(!profiles.contains(&RouterProfile::JupiterPumpFeeSell));
             assert!(!profiles.contains(&RouterProfile::PumpIsolatedBuy));
             assert!(!profiles.contains(&RouterProfile::OkxPumpSplitSell));
+            assert!(!profiles.contains(&RouterProfile::JupiterPumpParallelBuy));
+            assert_eq!(
+                router_early_allowlist(mode, Some("jupiter-pump-parallel-buy")).unwrap(),
+                BTreeSet::from([RouterProfile::JupiterPumpParallelBuy])
+            );
             let all = "pump-app-sell,axiom-pump-sell,jupiter-pump-v2,axiom-pump-buy,jupiter-pump-split-buy,stbot-pump-sell,pump-sell-v2,jupiter-pump-fee-sell,pump-isolated-buy,okx-pump-split-sell";
             assert_eq!(router_early_allowlist(mode, Some(all)).unwrap().len(), 10);
             assert_eq!(

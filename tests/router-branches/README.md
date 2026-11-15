@@ -94,3 +94,28 @@ replay uses already fee-deducted quote with zero additional rates; it neither
 asserts real fees are zero nor substitutes future state into an Entry prediction.
 The evidence spec hashes both live fixtures. See
 [acceptance record](../../docs/axiom-buy-compat-2026-11-14.md).
+
+The ADR-104 RouteV2 extension uses `jupiter-route-capture`,
+`jupiter-route-variants` and `jupiter-route-oracle` with the same BANK/VARIANTS/
+RESULTS argument patterns above. Capture accepts1..3 of the fixed public
+originals1/3/5; it does not refetch transaction metadata or query a wallet. It
+checks the existing eight full image pins and builds atomic current banks.
+The oracle for this extension requires **complete successful messages**, checks
+forwarded exact Pump input (including final-branch remainder), then compares
+unchanged estimator/Yellowstone events. Eight compact results are hash-pinned in
+`idl/jupiter_route_v2_supported.json`. These are current-state controls, not
+historical pre-Entry state or permission to send unsigned fixtures.
+
+`python3 tests/router-branches/generate-jupiter-schema.py` regenerates typed
+syntax from the exact existing official IDL hash, using only Python's standard
+library. Run `cargo fmt --all` afterwards. The generated Rust has no runtime JSON
+or Python dependency. Rust tests independently sweep all211IDL variants, malformed
+fields/budgets, logical DAGs, original input extraction and fixed-SBF controls.
+Unknown/over-budget inputs are never skipped by guessing enum payload lengths.
+
+For a bounded observation of this extension only, the read-only deployment
+helper accepts `--output ABSOLUTE_REPORT --scope jupiter-route-v2`. Its report
+explicitly names that fixed eight-image scope. Omitting `--scope` retains the
+all-profile fence. A failed all-profile fence must remain recorded; using an
+explicit smaller observation scope does not accept unrelated upgraded Programs,
+authorize early activation or permit sending. See the2026-11-15 repair record.

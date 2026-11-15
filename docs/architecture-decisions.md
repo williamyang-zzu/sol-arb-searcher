@@ -3051,3 +3051,37 @@ cannot repair pre-Entry evidence. Full upstream dependency execution or another
 validated input-proof design would be a separate scope decision. Read-only
 provider observation is regression evidence, never DFlow prediction acceptance.
 See [DFlow evidence](dflow-shred-compat-2026-11-15.md).
+
+## ADR-104 — Separate bounded Jupiter plan syntax, binding and impact eligibility
+
+Date: 2026-11-15. Status: accepted implementation scope; numerical/remote gates
+remain separate in work-status.md. Extends ADR-098/100 input attribution, without
+replacing old supported decoders, Yellowstone interpretation, signal policy,
+Trigger/Executor contracts or on-chain execution semantics.
+
+Decode RouteV2 from the hash-pinned on-chain IDL using generated typed Rust,
+not community tutorial offsets or executed CPI metadata. Production has no JSON
+schema interpreter/new dependency. All211Swap variants have typed payloads;
+unknown variants and malformed Boolean/option/trailing data reject. Explicit
+byte/step/nested-collection budgets bound allocation. Syntax success is distinct
+from a valid logical-token DAG, account binding, exact input, complete prior-slot
+state, prediction and early permission. Logical input/output indices are token
+registers, never transaction account indices. A target's minimal predecessor
+closure cannot substitute total route input for an intermediate amount.
+
+Bind only evidenced DEX forwarding roles using a bounded cursor, exact program/
+mint/user identities and complete tail consumption. Unknown DEX/fees/extensions
+remain unsupported; no plausible-pool scans, event RPC, arbitrary CPI emulation,
+whole-market hydration or second full-account stream. Predict only an isolated
+selected component with unchanged protocol math. New shapes must pass fixed
+same-bank image/amount/rounding/isolation controls and get independent default-off
+early permission; old permissions do not silently expand to arbitrary routes.
+Repeated-pool or unproved predecessor output remains Unknown until a correct
+bounded transient overlay/propagation model is verified. Predicted state never
+mutates authoritative caches. Original signature/instruction/pool identity and
+cross-source dedup remain unchanged.
+
+The five latest Smoke originals are input-only regression evidence. Four contain
+RouteV2 (serial3, serial3, parallel2, parallel3); one calls a different wrapper
+with no Jupiter account. No claim that a generic RouteV2 parser can predict all
+five, reconstruct historical prestate or prove whole-transaction success.

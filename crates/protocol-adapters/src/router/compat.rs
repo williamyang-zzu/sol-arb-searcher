@@ -3,6 +3,7 @@
 mod dflow;
 mod isolated_buy;
 mod okx;
+mod parallel;
 mod sell_v2;
 mod split_prep;
 #[cfg(test)]
@@ -37,6 +38,9 @@ pub enum Reject {
     Fee,
     UnsupportedProtocol,
     BalanceDependentInput,
+    Plan(super::route_v2::Error),
+    AccountBinding,
+    Dependency,
 }
 impl Reject {
     #[must_use]
@@ -48,6 +52,9 @@ impl Reject {
             Self::Fee => "route-fee-unsupported",
             Self::UnsupportedProtocol => "route-protocol-unsupported",
             Self::BalanceDependentInput => "route-balance-dependent-input",
+            Self::Plan(error) => error.stage(),
+            Self::AccountBinding => "route-account-binding-unsupported",
+            Self::Dependency => "route-dependency-unsupported",
         }
     }
 }
@@ -134,8 +141,20 @@ pub fn decode(instructions: &[Instruction<'_>]) -> Result<Attributed, Reject> {
                 sell_v2::jupiter(&ix.accounts, ix.data)?
             } else if is_supported_split_plan(ix.data) {
                 split_prep::jupiter_pump_leg(&ix.accounts, ix.data)?
-            } else {
+            } else if ix.accounts.len() == 30 && ix.data.len() == 40 {
                 compact_jupiter(&ix.accounts, ix.data)?
+            } else {
+                let plan = super::route_v2::Plan::decode(ix.data).map_err(Reject::Plan)?;
+                plan.graph().map_err(Reject::Plan)?;
+                let bound = super::route_v2::binding::BoundPlan::bind(&plan, &ix.accounts)
+                    .map_err(|error| match error {
+                        super::route_v2::binding::BindError::Plan(e) => Reject::Plan(e),
+                        super::route_v2::binding::BindError::Accounts => Reject::Accounts,
+                        super::route_v2::binding::BindError::UnsupportedDex => {
+                            Reject::AccountBinding
+                        }
+                    })?;
+                parallel::decode(&ix.accounts, &plan, &bound)?
             },
         });
     }

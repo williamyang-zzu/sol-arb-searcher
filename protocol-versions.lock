@@ -135,3 +135,9 @@ idl_sha256 = "f4a6f4564bdfd670c4265144c5a628f8a73578a3b2c0d2a04b94166a0cccd19c"
 source = "fixed-deployment-unsupported-amount-evidence-not-official-idl"
 idl_path = "idl/dflow_entry_evidence.json"
 idl_sha256 = "f240bf63ecf233a6b9157f531e62a40d08c460a39baed4b1f8eba42ecd41ac98"
+
+[jupiter_route_v2_profiles]
+source = "local-fixed-deployment-evidence-not-official-idl"
+captured_date = "2026-11-15"
+idl_path = "idl/jupiter_route_v2_supported.json"
+idl_sha256 = "525919590c569fee1911aa94df30e74382882ce7c0ca2f4b6cbc02089edf8d00"

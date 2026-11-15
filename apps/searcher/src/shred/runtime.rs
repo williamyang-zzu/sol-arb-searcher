@@ -403,7 +403,12 @@ async fn parse_loop(
                 continue;
             }
             if !transaction::is_entry_target(&tx) {
-                tx_point(diagnostics, &tx, batch.slot, "no-supported-target-program");
+                tx_point(
+                    diagnostics,
+                    &tx,
+                    batch.slot,
+                    transaction::entry_rejection_stage(&tx),
+                );
                 continue;
             }
             if batch.received_at.elapsed() > max_age {

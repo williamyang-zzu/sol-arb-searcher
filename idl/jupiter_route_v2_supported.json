@@ -1,0 +1,178 @@
+{
+  "format_version": 1,
+  "official_idl": false,
+  "evidence_kind": "Bounded route syntax/binding and isolated parallel Pump-input profile; NOT an official ABI or whole-transaction prediction engine",
+  "source_date": "2026-11-15",
+  "syntax_idl": {
+    "path": "idl/jupiter_aggregator.json",
+    "sha256": "11e04af55c8b102ac4230b55cb77df7ab1ce30295f18e5cdb2432d8279e7b981"
+  },
+  "profiles": [
+    "jupiter-pump-parallel-buy"
+  ],
+  "bound_dexes": [
+    "PumpSwapBuyV4",
+    "PumpSwapSellV4",
+    "MeteoraDlmmSwapV2 (empty extra slices)"
+  ],
+  "syntax_budgets": {
+    "instruction_bytes": 4096,
+    "steps": 16,
+    "logical_token_registers": 32,
+    "nested_vector_elements_each": 32,
+    "nested_vector_elements_total": 256
+  },
+  "activation_scope": {
+    "selected": "exactly one Pump buy in2/3parallel root-input/same-output branches; DLMM siblings",
+    "input_mint": "WSOL",
+    "platform_fee_bps": [
+      1,
+      9999
+    ],
+    "positive_slippage_bps": 0,
+    "allocation": "floor input fee, then floor each nonfinal branch from the fixed net input; last branch receives net minus preceding allocations",
+    "shared_mints": "transaction read-only",
+    "repeated_pools": "rejected",
+    "fee_accounts": [
+      {
+        "address": "EUvpCGh4qiMtq9wKgp28f9Bjv5Xz2WJqrM83XmYAqkEq",
+        "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "mint": "So11111111111111111111111111111111111111112",
+        "authority": "DSN3j1ykL3obAVNv7ZX49VsFCPe4LqzxHnmtLiPwY6xg",
+        "state": 1,
+        "captured_context_slot": 469691105
+      },
+      {
+        "address": "6Wzuv7vLc6Vq8HJcHwwSCE9SKcdJiuoJmJm3EMFkWERN",
+        "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "mint": "So11111111111111111111111111111111111111112",
+        "authority": "9yj3zvLS3fDMqi1F8zhkaWfq8TZpZWHe6cz1Sgt7djXf",
+        "state": 1,
+        "captured_context_slot": 469691117
+      }
+    ]
+  },
+  "terminal_markers": [
+    "jitodontfront11111111111JustUseJupiterU1tra",
+    "jitodontfront1111111111111111JustUseJupiter"
+  ],
+  "original_targets": [
+    {
+      "burst": 1,
+      "signature": "FzuYdn8hTWFHtwkVQ1VHDLDNWgXyhwRyiXHGZAaShEWZNVscuxPEcaHrAXsQJbGu9gxzh1tY45Rvx4Dxm3u7mNn",
+      "slot": 469650926,
+      "target_mint": "BWJfBNeXpapG7uoqByp5KSwWgCQba8QcDmA2DQiEpump"
+    },
+    {
+      "burst": 2,
+      "signature": "A3upqRJDezJefsaqfU7Xpk7nwZNLe9itVJm1cyTg65QDxPcw7sK5BMvfPpXTRtWEMg54VmX4U7gCw9Fu5ayoTEb",
+      "slot": 469651769,
+      "target_mint": "7R3RnGmpV9mZXwSyHyKN5LEddiZRmGsYrAZPgDJqpump"
+    },
+    {
+      "burst": 3,
+      "signature": "4n3gUBrcuGWrXdfhat1RJCcHLHFEARqPy4Y4PeYis2PCTq4rFGi9wMe4GWP7k16Wx9cdt1Tso1Crd2XLvbTaP6M7",
+      "slot": 469651837,
+      "target_mint": "4qyk1uJexNRNUwfx9J4KKoJ1v5icmZNci42yDzgEpump"
+    },
+    {
+      "burst": 4,
+      "signature": "4z9JxdeAuP4Zu6iW9F5A6TPhtk5fmMgGruedEjDf6mRKHhf58SP3Gbs2LasngPZADHxhYqHawW7finp8JNBGrnAN",
+      "slot": 469652109,
+      "target_mint": "4qyk1uJexNRNUwfx9J4KKoJ1v5icmZNci42yDzgEpump"
+    },
+    {
+      "burst": 5,
+      "signature": "4LV2EyAJEzE2P5YLkSfzheCgRQcKipD8jwkyL3V2Hau9V6tHPCV46HgmmLr2BTFwTxMayzVgdnuYNNz8uUbD2RSW",
+      "slot": 469652823,
+      "target_mint": "4qyk1uJexNRNUwfx9J4KKoJ1v5icmZNci42yDzgEpump"
+    }
+  ],
+  "controlled_programs": [
+    {
+      "code_sha256": "aab7dc4985e5bee9afe431b60fa71e411b9624d2898062ef49e5f19cb336b3d6",
+      "deployment_slot": 468023491,
+      "program": "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+    },
+    {
+      "code_sha256": "6a7ad34596d83b4c435b32f458a56e718e9f82eb4ad38e4316616d15d24d8ff7",
+      "deployment_slot": 458921517,
+      "program": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+    },
+    {
+      "code_sha256": "4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e",
+      "deployment_slot": 456132171,
+      "program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+    },
+    {
+      "code_sha256": "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
+      "deployment_slot": 419472000,
+      "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "code_sha256": "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d",
+      "deployment_slot": 460497271,
+      "program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "code_sha256": "6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d",
+      "deployment_slot": null,
+      "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    },
+    {
+      "code_sha256": "bea263b3e3fd994bea1eccd1ee74e5f5f3e9909cdc2a2f09cff00990f6118552",
+      "deployment_slot": 425699477,
+      "program": "Stbot61LkCD5HE4p1TDtYRt9bzkjX81pKrshZz4Awny"
+    },
+    {
+      "code_sha256": "d296c6771cec945601027613ca637c1be6721044c5859009d41c453477844c1f",
+      "deployment_slot": 423977638,
+      "program": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+    }
+  ],
+  "controlled_evidence": {
+    "complete_messages": 8,
+    "unchanged_original_messages": 2,
+    "atomic_context_slots": [
+      469691105,
+      469691117
+    ],
+    "local_payer_funding": true,
+    "historical_prestate": false,
+    "no_remote_mutation": true,
+    "exact_fields": [
+      "forwarded input",
+      "base output",
+      "curve quote",
+      "vault delta",
+      "pre-reserves",
+      "virtual reserves"
+    ]
+  },
+  "fixtures": [
+    {
+      "path": "crates/protocol-adapters/fixtures/jupiter-route-v2-originals.json",
+      "sha256": "2a2ecfb22c3ef200fac1ae777fa40157fc269ecc963351090d4479103be1e2c9"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/jupiter-route-v2-controlled.json",
+      "sha256": "4fc597e09deda53149235c1e2318abba9f0096fa388cdfc4fd7c7e745a93f754"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/jupiter-route-v2-live.json",
+      "sha256": "b5ee56da6fabd98b6174b4a3bc6ef594ea71d821ece54b50860713f8bff75a24"
+    }
+  ],
+  "rollout": {
+    "early_default": false,
+    "independent_permission": "jupiter-pump-parallel-buy",
+    "real_shadow": "600s complete;1nonmaterial new-profile input/cohort/movement/quote match; base output differs with execution pre-reserves; exact causal writes unknown",
+    "predicted_trigger_client": "unrun; user selected Shadow only; no major new-profile sample",
+    "funded_send_authorized": false
+  },
+  "remaining_unknown": [
+    "Serial Token/Token->DLMM->DLMM predecessor impact and unexplained tail",
+    "BisonFiMarketBackedV3/JupiterLend downstream account bindings for selected first Pump",
+    "Non-Jupiter DRSw wrapper ABI"
+  ]
+}

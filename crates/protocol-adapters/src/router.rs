@@ -8,6 +8,7 @@ use crate::{
     meteora, pump, token,
 };
 pub mod compat;
+pub mod route_v2;
 use arb_contracts::{Address, TriggerVenue};
 
 pub const ROUTE_V2: [u8; 8] = [187, 100, 250, 204, 49, 196, 175, 20];

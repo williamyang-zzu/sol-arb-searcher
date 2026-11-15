@@ -64,7 +64,17 @@ fn split_plan_rejects_serial_unknown_fee_flag_weight_and_trailing_data() {
     ] {
         let mut bad = original.clone();
         bad[4][index] = value;
-        assert!(decode(&instructions(row, &bad)).is_err(), "{index}");
+        let result = decode(&instructions(row, &bad));
+        if matches!(index, 26 | 35) {
+            // A new default-off profile can explain these now-evidenced changes;
+            // the old split profile and its independent permission do not expand.
+            assert_eq!(
+                result.unwrap().intent.router_profile(),
+                Some(RouterProfile::JupiterPumpParallelBuy)
+            );
+        } else {
+            assert!(result.is_err(), "{index}");
+        }
     }
     for length in 0..49 {
         assert!(!is_supported_split_plan(&original[4][..length]));
@@ -807,4 +817,45 @@ fn twenty_seven_live_buys_match_actual_cpi_and_explain_changed_prestate() {
         unchanged += usize::from(same_state);
     }
     assert_eq!(unchanged, 17);
+}
+
+#[test]
+fn parallel_three_rejects_fee_substitution_trailing_unknown_sibling_and_pricing_aliases() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/jupiter-route-v2-originals.json"
+    ))
+    .unwrap();
+    let row = &fixture["rows"][4];
+    let original = data(row);
+    let good = decode(&instructions(row, &original)).unwrap();
+    assert_eq!(
+        good.intent.router_profile(),
+        Some(RouterProfile::JupiterPumpParallelBuy)
+    );
+    for (index, value) in [(28, 1), (30, 4), (34, 255), (41, 1), (51, 255)] {
+        let mut bad = original.clone();
+        bad[4][index] = value;
+        assert!(
+            decode(&instructions(row, &bad)).is_err(),
+            "bad byte {index}"
+        );
+    }
+    for (position, source) in [
+        (10, 0),
+        (12, 53),
+        (14, 60),
+        (28, 66),
+        (60, 61),
+        (55, 56),
+        (54, 53),
+        (64, 0),
+        (71, 0),
+    ] {
+        let mut ixs = instructions(row, &original);
+        ixs[4].accounts[position] = ixs[4].accounts[source];
+        assert!(decode(&ixs).is_err(), "alias {position}->{source}");
+    }
+    let mut bad = original;
+    bad[4].push(0);
+    assert!(decode(&instructions(row, &bad)).is_err());
 }

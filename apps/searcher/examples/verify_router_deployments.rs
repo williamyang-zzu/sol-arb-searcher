@@ -9,8 +9,24 @@ const LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 
 #[tokio::main]
 async fn main() {
-    if run().await.is_err() {
-        eprintln!("router deployment verification failed [details redacted]; no fallback/send");
+    if let Err(error) = run().await {
+        let label = error.to_string();
+        let class = match label.as_str() {
+            "conflicting deployment pins" => "conflicting-pins",
+            "deployment changed" => "deployment-changed",
+            "RPC result" => "rpc-result-absent",
+            "complete response" => "rpc-result-incomplete",
+            "loader" | "programdata owner" | "program layout" | "programdata layout"
+            | "program pointer" => "deployment-layout",
+            _ => {
+                if error.downcast_ref::<reqwest::Error>().is_some() {
+                    "rpc-transport-or-http"
+                } else {
+                    "configuration-or-local-evidence"
+                }
+            }
+        };
+        eprintln!("router deployment verification failed class={class}; no fallback/send");
         std::process::exit(2);
     }
 }
@@ -23,42 +39,61 @@ async fn run() -> Result<()> {
         "output required"
     );
     let output = PathBuf::from(args.next().context("output required")?);
-    ensure!(
-        output.is_absolute() && args.next().is_none(),
-        "absolute output required"
-    );
+    ensure!(output.is_absolute(), "absolute output required");
+    let scoped = match args.next() {
+        None => false,
+        Some(flag) => {
+            ensure!(
+                flag == "--scope"
+                    && args.next().as_deref() == Some(std::ffi::OsStr::new("jupiter-route-v2"))
+                    && args.next().is_none(),
+                "invalid fixed evidence scope"
+            );
+            true
+        }
+    };
     let spec: Value = serde_json::from_str(include_str!("../../../idl/pump_app_supported.json"))?;
     let mut programs = spec["controlled_programs"]
         .as_array()
         .context("pinned programs")?
         .clone();
-    let extra: Value =
-        serde_json::from_str(include_str!("../../../idl/split_prep_supported.json"))?;
-    programs.extend(
-        extra["controlled_programs"]
-            .as_array()
-            .context("split/prep programs")?
-            .iter()
-            .cloned(),
-    );
-    let okx: Value =
-        serde_json::from_str(include_str!("../../../idl/okx_pump_split_supported.json"))?;
-    programs.extend(
-        okx["controlled_programs"]
-            .as_array()
-            .context("OKX controlled programs")?
-            .iter()
-            .cloned(),
-    );
-    let dflow: Value =
-        serde_json::from_str(include_str!("../../../idl/dflow_entry_evidence.json"))?;
-    programs.extend(
-        dflow["controlled_programs"]
-            .as_array()
-            .context("DFlow controlled programs")?
-            .iter()
-            .cloned(),
-    );
+    if scoped {
+        let current: Value =
+            serde_json::from_str(include_str!("../../../idl/jupiter_route_v2_supported.json"))?;
+        programs.clone_from(
+            current["controlled_programs"]
+                .as_array()
+                .context("RouteV2 controlled programs")?,
+        );
+    } else {
+        let extra: Value =
+            serde_json::from_str(include_str!("../../../idl/split_prep_supported.json"))?;
+        programs.extend(
+            extra["controlled_programs"]
+                .as_array()
+                .context("split/prep programs")?
+                .iter()
+                .cloned(),
+        );
+        let okx: Value =
+            serde_json::from_str(include_str!("../../../idl/okx_pump_split_supported.json"))?;
+        programs.extend(
+            okx["controlled_programs"]
+                .as_array()
+                .context("OKX controlled programs")?
+                .iter()
+                .cloned(),
+        );
+        let dflow: Value =
+            serde_json::from_str(include_str!("../../../idl/dflow_entry_evidence.json"))?;
+        programs.extend(
+            dflow["controlled_programs"]
+                .as_array()
+                .context("DFlow controlled programs")?
+                .iter()
+                .cloned(),
+        );
+    }
     let mut keys = Vec::new();
     let mut pinned = BTreeMap::new();
     for p in programs {
@@ -71,7 +106,13 @@ async fn run() -> Result<()> {
             solana_pubkey::Pubkey::find_program_address(&[program.as_ref()], &LOADER.parse()?).0;
         let value = (data.to_string(), slot);
         if let Some(old) = pinned.insert(program.to_string(), value.clone()) {
-            ensure!(old == value, "conflicting deployment pins");
+            if old != value {
+                eprintln!(
+                    "{}",
+                    json!({"public_program":program.to_string(),"expected_slots":[old.1,slot],"class":"conflicting-pins"})
+                );
+                anyhow::bail!("conflicting deployment pins");
+            }
         } else {
             keys.extend([program.to_string(), data.to_string()]);
         }
@@ -115,12 +156,16 @@ async fn run() -> Result<()> {
             d.len() == 45 && d[..4] == [3, 0, 0, 0],
             "programdata layout"
         );
-        ensure!(
-            u64::from_le_bytes(d[4..12].try_into()?) == *slot,
-            "deployment changed"
-        );
+        let actual_slot = u64::from_le_bytes(d[4..12].try_into()?);
+        if actual_slot != *slot {
+            eprintln!(
+                "{}",
+                json!({"public_program":program,"expected_slot":slot,"actual_slot":actual_slot,"class":"deployment-changed"})
+            );
+            anyhow::bail!("deployment changed");
+        }
     }
-    let report = json!({"matched":true,"source":"MONITOR_RPC_URL","read_only_rpc_calls":1,"programs_checked":pinned.len(),"context_slot":body["result"]["context"]["slot"],"pins":pinned,"full_code_hashes_from_fixed_bank":true,"continuous_upgrade_watch":false});
+    let report = json!({"matched":true,"source":"MONITOR_RPC_URL","read_only_rpc_calls":1,"programs_checked":pinned.len(),"context_slot":body["result"]["context"]["slot"],"pins":pinned,"full_code_hashes_from_fixed_bank":true,"continuous_upgrade_watch":false,"scope":if scoped {"jupiter-route-v2"}else{"all-profiles"}});
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

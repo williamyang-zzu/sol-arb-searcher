@@ -137,12 +137,29 @@ pub fn is_entry_target(transaction: &impl TransactionView) -> bool {
             .get(usize::from(ix.program_id_index))
             .is_some_and(|p| {
                 (p.to_bytes() == router::program_id().to_bytes()
-                    && router::is_supported_plan(&ix.data))
+                    && (router::is_supported_plan(&ix.data)
+                        || router::route_v2::candidate(&ix.data)))
                     || p.to_bytes() == pump::program_id().to_bytes()
                     || p.to_bytes() == meteora::program_id().to_bytes()
                     || router::compat::is_wrapper(Address::new(p.to_bytes()))
             })
     })
+}
+
+/// Explain recognized Jupiter syntax/graph failures before any ALT hint. This
+/// does not broaden target discovery or authorize an account/state read.
+#[must_use]
+pub fn entry_rejection_stage(transaction: &impl TransactionView) -> &'static str {
+    for ix in transaction.instructions() {
+        if transaction
+            .keys()
+            .get(usize::from(ix.program_id_index))
+            .is_some_and(|p| p.to_bytes() == router::program_id().to_bytes())
+        {
+            return router::route_v2::prebinding_stage(&ix.data);
+        }
+    }
+    "no-supported-target-program"
 }
 
 /// Resolve v0 lookup addresses with activation/deactivation checks at the target slot.
@@ -253,7 +270,8 @@ pub fn extract_detailed(
                     || (*program == router::program_id()
                         && ((ix.accounts.len() == 30 && ix.data.len() == 40)
                             || router::compat::is_supported_split_plan(&ix.data)
-                            || router::compat::is_fee_sell_plan(&ix.data)))
+                            || router::compat::is_fee_sell_plan(&ix.data)
+                            || router::route_v2::candidate(&ix.data)))
             })
     });
     if !compatible {
@@ -347,11 +365,16 @@ fn validate_new_profile_signer(
                 | RouterProfile::JupiterPumpFeeSell
                 | RouterProfile::PumpIsolatedBuy
                 | RouterProfile::OkxPumpSplitSell
+                | RouterProfile::JupiterPumpParallelBuy
         )
     ) {
         let position = usize::from(!matches!(
             profile,
-            Some(RouterProfile::JupiterPumpFeeSell | RouterProfile::OkxPumpSplitSell)
+            Some(
+                RouterProfile::JupiterPumpFeeSell
+                    | RouterProfile::OkxPumpSplitSell
+                    | RouterProfile::JupiterPumpParallelBuy
+            )
         ));
         let user = transaction
             .instructions()
@@ -361,6 +384,17 @@ fn validate_new_profile_signer(
             .ok_or(router::compat::Reject::Accounts)?;
         if usize::from(user) >= transaction.signatures().len()
             || !transaction.writable(usize::from(user))
+        {
+            return Err(router::compat::Reject::Envelope.into());
+        }
+    }
+    if profile == Some(RouterProfile::JupiterPumpParallelBuy) {
+        let ix = &transaction.instructions()[result.instruction_index];
+        // Both root mints are shared with every sibling CPI. No writable pricing
+        // mint, transfer hook or arbitrary mint operation is modelled.
+        if [3, 4]
+            .iter()
+            .any(|i| transaction.writable(usize::from(ix.accounts[*i])))
         {
             return Err(router::compat::Reject::Envelope.into());
         }

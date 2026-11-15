@@ -1156,3 +1156,463 @@ fn three_live_buy_original_cohorts_replay_without_replacing_changed_execution_st
     }
     assert_eq!(same, 1);
 }
+
+#[test]
+fn route_v2_original_marker_variant_preserves_whole_message_guards() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/jupiter-route-v2-originals.json"
+    ))
+    .unwrap();
+    let row = &fixture["rows"][2];
+    let tx = original(row);
+    let keys: Vec<_> = row["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k.as_str().unwrap().parse().unwrap())
+        .collect();
+    let (index, intent) = transaction::extract_detailed(&tx, &keys).unwrap();
+    assert_eq!(index, 3);
+    assert_eq!(
+        intent.router_profile(),
+        Some(RouterProfile::JupiterPumpSplitBuy)
+    );
+    assert_eq!(
+        intent.pool().to_string(),
+        row["instructions"][3]["accounts"][12]
+    );
+    let mut changed = keys;
+    let marker = "jitodontfront1111111111111111JustUseJupiter"
+        .parse()
+        .unwrap();
+    let i = changed.iter().position(|k| *k == marker).unwrap();
+    changed[i] = arb_contracts::Address::default();
+    assert_eq!(
+        transaction::extract_detailed(&tx, &changed)
+            .unwrap_err()
+            .stage,
+        "route-account-layout"
+    );
+}
+
+#[test]
+fn route_v2_parallel_three_original_reaches_independent_profile_with_exact_budget() {
+    use arb_protocol_adapters::{large_trade::RouterProfile, router::route_v2::schema};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/jupiter-route-v2-originals.json"
+    ))
+    .unwrap();
+    let row = &fixture["rows"][4];
+    let tx = original(row);
+    assert!(transaction::is_entry_target(&tx));
+    let keys: Vec<_> = row["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().parse().unwrap())
+        .collect();
+    let (index, intent) = transaction::extract_detailed(&tx, &keys).unwrap();
+    assert_eq!(index, 4);
+    assert_eq!(
+        intent.router_profile(),
+        Some(RouterProfile::JupiterPumpParallelBuy)
+    );
+    assert_eq!(
+        intent.pool().to_string(),
+        row["instructions"][4]["accounts"][53]
+    );
+    assert_eq!(
+        format!(
+            "{:x}",
+            Sha256::digest(include_bytes!("../../../idl/jupiter_aggregator.json"))
+        ),
+        schema::IDL_SHA256
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Complete original-input, cohort and actual-component comparisons stay adjacent.
+fn route_v2_complete_parallel_messages_match_eight_fixed_sbf_controls() {
+    use arb_protocol_adapters::{impact::ImpactMovement, AccountSnapshot};
+    use sol_arb_searcher::swap_observation::{decode_successful_swap_logs, SwapObservation};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/jupiter-route-v2-controlled.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["rows"].as_array().unwrap().len(), 8);
+    let originals: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/jupiter-route-v2-originals.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        fixture["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["original_message_unchanged"] == true)
+            .count(),
+        2
+    );
+    for row in fixture["rows"].as_array().unwrap() {
+        if row["original_message_unchanged"] == true {
+            let original = originals["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["signature"] == row["original_signature"])
+                .unwrap();
+            assert_eq!(row["transaction_base64"], original["transaction_base64"]);
+        }
+        let tx = original(row);
+        let keys: Vec<_> = row["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().parse().unwrap())
+            .collect();
+        let (_, intent) = transaction::extract(&tx, &keys).unwrap();
+        let accounts: Vec<_> = row["cohort"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| AccountSnapshot {
+                address: a["address"].as_str().unwrap().parse().unwrap(),
+                owner: a["owner"].as_str().unwrap().parse().unwrap(),
+                slot: row["context_slot"].as_u64().unwrap(),
+                local_sequence: 0,
+                data: a["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| u8::try_from(n.as_u64().unwrap()).unwrap())
+                    .collect(),
+            })
+            .collect();
+        let p = intent
+            .predict_detailed(&accounts, row["timestamp"].as_i64().unwrap(), 256)
+            .unwrap();
+        let logs: Vec<_> = row["executed_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap().to_owned())
+            .collect();
+        let events = decode_successful_swap_logs(
+            row["context_slot"].as_u64().unwrap(),
+            0,
+            std::time::Instant::now(),
+            "fixed-split-prep-component",
+            &logs,
+        )
+        .unwrap();
+        let actual: Vec<_> = events.iter().filter(|e| e.pool() == p.pool).collect();
+        assert_eq!(actual.len(), 1);
+        let SwapObservation::Pump {
+            kind,
+            base_amount,
+            quote_amount,
+            pool_quote_reserve_delta,
+            pool_base_token_reserves,
+            pool_quote_token_reserves,
+            ..
+        } = actual[0]
+        else {
+            panic!("Pump")
+        };
+        let ImpactMovement::Pump {
+            kind: p_kind,
+            base_amount: p_base,
+            quote_vault_delta,
+            pre_base,
+            pre_quote,
+            ..
+        } = p.movement
+        else {
+            panic!("Pump")
+        };
+        assert_eq!(
+            (
+                *kind,
+                *base_amount,
+                *quote_amount,
+                *pool_quote_reserve_delta,
+                *pool_base_token_reserves,
+                *pool_quote_token_reserves
+            ),
+            (
+                p_kind,
+                p_base,
+                p.quote_lamports,
+                quote_vault_delta,
+                pre_base,
+                pre_quote
+            )
+        );
+        assert_eq!(row["whole_transaction_success"], true);
+        assert_eq!(row["component_only"], false);
+        assert_eq!(
+            intent.nominal(&accounts).unwrap().quote_lamports,
+            row["forwarded_input"].as_u64().unwrap()
+        );
+    }
+}
+
+#[test]
+fn five_originals_have_explicit_stages_without_hydrating_unsupported_plans() {
+    let f: Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/jupiter-route-v2-originals.json"
+    ))
+    .unwrap();
+    for row in f["rows"].as_array().unwrap() {
+        let tx = original(row);
+        let burst = row["burst"].as_u64().unwrap();
+        assert_eq!(transaction::is_entry_target(&tx), matches!(burst, 3 | 5));
+        if !matches!(burst, 3 | 5) {
+            assert_eq!(
+                transaction::entry_rejection_stage(&tx),
+                match burst {
+                    1 => "route-dependency-unsupported",
+                    2 => "route-account-binding-unsupported",
+                    4 => "no-supported-target-program",
+                    _ => unreachable!(),
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn unified_route_evidence_and_canonical_fee_denominations_are_hash_pinned() {
+    use solana_pubkey::Pubkey;
+    let bytes = include_bytes!("../../../idl/jupiter_route_v2_supported.json");
+    let spec: Value = serde_json::from_slice(bytes).unwrap();
+    let hash = format!("{:x}", Sha256::digest(bytes));
+    let lock = include_str!("../../../protocol-versions.lock");
+    let section = lock.split("[jupiter_route_v2_profiles]").nth(1).unwrap();
+    assert!(section.contains(&hash));
+    assert_eq!(spec["official_idl"], false);
+    assert_eq!(spec["rollout"]["early_default"], false);
+    assert_eq!(spec["controlled_evidence"]["complete_messages"], 8);
+    for (path, bytes) in [
+        (
+            "crates/protocol-adapters/fixtures/jupiter-route-v2-originals.json",
+            include_bytes!(
+                "../../../crates/protocol-adapters/fixtures/jupiter-route-v2-originals.json"
+            )
+            .as_slice(),
+        ),
+        (
+            "crates/protocol-adapters/fixtures/jupiter-route-v2-controlled.json",
+            include_bytes!(
+                "../../../crates/protocol-adapters/fixtures/jupiter-route-v2-controlled.json"
+            )
+            .as_slice(),
+        ),
+    ] {
+        let p = spec["fixtures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["path"] == path)
+            .unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), p["sha256"]);
+    }
+    for proof in spec["activation_scope"]["fee_accounts"].as_array().unwrap() {
+        assert_eq!(proof["mint"], "So11111111111111111111111111111111111111112");
+        assert_eq!(
+            proof["owner"],
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        );
+        assert_eq!(proof["state"], 1);
+        let authority: Pubkey = proof["authority"].as_str().unwrap().parse().unwrap();
+        let token: Pubkey = proof["owner"].as_str().unwrap().parse().unwrap();
+        let mint: Pubkey = proof["mint"].as_str().unwrap().parse().unwrap();
+        let ata = Pubkey::find_program_address(
+            &[authority.as_ref(), token.as_ref(), mint.as_ref()],
+            &"ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+                .parse()
+                .unwrap(),
+        )
+        .0;
+        assert_eq!(ata.to_string(), proof["address"]);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Keep original live input/cohort and explicitly separate numerical forensic control adjacent.
+fn real_parallel_input_replays_original_cohort_without_hiding_changed_execution_state() {
+    use arb_protocol_adapters::{impact::ImpactMovement, AccountSnapshot};
+    use sol_arb_searcher::swap_observation::{decode_successful_swap_logs, SwapObservation};
+    let bytes =
+        include_bytes!("../../../crates/protocol-adapters/fixtures/jupiter-route-v2-live.json");
+    let f: Value = serde_json::from_slice(bytes).unwrap();
+    let row = &f["rows"][0];
+    let spec: Value =
+        serde_json::from_str(include_str!("../../../idl/jupiter_route_v2_supported.json")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        spec["fixtures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["path"] == "crates/protocol-adapters/fixtures/jupiter-route-v2-live.json")
+            .unwrap()["sha256"]
+    );
+    let mut batch = wire::fixture_batch(&[]);
+    batch[48..56].copy_from_slice(&1u64.to_le_bytes());
+    batch.extend(
+        STANDARD
+            .decode(row["original_transaction_base64"].as_str().unwrap())
+            .unwrap(),
+    );
+    let tx = wire::decode_batch(&batch).unwrap().transactions.remove(0);
+    assert_eq!(tx.signatures()[0].to_string(), row["signature"]);
+    let slot = row["slot"].as_u64().unwrap();
+    // This actual V1 original needs no lookups/executed key substitution.
+    let keys = transaction::resolve_keys(&tx, slot, &[]).unwrap();
+    let (index, intent) = transaction::extract_detailed(&tx, &keys).unwrap();
+    assert_eq!(
+        intent.router_profile(),
+        Some(RouterProfile::JupiterPumpParallelBuy)
+    );
+    let ix = &tx.instructions()[usize::try_from(index).unwrap()];
+    let plan = arb_protocol_adapters::router::route_v2::Plan::decode(&ix.data).unwrap();
+    let a: Vec<_> = ix.accounts.iter().map(|i| keys[usize::from(*i)]).collect();
+    let bound =
+        arb_protocol_adapters::router::route_v2::binding::BoundPlan::bind(&plan, &a).unwrap();
+    let selected = bound.parallel_pump_buy(&plan).unwrap();
+    assert_eq!(plan.steps.len(), 2);
+    assert_eq!(selected, 1);
+    let net = plan.in_amount
+        - u64::try_from(u128::from(plan.in_amount) * u128::from(plan.platform_fee_bps) / 10_000)
+            .unwrap();
+    let expected_input = net
+        - plan.steps[..selected]
+            .iter()
+            .map(|s| u64::try_from(u128::from(net) * u128::from(s.bps) / 10_000).unwrap())
+            .sum::<u64>();
+    let direct: Vec<_> = row["executed_pump_instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ix| ix["data"].as_array().unwrap().len() == 24)
+        .collect();
+    assert_eq!(direct.len(), 1);
+    let data: Vec<u8> = direct[0]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| u8::try_from(v.as_u64().unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        u64::from_le_bytes(data[8..16].try_into().unwrap()),
+        expected_input
+    );
+    let c = &row["entry_estimate"]["cohort"];
+    let state_slot = c["state_slot"].as_u64().unwrap();
+    assert!(state_slot < slot);
+    let cohort: Vec<_> = c["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| AccountSnapshot {
+            address: serde_json::from_value(a["address"].clone()).unwrap(),
+            owner: serde_json::from_value(a["owner"].clone()).unwrap(),
+            slot: a["slot"].as_u64().unwrap(),
+            local_sequence: a["local_sequence"].as_u64().unwrap(),
+            data: STANDARD.decode(a["data_base64"].as_str().unwrap()).unwrap(),
+        })
+        .collect();
+    assert!(cohort.iter().all(|a| a.slot <= state_slot));
+    let timestamp = i64::try_from(
+        row["entry_estimate"]["received_at_unix_ms"]
+            .as_u64()
+            .unwrap()
+            / 1000,
+    )
+    .unwrap();
+    let predicted = intent.predict_detailed(&cohort, timestamp, 256).unwrap();
+    assert_eq!(
+        predicted.quote_lamports,
+        c["quote_lamports"].as_u64().unwrap()
+    );
+    let logs: Vec<_> = row["executed_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let observed = decode_successful_swap_logs(
+        slot,
+        0,
+        std::time::Instant::now(),
+        row["signature"].as_str().unwrap(),
+        &logs,
+    )
+    .unwrap();
+    let SwapObservation::Pump {
+        base_amount,
+        quote_amount,
+        pool_base_token_reserves,
+        pool_quote_token_reserves,
+        virtual_quote_reserves,
+        ..
+    } = observed
+        .iter()
+        .find(|o| matches!(o,SwapObservation::Pump{pool,..}if *pool==intent.pool()))
+        .unwrap()
+    else {
+        panic!("Pump");
+    };
+    let ImpactMovement::Pump {
+        base_amount: original_base,
+        pre_base,
+        ..
+    } = predicted.movement
+    else {
+        panic!("Pump")
+    };
+    assert_eq!(predicted.quote_lamports, *quote_amount);
+    assert_ne!(original_base, *base_amount);
+    assert_ne!(pre_base, *pool_base_token_reserves);
+    let pool = arb_protocol_adapters::pump::parse_pool(
+        cohort.iter().find(|a| a.address == intent.pool()).unwrap(),
+    )
+    .unwrap();
+    // Pure numerical forensic control at EXECUTED slot/pre-reserves. This is a
+    // separate clone, NOT a prior-slot view, readiness proof or cache update.
+    let mut forensic = cohort.clone();
+    for a in &mut forensic {
+        a.slot = slot;
+        a.local_sequence = 0;
+        if a.address == pool.base_vault {
+            a.data[64..72].copy_from_slice(&pool_base_token_reserves.to_le_bytes());
+        }
+        if a.address == pool.quote_vault {
+            a.data[64..72].copy_from_slice(&pool_quote_token_reserves.to_le_bytes());
+        }
+        if a.address == pool.address {
+            a.data[245..261].copy_from_slice(&virtual_quote_reserves.unwrap().to_le_bytes());
+        }
+    }
+    let at_execution = intent.predict_detailed(&forensic, timestamp, 256).unwrap();
+    let ImpactMovement::Pump {
+        base_amount: forensic_base,
+        ..
+    } = at_execution.movement
+    else {
+        panic!("Pump")
+    };
+    assert_eq!(forensic_base, *base_amount);
+    assert_eq!(at_execution.quote_lamports, *quote_amount);
+    // The original immutable prior cohort still yields the original prediction.
+    let replay = intent.predict_detailed(&cohort, timestamp, 256).unwrap();
+    let ImpactMovement::Pump {
+        base_amount: replayed_base,
+        ..
+    } = replay.movement
+    else {
+        panic!("Pump")
+    };
+    assert_eq!(replayed_base, original_base);
+}

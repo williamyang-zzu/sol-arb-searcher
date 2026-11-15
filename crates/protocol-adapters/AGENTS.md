@@ -71,3 +71,14 @@ input adapter. Preserve the explicit Unsupported classification, fixed-SBF
 balance controls and separately pinned current on-chain IDL. The same declared
 budget produces different inputs; no amount/rounding tolerance or historical
 CPI substitution may authorize prediction. Existing math and fallback stay intact.
+
+ADR-104 adds generated bounded typed RouteV2 syntax and logical-token DAG, not a
+universal routing quote engine. Keep official syntax separate from nonofficial
+supported-profile evidence. Bind only known cursor-delimited DEX roles; logical
+register indices cannot select transaction accounts. Preserve old decoder first.
+A new isolated parallel Pump buy has independent default-off permission, exact
+canonical input-fee denomination, final-branch remainder, unique-pool and sibling
+pricing isolation controls. Unknown predecessor amounts/DEX bindings/repeated
+pools cannot borrow the outer total or a historical CPI. No whole-plan success
+is inferred from a component estimate. Regenerate only from the hash-pinned IDL;
+production remains Rust with explicit step/byte/vector budgets.

@@ -37,8 +37,8 @@ struct Cohort {
 }
 #[derive(Default)]
 struct Counters {
-    records: [AtomicU64; 10],
-    cohorts: [AtomicU64; 10],
+    records: [AtomicU64; 11],
+    cohorts: [AtomicU64; 11],
     dropped: AtomicU64,
     budget_rejected: AtomicU64,
     oversized: AtomicU64,
@@ -61,6 +61,7 @@ fn index(profile: RouterProfile) -> usize {
         RouterProfile::JupiterPumpFeeSell => 7,
         RouterProfile::PumpIsolatedBuy => 8,
         RouterProfile::OkxPumpSplitSell => 9,
+        RouterProfile::JupiterPumpParallelBuy => 10,
     }
 }
 fn reserve(counter: &AtomicU64, limit: u64) -> bool {

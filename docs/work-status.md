@@ -1,5 +1,76 @@
 # Current work status
 
+## Unified Jupiter RouteV2 phase — offline/Shadow complete, broader coverage OPEN 2026-11-15
+
+User authorized development/no-fund verification and explicitly selected Shadow
+only: no Executor/client simulation in this round. Base main d09c8e940125112e8aec411bd4a9137c9bbf9eb9,
+initially clean. Actual Rust/Cargo1.89.0; no installation/global/default/SDK/
+Cargo.lock/Program/ABI/policy changes or commit/push. See ADR-104 and
+[jupiter-route-v2 compatibility evidence](jupiter-route-v2-compat-2026-11-15.md).
+
+Delivered bounded typed211-variant syntax, logical DAG/minimal dependency closure,
+known PumpV4/DLMMV2 cursor binding, strict two-marker old split compatibility and
+independent default-off jupiter-pump-parallel-buy. Originals3/5 now pass actual
+whole-message extraction;1/2decode but dependencies/bindings remain unsupported
+before ALT repair;4is not Jupiter. No serial impact propagation/unknown wrapper
+acceptance, generic account scan, new stream/event RPC or cold-event rescue.
+Old estimator/Yellowstone/Trigger/Executor/dedup/admission paths retained.
+
+Four read-only configured MONITOR_RPC_URL calls capture atomic current banks
+469691105/469691117 and verify8full fixed images. Both unchanged original V1
+messages and6unsigned amount/funding/minimum controls execute completely offline;
+all8forwarded-input/base/quote/reserve/virtual-reserve comparisons exact. Last
+branch uses net minus preceding floors (1–2lamport difference from naive floor).
+Compact evidence+fixtures hash-pinned together. Prior-slot worker loopback covers
+permission default-off/on, epoch/disconnect invalidation and zero event RPC.
+Full workspace635passed/0failed/3external Surfpool ignored, followed by added real
+original/cohort/forensic regression and23/23router wire tests. Final strict
+all-target Clippy/fmt/diff and3locked/offline Release bins pass. No broad repeat
+of unchanged tests after that evidence/test-only addition.
+
+Effective Shadow10:37:33.747–10:47:33.752UTC (18:37–18:47Beijing),600s after stable
+readiness; source121/121ready,execution READY10–52. Nearest counters22499batches/
+716096transactions/73307intents/0decode rejects,2694unknown state/1034unknown
+impact/89nonmaterial/0material. Exact SQL85positive estimates:82successful
+counterparts/3known failures/0unmatched;77equal movement/35equal quote, differences
+not all attributed.86diagnostic comparisons,0material. New parallel profile has
+ONEreal **two-branch Pump-last** sample:4xRiSxdx…cPXEpZ,slot469698732,baseline
+469698730/version472. Pool/side/forwarded input169635512exact; original cohort
+replays. Quote167872846and rounded movement match; Entry receipt/estimate-ready
+lead232.169/230.935ms. Base output44955254842vs45760245944differs with executed
+pre-reserves; separate executed-slot numerical control reproduces actual output.
+No substitution into original history; exact causal writes remain Unknown.
+Three-branch acceptance remains the fixed-SBF original, not this live sample.
+
+Exact-window45intent rejection warnings/sample queue_dropped45; no observed
+raw-full/429/frame/disconnect warning,NOTzero-loss proof. Diagnostic contention
+28514/export drops0. EventRPCfallback sampled0; background728reads/61minimum-slot
+failures,0rate-limit. Peak RSSSearcher330.93/Monitor9.60/proxy871.62MiB;mean CPU
+20.04/1.20/12.72one-core percent.8local-readiness skips,2selected routes; no Feed
+subscriber means absent Trigger publication/delivery alone is not an IPC defect.
+New profile remains default-off; no major predicted Trigger/client gate pass.
+
+All-profile preflight separately FAILS at Kipseli469615968->469687506; old pin not
+renewed. Explicit jupiter-route-v2 scope passes its8dependencies before/after
+(7upgradeable headers; legacy image verified in captured bank). This read-only
+scope does not accept OKX's changed dependency; default full fence stays closed.
+Owned Searcher/Monitor stopped by10:47:34.155UTC;manual proxy retained. No sends,
+wallet/.env/journal/receipt inspection or account operations. One post-window
+getTransaction audit uses retained original Entry cohort, not new account state.
+
+Evidence:/root/mev/arb-runtime/runs/jupiter-route-shadow-10m-20261115T103102Z-86ff65
+contains SQLite/logs/analysis/original native cohort/input audit/deployment fences/
+cleanup and preserved offline-controlled banks/SBF results (not only/tmp). Final
+workspace log retained there; observation binary hashes recorded. After adding
+live evidence/tests, final3Release rebuild is separate; production Rust sources
+match observation, updated profile evidence/lock are recorded separately.
+
+Next: serial target-prefix/downstream isolation and Token/Token predecessor
+propagation need separate exact evidence;DRSw wrapper remains unknown. Major
+new-profile predicted Trigger/client simulation is unrun per operator scope.
+Kipseli requires separate reacceptance before an all-profile live run. No automatic
+activation, private-config edit or renewed funded Smoke follows this checkpoint.
+
 ## Nine-profile20-minute exploratory Smoke — completed 2026-11-15
 
 Operator manually launched funded client07:36:57UTC after stable readiness;

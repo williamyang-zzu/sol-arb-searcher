@@ -79,3 +79,13 @@ mode, not permission to send; prediction cannot become an executed observation.
   budgets with route-balance-dependent-input. This is NOT an enabled prediction
   profile. Never substitute its declared cap or historical CPI for input proof;
   do not hydrate arbitrary trader accounts or add event RPC to bypass this gate.
+
+- ADR-104 separates the full hash-pinned RouteV2 syntax/DAG from prediction
+  eligibility. Unsupported serial/DEX plans must be classified before ALT hints;
+  decoding more syntax is not permission for whole-chain account hydration.
+  Only fully bound evidenced parallel shapes extend runtime admission. New
+  `jupiter-pump-parallel-buy` is independently default-off (11fixed profile slots),
+  never implied by old split permission. Preserve signer/read-only shared-mint/
+  full-message pricing-write guards and final-branch allocation remainder.
+  Serial/predecessor/repeated-pool and unknown wrapper inputs remain Unknown
+  until separately proven; no signature-wide CPI/account guessing or event RPC.

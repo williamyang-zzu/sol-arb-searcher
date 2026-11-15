@@ -903,6 +903,94 @@ fn split_prep_pricing_transaction(
     }
 }
 
+// Generated coherent state: original parallel role map, synthetic pool/pricing.
+fn parallel_pricing_transaction(direct: &VersionedTransaction) -> VersionedTransaction {
+    use solana_instruction::{AccountMeta, Instruction};
+    let f: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../crates/protocol-adapters/fixtures/jupiter-route-v2-originals.json"
+    ))
+    .unwrap();
+    let ix = &f["rows"][4]["instructions"][4];
+    let keys = transaction::resolve_keys(direct, 100, &[]).unwrap();
+    let source: Vec<_> = direct.message.instructions()[0]
+        .accounts
+        .iter()
+        .map(|i| keys[usize::from(*i)])
+        .collect();
+    let mut replacements = std::collections::BTreeMap::new();
+    for (from, to) in [
+        (53, 0),
+        (54, 1),
+        (55, 2),
+        (56, 3),
+        (57, 4),
+        (58, 5),
+        (59, 6),
+        (60, 7),
+        (61, 8),
+        (62, 11),
+        (63, 12),
+    ] {
+        replacements.insert(
+            ix["accounts"][from]
+                .as_str()
+                .unwrap()
+                .parse::<Address>()
+                .unwrap(),
+            source[to],
+        );
+    }
+    let payer = Pubkey::new_from_array(source[1].to_bytes());
+    let mut data: Vec<_> = ix["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| u8::try_from(v.as_u64().unwrap()).unwrap())
+        .collect();
+    data[8..16].copy_from_slice(&100_000_007u64.to_le_bytes());
+    data[16..24].copy_from_slice(&1u64.to_le_bytes());
+    let instruction = Instruction {
+        program_id: ix["program"].as_str().unwrap().parse().unwrap(),
+        data,
+        accounts: ix["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                let old = v.as_str().unwrap().parse::<Address>().unwrap();
+                let key = *replacements.get(&old).unwrap_or(&old);
+                let pk = Pubkey::new_from_array(key.to_bytes());
+                if [
+                    source[2], source[3], source[4], source[11], source[12], source[19], source[20],
+                ]
+                .contains(&key)
+                {
+                    AccountMeta::new_readonly(pk, false)
+                } else {
+                    AccountMeta::new(pk, pk == payer)
+                }
+            })
+            .collect(),
+    };
+    VersionedTransaction {
+        signatures: direct.signatures.clone(),
+        message: VersionedMessage::Legacy(Message::new(&[instruction], Some(&payer))),
+    }
+}
+
+#[tokio::test]
+async fn parallel_three_buy_is_local_default_off_and_invalidated_on_disconnect() {
+    use arb_protocol_adapters::large_trade::RouterProfile;
+    for allowed in [false, true] {
+        history_prediction_profile(
+            true,
+            false,
+            Some((RouterProfile::JupiterPumpParallelBuy, allowed)),
+        )
+        .await;
+    }
+}
+
 async fn history_prediction_kind(use_v1: bool, routed: bool) {
     history_prediction_profile(use_v1, routed, None).await;
 }
@@ -1073,6 +1161,10 @@ async fn history_prediction_profile(
                 new_profile.unwrap().0
                     == arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpFeeSell,
             )
+        } else if new_profile.unwrap().0
+            == arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpParallelBuy
+        {
+            parallel_pricing_transaction(&tx)
         } else if new_profile.unwrap().0
             == arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpBuy
         {
@@ -1906,4 +1998,43 @@ fn impact_admission_rejects_deep_pool_large_orders_and_dust_but_admits_sub_five_
         predict_signal(&event, &late, policy, 256).is_err(),
         "a post-ingress baseline cannot rescue the target"
     );
+}
+
+#[test]
+fn parallel_buy_cannot_hide_auxiliary_writes_or_extra_business_calls() {
+    let (direct, _) = pricing_fixture();
+    let tx = parallel_pricing_transaction(&direct);
+    let keys = transaction::resolve_keys(&tx, 100, &[]).unwrap();
+    let (_, intent) = transaction::extract_detailed(&tx, &keys).unwrap();
+    let VersionedMessage::Legacy(message) = tx.message else {
+        panic!("fixture")
+    };
+    for duplicate in [false, true] {
+        let mut modified = message.clone();
+        let mut extra = modified.instructions[0].clone();
+        if !duplicate {
+            // Known SystemProgram is benign only without a pricing-state write.
+            let program = Pubkey::new_from_array([0; 32]);
+            let index = modified
+                .account_keys
+                .iter()
+                .position(|k| *k == program)
+                .unwrap();
+            extra.program_id_index = u8::try_from(index).unwrap();
+            let pool_index = modified
+                .account_keys
+                .iter()
+                .position(|k| k.to_bytes() == intent.pool().to_bytes())
+                .unwrap();
+            extra.accounts = vec![u8::try_from(pool_index).unwrap()];
+            extra.data = vec![0];
+        }
+        modified.instructions.push(extra);
+        let changed = VersionedTransaction {
+            signatures: tx.signatures.clone(),
+            message: VersionedMessage::Legacy(modified),
+        };
+        let keys = transaction::resolve_keys(&changed, 100, &[]).unwrap();
+        assert!(transaction::extract_detailed(&changed, &keys).is_err());
+    }
 }

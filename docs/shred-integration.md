@@ -1,5 +1,13 @@
 # Optional Entry-derived signals
 
+Current staged Jupiter extension (ADR-104):
+[bounded RouteV2 syntax, graph and parallel Pump attribution](jupiter-route-v2-compat-2026-11-15.md).
+New `jupiter-pump-parallel-buy` is independent/default-off. Two historical
+parallel originals now extract; serial dependency propagation/unknown wrapper
+coverage remain unaccepted. Syntax decoding does not authorize ALT hydration,
+prediction or early activation. No executed-parser/ABI/admission change. Exact
+offline/remote gate status is recorded in work-status.md.
+
 Latest completed exploratory trial:
 [2026-11-15 nine-profile20-minute Smoke](shred-nine-live-2026-11-15.md).
 167broadcasts/allACK/allreverted,complete arbitrage financials/indexes;all5Bursts
