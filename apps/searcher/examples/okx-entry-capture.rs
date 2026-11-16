@@ -59,7 +59,16 @@ async fn main() {
 #[allow(clippy::too_many_lines)] // Keep the finite capture and its provenance together.
 async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
-    ensure!(args.len() == 2, "absolute new output directory required");
+    ensure!(
+        args.len() == 2 || (args.len() == 3 && args[2] == "--predecessor"),
+        "absolute new output directory, optionally --predecessor"
+    );
+    let predecessor = args.len() == 3;
+    let (signature, target_slot) = if predecessor {
+        ("2y11dLEF7yozWj3BM2Xt8x8FE5qRWMXYLhqr5gkBW1xhCijn4sr1va5tXgTSQ3ifCiyjcJZrAKo5ewWywvSwZRo3",470_075_103_u64)
+    } else {
+        (SIGNATURE, 469_390_620_u64)
+    };
     let out = Path::new(&args[1]);
     ensure!(out.is_absolute(), "absolute output required");
     std::fs::create_dir(out)?;
@@ -69,9 +78,9 @@ async fn run() -> Result<()> {
         .timeout(Duration::from_secs(40))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let target = rpc(&client, &endpoint, "getTransaction", json!([SIGNATURE,{"encoding":"base64","commitment":"confirmed","maxSupportedTransactionVersion":1}])).await?;
+    let target = rpc(&client, &endpoint, "getTransaction", json!([signature,{"encoding":"base64","commitment":"confirmed","maxSupportedTransactionVersion":1}])).await?;
     ensure!(
-        target["slot"] == 469_390_620_u64 && target["meta"]["err"].is_null(),
+        target["slot"] == target_slot && target["meta"]["err"].is_null(),
         "original identity/result"
     );
     let encoded = target["transaction"][0].as_str().context("wire")?;
@@ -80,7 +89,7 @@ async fn run() -> Result<()> {
     batch.extend(STANDARD.decode(encoded)?);
     let tx = wire::decode_batch(&batch)?.transactions.remove(0);
     ensure!(
-        tx.signatures()[0].to_string() == SIGNATURE,
+        tx.signatures()[0].to_string() == signature,
         "signature identity"
     );
     let mut keys: Vec<_> = tx.keys().iter().map(ToString::to_string).collect();
@@ -93,14 +102,18 @@ async fn run() -> Result<()> {
     }
     ensure!(keys.len() <= 256, "key budget");
     let instructions: Vec<_> = tx.instructions().iter().enumerate().map(|(index, ix)| json!({"index":index,"program":keys[usize::from(ix.program_id_index)],"accounts":ix.accounts.iter().map(|i|&keys[usize::from(*i)]).collect::<Vec<_>>(),"data":ix.data})).collect();
-    let row = json!({"sample":1,"signature":SIGNATURE,"slot":target["slot"],"transaction_base64":encoded,"keys":keys,"instructions":instructions,"meta":target["meta"]});
+    let row = json!({"sample":1,"signature":signature,"slot":target["slot"],"transaction_base64":encoded,"keys":keys,"instructions":instructions,"meta":target["meta"]});
     save(&out.join("target.json"), &row)?;
     let programs = [
         OKX,
         "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
         "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
         "3TK9D8aoBFYjYZtKCjciPrVrRStsnvo7KmpcJqDavpaU",
-        "BiSoNHVpsVZW2F7rx2eQ59yQwKxzU5NvBcmKshCSUypi",
+        if predecessor {
+            "ZERor4xhbUycZ6gb9ntrhqscUcZmAbQDjEAtCf4hbZY"
+        } else {
+            "BiSoNHVpsVZW2F7rx2eQ59yQwKxzU5NvBcmKshCSUypi"
+        },
         "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
         "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
         "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",

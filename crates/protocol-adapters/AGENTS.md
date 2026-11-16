@@ -106,3 +106,11 @@ the existing typed projection and compact buy normalization, not a new formula.
 Keep single-Swap,canonical roles,read-only mints and auxiliary pricing isolation.
 Exact-base buy_v2 and multi_hop_swap are not covered. New-deployment controlled
 evidence is separately scoped; old evidence pins must not be silently renewed.
+
+ADR-108 separates complete pinned OKX syntax from supported dependency/binding
+semantics. The dynamic-predecessor buy branch emits no intent until a separately
+verified execution-output adapter exists. Selection quotes are not execution
+outputs; fixed-SBF controls demonstrate context-dependent differences. Preserve
+explicit Unknown, final-branch remainder, old split-sell behavior and separate
+evidence pins. Historical CPI is offline validation only; no runtime SVM/event
+RPC or generic trader-state hydration is authorized by syntax decoding.

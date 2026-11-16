@@ -43,6 +43,7 @@ pub enum Reject {
     UnsupportedProtocol,
     BalanceDependentInput,
     Plan(super::route_v2::Error),
+    OkxPlan(super::okx_plan::Error),
     AccountBinding,
     Dependency,
 }
@@ -57,6 +58,7 @@ impl Reject {
             Self::UnsupportedProtocol => "route-protocol-unsupported",
             Self::BalanceDependentInput => "route-balance-dependent-input",
             Self::Plan(error) => error.stage(),
+            Self::OkxPlan(error) => error.stage(),
             Self::AccountBinding => "route-account-binding-unsupported",
             Self::Dependency => "route-dependency-unsupported",
         }

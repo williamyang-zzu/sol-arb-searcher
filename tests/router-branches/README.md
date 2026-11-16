@@ -218,3 +218,40 @@ pass. All auxiliary mutation/unknown opcode/extra-tail/signature guards remain.
 The new profile is observed by Shadow but requires its own permission in Early;
 old sell/router buy permissions do not enable it. See
 [direct-buy evidence](../../docs/pump-direct-buy-compat-2026-11-16.md).
+
+### OKX outer plan and predecessor controls
+
+ADR-108 adds `okx-predecessor-variants`, `okx-predecessor-oracle` and
+`run-okx-predecessor-svm.py`. They are offline controls, **not** a production
+quote service. The native capture's optional `NEW_DIR --predecessor` selects
+only the fixed public Burst3 signature/slot and ZeroFi image; its default
+original split-sell capture is unchanged. Capture needs separately authorized
+internal MONITOR_RPC_URL loading/three network reads. It discovers current
+images; the SVM driver subsequently requires exact matching separately pinned
+deployment slots/full hashes. A new capture must never silently renew evidence.
+
+```bash
+cargo build --release --locked --offline -p sol-arb-searcher \
+  --example okx-entry-capture --example okx-predecessor-variants \
+  --example okx-predecessor-oracle
+# BANK is an already captured atomic bank, PINS the nine reviewed image records.
+target/release/examples/okx-predecessor-variants BANK NEW_VARIANTS
+python3 tests/router-branches/run-okx-predecessor-svm.py \
+  EXISTING_SOLDERS_0_29_DIR BANK PINS NEW_VARIANTS NEW_RESULTS
+target/release/examples/okx-predecessor-oracle \
+  BANK NEW_VARIANTS NEW_RESULTS NEW_PARITY
+```
+
+Seven unsigned message controls and three explicit local state controls preserve
+the original v1 version. The driver loads no config/wallet and cannot send.
+Known public signer/source funding is local only; all simulations leave their
+bank unchanged. Rust reads outer plans and independently checks native executed
+events; conditional downstream parity does not implement upstream math. Four
+selection quotes differ from real local upstream output. All paths/output names
+are explicit and create-new; raw images/banks remain outside Git.
+
+`generate-okx-schema.py` generates only Rust syntax from the existing pinned
+on-chain IDL, then `cargo fmt --all` formats it. Rust independently sweeps all
+153Dex/20DynamicCandidate payloads, resource/malformed guards, exact original v1,
+dependencies and fixed-bank downstream evidence. No new early permission exists.
+See [open upstream gate](../../docs/okx-predecessor-2026-11-16.md).

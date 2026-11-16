@@ -669,3 +669,21 @@ No event RPC/new stream, Trigger/Monitor schema, Executor or Program change.
 Exact-base buy_v2/multi_hop_swap stay unsupported. Fixed current-bank numerical
 acceptance does not substitute for live profile/Trigger/client acceptance; see
 [direct compact buy evidence](pump-direct-buy-compat-2026-11-16.md).
+
+### OKX predecessor plan syntax (ADR-108, 2026-11-16)
+
+`router/okx_plan` separates pinned outer SwapTob syntax from account binding
+and upstream execution-output dependencies. Complete153Dex/20DynamicCandidate
+syntax does not authorize all those protocols. The evidenced dynamic
+USDC→WSOL→parallel Pump/Meteora plan cannot use its outer USDC total, final Token
+quote, selection quote or historical CPI as an exact Pump input. Recognized
+inputs currently reject `route-upstream-quote-unavailable`; no new profile or
+allowlist value exists. Old split-sell and executed fallback remain intact.
+
+Seven fixed-image successful controls verify conditional downstream parity;
+four selection quotes differ from executed upstream output. The production
+Kipseli/ZeroFi execution-output adapter and qualified complete upstream cohort
+remain open. No event RPC/new stream/local SVM dependency is introduced.
+User selected pure Rust protocol quoting; incomplete upstream protocols retain
+executed fallback. Local SBF stays an offline validation oracle only.
+See [scope and numerical controls](okx-predecessor-2026-11-16.md).

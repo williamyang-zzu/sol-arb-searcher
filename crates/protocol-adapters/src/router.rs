@@ -8,6 +8,7 @@ use crate::{
     meteora, pump, token,
 };
 pub mod compat;
+pub mod okx_plan;
 pub mod route_v2;
 use arb_contracts::{Address, TriggerVenue};
 

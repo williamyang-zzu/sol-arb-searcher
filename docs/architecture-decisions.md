@@ -3174,3 +3174,38 @@ An all-profile fence cannot certify mutually different historical deployment
 pins. Original Legacy input and six complete current-bank SBF comparisons are
 separate from historical replay, live early admission and client acceptance.
 See [direct compact buy evidence](pump-direct-buy-compat-2026-11-16.md).
+
+## ADR-108 — Separate OKX outer syntax and predecessor execution amounts
+
+Date:2026-11-16. Status:accepted bounded syntax/dependency implementation;
+upstream production quote and activation remain unimplemented/unaccepted.
+
+The next OKX specimen has an explicit outer dynamic USDC→WSOL hop followed by
+parallel Pump/Meteora buys. Decode the complete existing hash-pinned on-chain
+schema in bounded generated Rust, then bind only evidenced routing/account
+semantics. Represent declared input and predecessor output dependencies
+separately. Do not interpret route bytes as account indices or scan CPI metadata
+to construct a live plan. Historical CPI remains independent validation only.
+
+Preserve the old171byte split-sell path. The new83role topology has no early
+profile, new permission, TargetIntent or production account hydration; classify
+missing upstream execution output explicitly and retain executed fallback.
+No Yellowstone, Trigger, Executor, Program/ABI, fee/scheduling policy, event RPC
+or stream change. Separate new evidence hashes from old deployment pins.
+
+Fixed-image controls show selection quotes can differ from actual upstream
+outputs, even with the same amount and Kipseli CPI payload. Clock expiry and
+candidate execution failures also matter. Therefore selection quote, declared
+budget, approximate conversion and historical execution output cannot substitute
+for a version-specific upstream execution-output adapter on the qualified
+immutable cohort. Final allocation floors the nonfinal Pump share and gives
+DLMM the remainder; valid allocation alone is not valid upstream evidence.
+
+Seven successful whole-message controls verify downstream allocation/Pump
+numeric/DLMM movement parity conditionally on independently executed upstream
+output; they do not implement its live calculation. User explicitly selected
+pure Rust protocol quoting and executed fallback for incomplete upstream
+adapters. Production SBF quote components/runtime dependencies are outside this
+extension; the existing local SBF engine is an offline validation oracle only.
+Pure Rust adapters require independently established schemas/math/context.
+See [controlled evidence and open gates](okx-predecessor-2026-11-16.md).

@@ -106,3 +106,9 @@ mode, not permission to send; prediction cannot become an executed observation.
   instruction and stays unsupported. Preserve actual user signer, readonly
   shared mints, complete auxiliary pricing isolation and all old dispatch paths.
   Add audit index13/14slots without changing old indices, queues or wire schema.
+
+- ADR-108 OKX outer-plan decoding does not add an early profile. Keep
+  `route-upstream-quote-unavailable` distinct from malformed plans; selection
+  quotes and historical CPI cannot supply missing live inputs. No target intent,
+  new state subscription/event RPC or runtime SVM is added. Offline conditional
+  Pump/DLMM parity is not upstream quote, predicted Trigger or client acceptance.

@@ -67,6 +67,16 @@ pub(super) fn decode(instructions: &[Instruction<'_>]) -> Result<Attributed, Rej
     let [(index, ix)] = calls.as_slice() else {
         return Err(Reject::Envelope);
     };
+    // Preserve the old exact-input profile first. A parsed predecessor plan
+    // cannot emit an intent while its upstream quote remains unavailable.
+    if ix.data.len() != 171 {
+        let plan = crate::router::okx_plan::Plan::decode(ix.data).map_err(Reject::OkxPlan)?;
+        crate::router::okx_plan::binding::predecessor(&plan, &ix.accounts)
+            .map_err(Reject::OkxPlan)?;
+        return Err(Reject::OkxPlan(
+            crate::router::okx_plan::Error::MissingOutput,
+        ));
+    }
     let amount = split_amount(ix.data)?;
     let a = &ix.accounts;
     if a.len() != 116 {

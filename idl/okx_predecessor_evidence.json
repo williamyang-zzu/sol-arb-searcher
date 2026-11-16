@@ -1,0 +1,72 @@
+{
+  "official_idl": false,
+  "scope": "outer-plan syntax, amount dependencies and offline controlled evidence; no upstream runtime quote or early permission",
+  "source_signature": "2y11dLEF7yozWj3BM2Xt8x8FE5qRWMXYLhqr5gkBW1xhCijn4sr1va5tXgTSQ3ifCiyjcJZrAKo5ewWywvSwZRo3",
+  "source_slot": 470075103,
+  "snapshot_slot": 470096575,
+  "historical_prestate": false,
+  "syntax_idl": "idl/okx_router.json",
+  "syntax_idl_sha256": "2984309d31f11ed1ce0c3cb563c824ab196c9e68cb3a3ab540fd12b1bd94ec13",
+  "account_count": 83,
+  "instruction_bytes": 104,
+  "runtime_quote_implemented": false,
+  "amount_dependency": "declared USDC input -> dynamic upstream executed WSOL output -> Pump floor share + DLMM remainder",
+  "candidate_selection_quote_is_not_execution_output": true,
+  "controlled_programs": [
+    {
+      "code_sha256": "1ca9fb7cbb9f67837af2ebdffddd583bcca5f4b6f80e400c56a5f990a39e609a",
+      "deployment_slot": 467648565,
+      "program": "proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u"
+    },
+    {
+      "code_sha256": "b66918d6b1300c8698acd1b92ad1d76ddc2832c7cd2ca3231f450f7f203ab5f1",
+      "deployment_slot": 469811067,
+      "program": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+    },
+    {
+      "code_sha256": "d296c6771cec945601027613ca637c1be6721044c5859009d41c453477844c1f",
+      "deployment_slot": 423977638,
+      "program": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+    },
+    {
+      "code_sha256": "3bd873eaa4d08106a3d356aaa1e8be3745ed54b47f7896ca47a019332c58a8fc",
+      "deployment_slot": 470068239,
+      "program": "3TK9D8aoBFYjYZtKCjciPrVrRStsnvo7KmpcJqDavpaU"
+    },
+    {
+      "code_sha256": "535dbb8ab1d2783298be01ad76f5d2d14f6f80aaf7a6cc8a047e1cf61bd8d4de",
+      "deployment_slot": 464575172,
+      "program": "ZERor4xhbUycZ6gb9ntrhqscUcZmAbQDjEAtCf4hbZY"
+    },
+    {
+      "code_sha256": "4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e",
+      "deployment_slot": 456132171,
+      "program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+    },
+    {
+      "code_sha256": "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
+      "deployment_slot": 419472000,
+      "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "code_sha256": "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d",
+      "deployment_slot": 460497271,
+      "program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "code_sha256": "6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d",
+      "deployment_slot": null,
+      "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    }
+  ],
+  "fixtures": [
+    {
+      "path": "crates/protocol-adapters/fixtures/okx-predecessor-original.json",
+      "sha256": "c197b6d7c9384963490fb733605eab0a1193210ab2cc6d6203463200306e85bb"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/okx-predecessor-controlled.json",
+      "sha256": "5e373808ce9dbedb0c69c45d456e357f0be10ac97392aabc14e5170b4cd4b6f7"
+    }
+  ]
+}

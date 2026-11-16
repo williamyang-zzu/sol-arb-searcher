@@ -159,3 +159,9 @@ idl_sha256 = "d5dc03cf24607eefe656abc65c307cddcb7fcc20f2c3c5658be5c55eb5c1a670"
 source = "official-compact-schema-and-controlled-direct-input-evidence"
 idl_path = "idl/pump_buy_exact_quote_v2_supported.json"
 idl_sha256 = "cd2ae12911257132e0710b20bb10b39068ea1cbe8b6b6218592edd419ee8648d"
+
+# Outer syntax/dependency evidence only; no enabled upstream quote profile.
+[okx_predecessor_evidence]
+source = "fixed-deployment-unsupported-upstream-quote-evidence-not-official-idl"
+idl_path = "idl/okx_predecessor_evidence.json"
+idl_sha256 = "d4c822641751cf0f973abaf51e42d1294d5db230785be1759d5dc4056cf145de"

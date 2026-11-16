@@ -1,5 +1,53 @@
 # Current work status
 
+## OKX outer plan / predecessor extension — partial implementation, upstream gate OPEN 2026-11-16
+
+User confirmed outer-plan parsing -> explicit amount dependencies -> supported
+upstream output -> existing Pump/Meteora predictors; historical inner data is
+validation only. Base main98cbe0cb9eae82dd1a2f13f264f775aa114473b8,initially clean.
+ADR-108 implements bounded generated Rust syntax from the unchanged pinned OKX
+IDL:153Dex/20DynamicCandidate variants,4096bytes/16per-vector/128total elements.
+The original v1/Burst3 plan is decoded without metadata; supported83role binding
+and declared/share/remainder dependencies are explicit. Old171byte split-sell
+path preserved. New branch emits no TargetIntent/early permission; it reports
+route-upstream-quote-unavailable while existing executed fallback remains.
+No event RPC/new stream/trader hydration,Yellowstone/Trigger/Executor/Program,
+Cargo.lock/toolchain,real configuration or policy change.
+
+Three authorized native MONITOR_RPC_URL reads captured original+atomic current
+bank470096575/66accounts/nine fixed images. Reused existing local solders0.29.0,
+no installation.10offline original-v1/unsigned local controls:7complete successes,
+3upstream failures. All7allocations/Pump numeric fields/DLMM input+Bin movements
+match existing estimators exactly using independent SBF upstream outputs only
+as OFFLINE oracle inputs. Current funded local bank is not historical prestate
+or qualified pre-Entry state. All banks unchanged after simulation.
+
+**New necessary upstream proof:**4selection quotes differ from actual output by
+about0.02%;Forced Kipseli with same declared input/CPI bytes also differs from
+original. Do not infer a universal discount or use quote-as-execution output.
+Forced ZeroFi and Auto after empty Kipseli vault fail custom5;clock+100slots
+rejects6100/no viable candidate. New Kipseli/ZeroFi production execution-output
+math/full context/cohort is NOT implemented/accepted. No real Shadow/client/send
+claim. Native SBF controls establish conditional downstream composition only.
+Separate evidence/fixture hashes added; old profile/deployment pins retained.
+User selected pure Rust protocol quoting; incomplete upstream adapters retain
+Yellowstone executed fallback. Production SBF/runtime dependencies are excluded
+from this extension. The existing local SBF engine remains an offline oracle
+only; no new profile/configuration is needed for this decision.
+
+Verification:targeted protocol10/old OKX wire6/new wire3pass. Final workspace
+673passed/0failed/3external Surfpool cases ignored/not run. First workspace
+attempt failed two loopback socket binds under sandbox OperationNotPermitted;
+permission-allowed local regression passes,including Monitor pressure227.01s.
+Strict workspace/all-target Clippy,fmt/diff and three explicit locked/offline
+Release applications pass. Actual project-selected Rust/Cargo1.89.0 unchanged.
+No service startup,send/ATA action,private config/wallet inspection,commit/push.
+[Exact evidence and open gates](okx-predecessor-2026-11-16.md).
+Evidence:/root/mev/arb-runtime/runs/okx-predecessor-repair-20261116T102306Z-f31f22.
+Next:establish version-specific pure Rust upstream schemas/math/context with
+controlled parity before any new predicted Trigger/Shadow/client acceptance.
+Until then,retain the explicit unavailable classification and executed fallback.
+
 ## Thirteen-profile exploratory mainnet Smoke — complete 2026-11-16
 
 User authorized13permissions including new limit/extended/direct-compact branches,
