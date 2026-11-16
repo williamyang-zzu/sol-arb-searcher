@@ -1,5 +1,51 @@
 # Current work status
 
+## Thirteen-profile exploratory mainnet Smoke — complete 2026-11-16
+
+User authorized13permissions including new limit/extended/direct-compact branches,
+then manually launched Executor. Base main d89a6b95e36201b8a7d17c796b86170f9b86fcf8;
+clean before preparation. Actual Rust/Cargo1.89.0; three locked/offline Linux
+Release apps rebuilt. 1200s effective08:53:43.913–09:13:43.913UTC/
+16:53:43.913–17:13:43.913Asia/Shanghai; wallet startup22.098s excluded.
+Original envelope retained:1s/50attempts,Burst spacing20ms,total30000,newATA60;
+existing wallet creation/guarded-close/fund limits and protections retained.
+
+144Material Events/7Triggers/3Bursts/2Tokens.136unique broadcasts,136ACK,
+136NoProfitableDirection rollbacks;0successful/QuoteIncomplete/expired/unknown.
+All terminal/details/financial/index complete; fee694280lamports,paid tip0,
+arbitrage gross0/net-694280lamports. CU P50/P9571133/72327;integer-ms ACK0/1.
+All7Triggers and3Bursts executed fallback.3wallet-not-ready skips;one further
+same-target Trigger refreshes Burst3context without restarting. Local
+detection→first-submit75/18/29ms;first transactions land1/2/2slots after targets.
+Live fallback traces:ALT unavailable;unknown outer target;unsupported OKX route.
+Retrospective loaded-ALT extraction still rejects all3,not an early-time proof.
+
+Exactly1major prediction has successful counterpart but is skipped by local
+route readiness;later executed local validation finds empty Meteora quote windows.
+7397ordinary+material prediction observations→6536successful counterparts/
+861known failed/0unmatched;not7397major signals. Receipt lead P50/P95133.116/
+249.314ms. New direct compact profile622recognized/80estimated;78unique successful
+counterparts,77exact quote/76rounded movement matches,2Unknown. Limit/extended
+no recorded identities;new qualified Trigger/client gates remain OPEN.
+
+Source240/240ready;SearcherREADY59–62,eventRPCfallback0. Background1356reads/
+373minimum-slot failures/0rate-limit. Exact-window354intent drops;no observed
+raw-full/reconnect/429/frame warning;diagnostic contention62853 means not lossless.
+Wallet lifecycle27creates/23closes;8diagnostic samples READY0 then recovery.
+Exact maintenance paid-fee/rent totals Unknown;not included in arbitrage fees.
+All four exits0,SQLiteOK,sequence gaps0,source/binary hashes unchanged.
+Owned apps stopped09:13:47.573UTC;manual proxy retained. No repeat/extension.
+
+Pre-handoff Kipseli upgrade469687506→470068239 reviewed in atomic bank470070325:
+5same-bank code controls identical,4Pump components numerically exact;original
+fails pre-Pump,0Kipseli invocation/whole-route success. Only run-local operational
+fence updated;historical specs/locks untouched.15reviewed headers match before/
+after. This narrow evidence does not certify all profiles/new live gates.
+No production source/SDK/ABI/Program/config change,install,commit/push.
+[Complete result and public samples](shred-thirteen-live-2026-11-16.md).
+Evidence:/root/mev/arb-runtime/runs/shred-thirteen-live-20m-20261116T083529Z-8558c0.
+Next:scoped wallet READY/ALT/router-boundary work;no incomplete chain results.
+
 ## Burst7 standalone compact buy repair — complete, live profile gates OPEN 2026-11-16
 
 User authorized minimal direct buy_exact_quote_in_v2 repair. Base main
