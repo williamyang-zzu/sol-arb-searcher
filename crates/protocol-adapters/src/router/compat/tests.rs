@@ -2,6 +2,107 @@ use super::*;
 use crate::impact::ImpactMovement;
 use serde_json::Value;
 
+fn compact_buy_original() -> Value {
+    serde_json::from_str::<Value>(include_str!(
+        "../../../fixtures/pump-direct-buy-original.json"
+    ))
+    .unwrap()["original"]
+        .clone()
+}
+
+#[test]
+fn direct_compact_exact_quote_buy_matches_official_schema_and_keeps_exact_input() {
+    let row = compact_buy_original();
+    let d = data(&row);
+    let result = decode(&instructions(&row, &d)).unwrap();
+    assert_eq!(result.instruction_index, 6);
+    assert_eq!(result.consumed, vec![6]);
+    assert_eq!(
+        result.intent.router_profile(),
+        Some(RouterProfile::PumpBuyExactQuoteV2)
+    );
+    assert_eq!(result.intent.pool().to_string(), row["expected"]["pool"]);
+    let TargetIntent::Routed(intent) = result.intent else {
+        panic!("typed projection")
+    };
+    assert_eq!(intent.0.amount, 19_166_000_000);
+    assert!(!intent.0.amount_is_output);
+    assert_eq!(intent.0.input_index, 1);
+    let idl: Value =
+        serde_json::from_str(include_str!("../../../../../idl/pump_amm_entry_v2.json")).unwrap();
+    let ix = idl["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "buy_exact_quote_in_v2")
+        .unwrap();
+    assert_eq!(
+        ix["discriminator"],
+        serde_json::json!(compact_buy::BUY_EXACT_QUOTE_V2)
+    );
+    assert_eq!(ix["accounts"].as_array().unwrap().len(), 17);
+}
+
+#[test]
+fn direct_compact_buy_rejects_truncated_extra_unknown_zero_and_noncanonical_roles() {
+    let row = compact_buy_original();
+    let d = data(&row);
+    for length in 0..24 {
+        let mut bad = d.clone();
+        bad[6].truncate(length);
+        assert!(decode(&instructions(&row, &bad)).is_err());
+    }
+    let mut bad = d.clone();
+    bad[6].push(0);
+    assert!(decode(&instructions(&row, &bad)).is_err());
+    let mut bad = d.clone();
+    bad[6][..8].copy_from_slice(&[184, 23, 238, 97, 103, 197, 211, 61]);
+    assert!(
+        decode(&instructions(&row, &bad)).is_err(),
+        "exact-base buy_v2 is not exact quote input"
+    );
+    let mut bad = d.clone();
+    bad[6][8..16].fill(0);
+    assert!(decode(&instructions(&row, &bad)).is_err());
+    for pos in [2, 4, 9, 10, 11, 12, 13, 15, 16] {
+        let mut calls = instructions(&row, &d);
+        calls[6].accounts[pos] = Address::new([199; 32]);
+        assert!(decode(&calls).is_err(), "role {pos}");
+    }
+    for count in [16, 18] {
+        let mut calls = instructions(&row, &d);
+        calls[6].accounts.resize(count, Address::new([199; 32]));
+        assert!(decode(&calls).is_err());
+    }
+    let mut calls = instructions(&row, &d);
+    let extra = Instruction {
+        program: calls[6].program,
+        accounts: calls[6].accounts.clone(),
+        data: calls[6].data,
+    };
+    calls.push(extra);
+    assert!(
+        decode(&calls).is_err(),
+        "multiple Pump swaps must stay closed"
+    );
+}
+
+#[test]
+fn direct_compact_buy_excludes_every_auxiliary_alias_of_complete_pricing_state() {
+    let row = compact_buy_original();
+    let d = data(&row);
+    let calls = instructions(&row, &d);
+    let deps = decode(&calls).unwrap().intent.prediction_dependencies();
+    assert_eq!(deps.len(), 6);
+    for pos in [1, 4, 5, 6, 9, 10, 11, 12, 14, 15, 16] {
+        for dep in &deps {
+            let mut bad = instructions(&row, &d);
+            bad[6].accounts[pos] = *dep;
+            assert!(decode(&bad).is_err(), "auxiliary role {pos}");
+        }
+    }
+}
+
 fn fixture() -> Value {
     serde_json::from_str(include_str!(
         "../../../fixtures/router-original-targets.json"
@@ -272,6 +373,202 @@ fn data(row: &Value) -> Vec<Vec<u8>> {
         .iter()
         .map(|ix| bytes(&ix["data"]))
         .collect()
+}
+
+fn limit_original() -> Value {
+    serde_json::from_str::<Value>(include_str!("../../../fixtures/pump-limit-original.json"))
+        .unwrap()["original"]
+        .clone()
+}
+
+fn extended_original() -> Value {
+    serde_json::from_str::<Value>(include_str!(
+        "../../../fixtures/axiom-extended-original.json"
+    ))
+    .unwrap()["original"]
+        .clone()
+}
+
+#[test]
+fn extended_axiom_has_independent_exact_input_and_keeps_old_buy_shape_closed() {
+    let row = extended_original();
+    let d = data(&row);
+    let calls = instructions(&row, &d);
+    let result = decode(&calls).unwrap();
+    assert_eq!(result.instruction_index, 1);
+    assert_eq!(result.consumed, vec![0, 1]);
+    assert_eq!(
+        result.intent.router_profile(),
+        Some(RouterProfile::AxiomPumpExtendedBuy)
+    );
+    let TargetIntent::Routed(intent) = result.intent else {
+        panic!("routed")
+    };
+    assert_eq!(intent.0.amount, 12_870_000_000);
+    assert_eq!(intent.0.pool.to_string(), row["expected"]["pool"]);
+    assert!(axiom_buy(&calls[1].accounts, &d[1]).is_err());
+    for len in 0..23 {
+        let mut bad = d.clone();
+        bad[1].truncate(len);
+        assert!(decode(&instructions(&row, &bad)).is_err());
+    }
+    let mut bad = d.clone();
+    bad[1].push(0);
+    assert!(decode(&instructions(&row, &bad)).is_err());
+    for len in 0..10 {
+        let mut bad = d.clone();
+        bad[0].truncate(len);
+        assert!(decode(&instructions(&row, &bad)).is_err());
+    }
+    for pos in [0, 17, 18, 19, 20, 21, 22] {
+        let mut bad = d.clone();
+        bad[1][pos] ^= 1;
+        assert!(decode(&instructions(&row, &bad)).is_err(), "byte {pos}");
+    }
+    for pos in [0, 1, 9] {
+        let mut bad = d.clone();
+        bad[0][pos] ^= 1;
+        assert!(decode(&instructions(&row, &bad)).is_err());
+    }
+    for pos in [1, 9] {
+        let mut bad = d.clone();
+        bad[1][pos..pos + 8].fill(0);
+        assert!(decode(&instructions(&row, &bad)).is_err());
+    }
+    let mut bad = instructions(&row, &d);
+    bad.swap(0, 1);
+    assert!(decode(&bad).is_err());
+    let mut bad = instructions(&row, &d);
+    bad[1].accounts.push(Address::new([199; 32]));
+    assert!(decode(&bad).is_err());
+}
+
+#[test]
+fn extended_axiom_rejects_all_auxiliary_pricing_aliases_and_unknown_distribution_roles() {
+    let row = extended_original();
+    let d = data(&row);
+    let calls = instructions(&row, &d);
+    let deps = decode(&calls).unwrap().intent.prediction_dependencies();
+    for pos in 0..32 {
+        if [6, 8, 9, 13, 14, 19].contains(&pos) {
+            continue;
+        }
+        for dep in &deps {
+            let mut bad = instructions(&row, &d);
+            bad[1].accounts[pos] = *dep;
+            assert!(decode(&bad).is_err(), "alias {pos}");
+        }
+    }
+    for pos in [
+        2, 3, 4, 5, 7, 10, 12, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    ] {
+        let mut bad = instructions(&row, &d);
+        bad[1].accounts[pos] = Address::new([199; 32]);
+        assert!(decode(&bad).is_err(), "role {pos}");
+    }
+    for pos in 0..5 {
+        let mut bad = instructions(&row, &d);
+        bad[0].accounts[pos] = Address::new([199; 32]);
+        assert!(decode(&bad).is_err());
+    }
+}
+
+#[test]
+fn limit_order_embedded_plan_is_scoped_and_has_exact_first_leg_input() {
+    let row = limit_original();
+    let data = data(&row);
+    let calls = instructions(&row, &data);
+    let result = decode(&calls).unwrap();
+    let TargetIntent::Routed(intent) = result.intent else {
+        panic!("routed")
+    };
+    assert_eq!(result.instruction_index, 1);
+    assert_eq!(result.consumed, vec![1]);
+    assert_eq!(intent.2, Some(RouterProfile::PumpAppLimitSell));
+    assert_eq!(intent.0.amount, 6_570_076_048_241);
+    assert_eq!(intent.0.pool.to_string(), row["expected"]["pool"]);
+    let plan = super::super::route_v2::Plan::decode(&data[1][20..]).unwrap();
+    assert!(
+        super::super::route_v2::binding::BoundPlan::bind(&plan, &calls[1].accounts[18..]).is_err(),
+        "new wrapper cannot widen ordinary Jupiter binding"
+    );
+    let mut ordinary = calls[1].accounts[18..].to_vec();
+    ordinary[7] = super::super::program_id();
+    ordinary[29] = ordinary[0];
+    assert_eq!(
+        super::super::route_v2::binding::BoundPlan::bind(&plan, &ordinary).unwrap_err(),
+        super::super::route_v2::binding::BindError::UnsupportedDex,
+        "even a normal Jupiter header/keeper cannot enable terminal ZeroFi"
+    );
+}
+
+#[test]
+fn limit_order_rejects_truncation_tail_flags_fee_and_unknown_routing() {
+    let row = limit_original();
+    let data = data(&row);
+    for len in 0..74 {
+        let mut bad = data.clone();
+        bad[1].truncate(len);
+        assert!(decode(&instructions(&row, &bad)).is_err(), "length {len}");
+    }
+    let mut bad = data.clone();
+    bad[1].push(0);
+    assert!(decode(&instructions(&row, &bad)).is_err());
+    for index in [
+        0, 16, 17, 18, 19, 20, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
+        63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73,
+    ] {
+        let mut bad = data.clone();
+        bad[1][index] ^= 1;
+        assert!(decode(&instructions(&row, &bad)).is_err(), "byte {index}");
+    }
+    for offset in [28, 36] {
+        let mut bad = data.clone();
+        bad[1][offset..offset + 8].fill(0);
+        assert!(decode(&instructions(&row, &bad)).is_err());
+    }
+    for len in 0..86 {
+        let mut bad = instructions(&row, &data);
+        bad[1].accounts.truncate(len);
+        assert!(decode(&bad).is_err());
+    }
+    let mut bad = instructions(&row, &data);
+    bad[1].accounts.push(Address::new([99; 32]));
+    assert!(decode(&bad).is_err());
+    let mut bad = instructions(&row, &data);
+    bad.push(Instruction {
+        program: address(PUMP_APP),
+        accounts: bad[1].accounts.clone(),
+        data: &data[1],
+    });
+    assert!(decode(&bad).is_err());
+}
+
+#[test]
+fn limit_order_all_unselected_roles_exclude_every_complete_pricing_dependency() {
+    let row = limit_original();
+    let data = data(&row);
+    let calls = instructions(&row, &data);
+    let deps = decode(&calls).unwrap().intent.prediction_dependencies();
+    for index in 0..86 {
+        if [2, 7, 21, 30, 32, 33, 37, 38, 43, 56].contains(&index) {
+            continue;
+        }
+        for dep in &deps {
+            let mut bad = instructions(&row, &data);
+            bad[1].accounts[index] = *dep;
+            assert!(decode(&bad).is_err(), "alias at {index} for {dep}");
+        }
+    }
+    for index in [
+        4, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        31, 39, 40, 41, 42, 43, 45, 46, 47, 48, 49, 54, 55, 56, 57, 59, 60, 61, 62, 63, 64, 65, 69,
+        70, 77, 78, 79, 80, 81, 82, 83, 84, 85,
+    ] {
+        let mut bad = instructions(&row, &data);
+        bad[1].accounts[index] = Address::new([199; 32]);
+        assert!(decode(&bad).is_err(), "role {index}");
+    }
 }
 
 #[test]

@@ -1,13 +1,17 @@
 //! Fixed-deployment, single-Swap input profiles. See protocol-versions.lock.
 //! Execution metadata is evidence for fixtures, never an input to this decoder.
+mod compact_buy;
 mod dflow;
+mod extended_buy;
 mod isolated_buy;
+mod limit_sell;
 mod okx;
 mod parallel;
 mod sell_v2;
 mod split_prep;
 #[cfg(test)]
 mod tests;
+pub use compact_buy::is_buy_exact_quote_v2;
 pub use dflow::PROGRAM as DFLOW;
 pub use okx::PROGRAM as OKX;
 pub use sell_v2::{is_fee_sell_plan, is_sell_v2};
@@ -120,6 +124,12 @@ pub fn decode(instructions: &[Instruction<'_>]) -> Result<Attributed, Reject> {
     {
         return sell_v2::direct_envelope(instructions);
     }
+    if instructions
+        .iter()
+        .any(|ix| ix.program == pump::program_id() && is_buy_exact_quote_v2(ix.data))
+    {
+        return compact_buy::direct_envelope(instructions);
+    }
     let wrappers = instructions
         .iter()
         .enumerate()
@@ -165,7 +175,11 @@ pub fn decode(instructions: &[Instruction<'_>]) -> Result<Attributed, Reject> {
         return Ok(Attributed {
             instruction_index: *index,
             consumed: vec![*index],
-            intent: app_sell(&ix.accounts, ix.data)?,
+            intent: if ix.data.starts_with(&limit_sell::EXECUTE) {
+                limit_sell::decode(&ix.accounts, ix.data)?
+            } else {
+                app_sell(&ix.accounts, ix.data)?
+            },
         });
     }
     let [(setup_index, setup), (index, ix)] = wrappers.as_slice() else {
@@ -197,6 +211,16 @@ pub fn decode(instructions: &[Instruction<'_>]) -> Result<Attributed, Reject> {
             instruction_index: *index,
             consumed: vec![*setup_index, *index],
             intent,
+        });
+    }
+    if extended_buy::is_branch(ix.data) {
+        if *setup_index >= *index {
+            return Err(Reject::Envelope);
+        }
+        return Ok(Attributed {
+            instruction_index: *index,
+            consumed: vec![*setup_index, *index],
+            intent: extended_buy::decode(&ix.accounts, ix.data, &setup.accounts, setup.data)?,
         });
     }
     let intent = axiom_sell(&ix.accounts, ix.data)?;

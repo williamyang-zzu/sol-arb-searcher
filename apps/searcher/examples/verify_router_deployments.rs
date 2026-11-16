@@ -41,15 +41,24 @@ async fn run() -> Result<()> {
     let output = PathBuf::from(args.next().context("output required")?);
     ensure!(output.is_absolute(), "absolute output required");
     let scoped = match args.next() {
-        None => false,
+        None => None,
         Some(flag) => {
+            let scope = args.next();
             ensure!(
                 flag == "--scope"
-                    && args.next().as_deref() == Some(std::ffi::OsStr::new("jupiter-route-v2"))
+                    && matches!(
+                        scope.as_deref().and_then(|s| s.to_str()),
+                        Some(
+                            "jupiter-route-v2"
+                                | "pump-app-limit-sell"
+                                | "axiom-pump-extended-buy"
+                                | "pump-buy-exact-quote-v2"
+                        )
+                    )
                     && args.next().is_none(),
                 "invalid fixed evidence scope"
             );
-            true
+            scope
         }
     };
     let spec: Value = serde_json::from_str(include_str!("../../../idl/pump_app_supported.json"))?;
@@ -57,9 +66,16 @@ async fn run() -> Result<()> {
         .as_array()
         .context("pinned programs")?
         .clone();
-    if scoped {
-        let current: Value =
-            serde_json::from_str(include_str!("../../../idl/jupiter_route_v2_supported.json"))?;
+    if let Some(scope) = scoped.as_deref().and_then(|s| s.to_str()) {
+        let current: Value = serde_json::from_str(if scope == "pump-app-limit-sell" {
+            include_str!("../../../idl/pump_app_limit_supported.json")
+        } else if scope == "axiom-pump-extended-buy" {
+            include_str!("../../../idl/axiom_extended_buy_supported.json")
+        } else if scope == "pump-buy-exact-quote-v2" {
+            include_str!("../../../idl/pump_buy_exact_quote_v2_supported.json")
+        } else {
+            include_str!("../../../idl/jupiter_route_v2_supported.json")
+        })?;
         programs.clone_from(
             current["controlled_programs"]
                 .as_array()
@@ -90,6 +106,39 @@ async fn run() -> Result<()> {
             dflow["controlled_programs"]
                 .as_array()
                 .context("DFlow controlled programs")?
+                .iter()
+                .cloned(),
+        );
+        let limit: Value =
+            serde_json::from_str(include_str!("../../../idl/pump_app_limit_supported.json"))?;
+        programs.extend(
+            limit["controlled_programs"]
+                .as_array()
+                .context("limit-order controlled programs")?
+                .iter()
+                .cloned(),
+        );
+    }
+    let extended: Value = serde_json::from_str(include_str!(
+        "../../../idl/axiom_extended_buy_supported.json"
+    ))?;
+    if scoped.is_none() {
+        programs.extend(
+            extended["controlled_programs"]
+                .as_array()
+                .context("extended Axiom pins")?
+                .iter()
+                .cloned(),
+        );
+        // Evidence from different Pump deployments cannot certify one current
+        // all-profile deployment. Scoped checks keep that boundary explicit.
+        let compact: Value = serde_json::from_str(include_str!(
+            "../../../idl/pump_buy_exact_quote_v2_supported.json"
+        ))?;
+        programs.extend(
+            compact["controlled_programs"]
+                .as_array()
+                .context("compact buy pins")?
                 .iter()
                 .cloned(),
         );
@@ -165,7 +214,7 @@ async fn run() -> Result<()> {
             anyhow::bail!("deployment changed");
         }
     }
-    let report = json!({"matched":true,"source":"MONITOR_RPC_URL","read_only_rpc_calls":1,"programs_checked":pinned.len(),"context_slot":body["result"]["context"]["slot"],"pins":pinned,"full_code_hashes_from_fixed_bank":true,"continuous_upgrade_watch":false,"scope":if scoped {"jupiter-route-v2"}else{"all-profiles"}});
+    let report = json!({"matched":true,"source":"MONITOR_RPC_URL","read_only_rpc_calls":1,"programs_checked":pinned.len(),"context_slot":body["result"]["context"]["slot"],"pins":pinned,"full_code_hashes_from_fixed_bank":true,"continuous_upgrade_watch":false,"scope":scoped.as_deref().and_then(|s|s.to_str()).unwrap_or("all-profiles")});
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

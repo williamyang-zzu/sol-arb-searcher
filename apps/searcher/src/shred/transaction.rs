@@ -267,6 +267,8 @@ pub fn extract_detailed(
                 router::compat::is_wrapper(*program)
                     || router::compat::is_isolation_wrapper(*program)
                     || (*program == pump::program_id() && router::compat::is_sell_v2(&ix.data))
+                    || (*program == pump::program_id()
+                        && router::compat::is_buy_exact_quote_v2(&ix.data))
                     || (*program == router::program_id()
                         && ((ix.accounts.len() == 30 && ix.data.len() == 40)
                             || router::compat::is_supported_split_plan(&ix.data)
@@ -366,6 +368,9 @@ fn validate_new_profile_signer(
                 | RouterProfile::PumpIsolatedBuy
                 | RouterProfile::OkxPumpSplitSell
                 | RouterProfile::JupiterPumpParallelBuy
+                | RouterProfile::PumpAppLimitSell
+                | RouterProfile::AxiomPumpExtendedBuy
+                | RouterProfile::PumpBuyExactQuoteV2
         )
     ) {
         let position = usize::from(!matches!(
@@ -374,6 +379,7 @@ fn validate_new_profile_signer(
                 RouterProfile::JupiterPumpFeeSell
                     | RouterProfile::OkxPumpSplitSell
                     | RouterProfile::JupiterPumpParallelBuy
+                    | RouterProfile::PumpAppLimitSell
             )
         ));
         let user = transaction
@@ -392,6 +398,33 @@ fn validate_new_profile_signer(
         let ix = &transaction.instructions()[result.instruction_index];
         // Both root mints are shared with every sibling CPI. No writable pricing
         // mint, transfer hook or arbitrary mint operation is modelled.
+        if [3, 4]
+            .iter()
+            .any(|i| transaction.writable(usize::from(ix.accounts[*i])))
+        {
+            return Err(router::compat::Reject::Envelope.into());
+        }
+    }
+    if profile == Some(RouterProfile::PumpAppLimitSell) {
+        let ix = &transaction.instructions()[result.instruction_index];
+        if [2, 3, 7, 9, 21, 22, 33, 34, 56, 57, 81, 83]
+            .iter()
+            .any(|i| transaction.writable(usize::from(ix.accounts[*i])))
+        {
+            return Err(router::compat::Reject::Envelope.into());
+        }
+    }
+    if profile == Some(RouterProfile::AxiomPumpExtendedBuy) {
+        let ix = &transaction.instructions()[result.instruction_index];
+        if [9, 10]
+            .iter()
+            .any(|i| transaction.writable(usize::from(ix.accounts[*i])))
+        {
+            return Err(router::compat::Reject::Envelope.into());
+        }
+    }
+    if profile == Some(RouterProfile::PumpBuyExactQuoteV2) {
+        let ix = &transaction.instructions()[result.instruction_index];
         if [3, 4]
             .iter()
             .any(|i| transaction.writable(usize::from(ix.accounts[*i])))

@@ -1,0 +1,58 @@
+{
+  "format_version": 1,
+  "official_idl": false,
+  "profile": "pump-buy-exact-quote-v2",
+  "source_date": "2026-11-16",
+  "evidence_kind": "Official compact instruction schema plus separately pinned controlled direct-input evidence; not a new official IDL",
+  "official_schema": "idl/pump_amm_entry_v2.json",
+  "official_schema_sha256": "b7d8c57a4d9c4dd0109a9ab893052352333252d4eedced10ac091d4d66cab89b",
+  "source_signature": "4Lp57RSRAhXQkaW11Qwqa2G4FDHU4vtTKyx7JXw3nohL7m3PbLBnTizwWUFvGVSqkNnxME4jmPJY7NLdgK2ivsC9",
+  "source_slot": 469744944,
+  "activation_default": false,
+  "schema": {
+    "instruction": "buy_exact_quote_in_v2",
+    "bytes": 24,
+    "accounts": 17,
+    "input": "Declared WSOL spendable_quote_in forwarded unchanged; no predecessor balance or cross-pool estimate",
+    "minimum_output": "Preserve the original min_base_amount_out",
+    "guards": "One Pump call, signer user, canonical global/fee/volume/event, readonly shared pricing mints, complete auxiliary pricing isolation; existing extension/cohort checks."
+  },
+  "limits": "Exact-base buy_v2, multi_hop_swap, unknown instruction tails/roles and repeated swaps stay unsupported. No event RPC, new stream, wallet state or execution ABI. This record pins only this new profile, not older profiles to a different deployment.",
+  "controlled_programs": [
+    {
+      "code_sha256": "b66918d6b1300c8698acd1b92ad1d76ddc2832c7cd2ca3231f450f7f203ab5f1",
+      "deployment_slot": 469811067,
+      "program": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+    },
+    {
+      "code_sha256": "4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e",
+      "deployment_slot": 456132171,
+      "program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+    },
+    {
+      "code_sha256": "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
+      "deployment_slot": 419472000,
+      "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "code_sha256": "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d",
+      "deployment_slot": 460497271,
+      "program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "code_sha256": "6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d",
+      "deployment_slot": null,
+      "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    }
+  ],
+  "fixtures": [
+    {
+      "path": "crates/protocol-adapters/fixtures/pump-direct-buy-original.json",
+      "sha256": "e8aa51f4927ffd6db1eca3d5451059a7de0531fdc54fd305c1dad0f87e9404b8"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/pump-direct-buy-controlled.json",
+      "sha256": "1da7039fa5a46b77f3e07ab5d6124807c091f4d69656c779f33db95b2f980770"
+    }
+  ]
+}

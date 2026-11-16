@@ -34,6 +34,9 @@ pub enum RouterProfile {
     PumpIsolatedBuy,
     OkxPumpSplitSell,
     JupiterPumpParallelBuy,
+    PumpAppLimitSell,
+    AxiomPumpExtendedBuy,
+    PumpBuyExactQuoteV2,
 }
 
 impl RouterProfile {
@@ -51,6 +54,9 @@ impl RouterProfile {
             Self::PumpIsolatedBuy => "pump-isolated-buy",
             Self::OkxPumpSplitSell => "okx-pump-split-sell",
             Self::JupiterPumpParallelBuy => "jupiter-pump-parallel-buy",
+            Self::PumpAppLimitSell => "pump-app-limit-sell",
+            Self::AxiomPumpExtendedBuy => "axiom-pump-extended-buy",
+            Self::PumpBuyExactQuoteV2 => "pump-buy-exact-quote-v2",
         }
     }
 
@@ -68,6 +74,9 @@ impl RouterProfile {
             "pump-isolated-buy" => Some(Self::PumpIsolatedBuy),
             "okx-pump-split-sell" => Some(Self::OkxPumpSplitSell),
             "jupiter-pump-parallel-buy" => Some(Self::JupiterPumpParallelBuy),
+            "pump-app-limit-sell" => Some(Self::PumpAppLimitSell),
+            "axiom-pump-extended-buy" => Some(Self::AxiomPumpExtendedBuy),
+            "pump-buy-exact-quote-v2" => Some(Self::PumpBuyExactQuoteV2),
             _ => None,
         }
     }
@@ -227,6 +236,8 @@ impl TargetIntent {
                     Some(
                         RouterProfile::JupiterPumpV2
                             | RouterProfile::AxiomPumpBuy
+                            | RouterProfile::AxiomPumpExtendedBuy
+                            | RouterProfile::PumpBuyExactQuoteV2
                             | RouterProfile::JupiterPumpSplitBuy
                             | RouterProfile::JupiterPumpParallelBuy
                             | RouterProfile::PumpIsolatedBuy

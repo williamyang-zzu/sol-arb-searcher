@@ -166,6 +166,28 @@ impl ShredConfig {
 mod tests {
     use super::*;
     #[test]
+    fn direct_compact_buy_has_independent_default_off_permission() {
+        for mode in [SignalMode::Shadow, SignalMode::Early] {
+            assert!(!router_early_allowlist(mode, None)
+                .unwrap()
+                .contains(&RouterProfile::PumpBuyExactQuoteV2));
+            assert!(
+                !router_early_allowlist(mode, Some("pump-sell-v2,axiom-pump-buy"))
+                    .unwrap()
+                    .contains(&RouterProfile::PumpBuyExactQuoteV2)
+            );
+            assert_eq!(
+                router_early_allowlist(mode, Some("pump-buy-exact-quote-v2")).unwrap(),
+                BTreeSet::from([RouterProfile::PumpBuyExactQuoteV2])
+            );
+        }
+        assert!(
+            router_early_allowlist(SignalMode::Yellowstone, Some("pump-buy-exact-quote-v2"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
     fn router_rollout_is_default_off_strict_and_isolated_from_yellowstone() {
         for mode in [SignalMode::Shadow, SignalMode::Early] {
             for empty in [None, Some(""), Some(" ")] {
@@ -185,6 +207,16 @@ mod tests {
             assert!(!profiles.contains(&RouterProfile::PumpIsolatedBuy));
             assert!(!profiles.contains(&RouterProfile::OkxPumpSplitSell));
             assert!(!profiles.contains(&RouterProfile::JupiterPumpParallelBuy));
+            assert!(!profiles.contains(&RouterProfile::PumpAppLimitSell));
+            assert!(!profiles.contains(&RouterProfile::AxiomPumpExtendedBuy));
+            assert_eq!(
+                router_early_allowlist(mode, Some("axiom-pump-extended-buy")).unwrap(),
+                BTreeSet::from([RouterProfile::AxiomPumpExtendedBuy])
+            );
+            assert_eq!(
+                router_early_allowlist(mode, Some("pump-app-limit-sell")).unwrap(),
+                BTreeSet::from([RouterProfile::PumpAppLimitSell])
+            );
             assert_eq!(
                 router_early_allowlist(mode, Some("jupiter-pump-parallel-buy")).unwrap(),
                 BTreeSet::from([RouterProfile::JupiterPumpParallelBuy])

@@ -991,6 +991,53 @@ async fn parallel_three_buy_is_local_default_off_and_invalidated_on_disconnect()
     }
 }
 
+#[tokio::test]
+async fn pump_app_limit_sell_is_local_default_off_and_invalidated_on_disconnect() {
+    for allowed in [false, true] {
+        history_prediction_profile(
+            true,
+            false,
+            Some((
+                arb_protocol_adapters::large_trade::RouterProfile::PumpAppLimitSell,
+                allowed,
+            )),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn axiom_extended_buy_is_local_default_off_and_invalidated_on_disconnect() {
+    for allowed in [false, true] {
+        history_prediction_profile(
+            true,
+            false,
+            Some((
+                arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpExtendedBuy,
+                allowed,
+            )),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn direct_compact_buy_keeps_prior_cohort_default_off_and_zero_event_rpc() {
+    for use_v1 in [false, true] {
+        for allowed in [false, true] {
+            history_prediction_profile(
+                use_v1,
+                false,
+                Some((
+                    arb_protocol_adapters::large_trade::RouterProfile::PumpBuyExactQuoteV2,
+                    allowed,
+                )),
+            )
+            .await;
+        }
+    }
+}
+
 async fn history_prediction_kind(use_v1: bool, routed: bool) {
     history_prediction_profile(use_v1, routed, None).await;
 }
@@ -1133,11 +1180,102 @@ async fn history_prediction_profile(
     };
     use tokio::io::AsyncWriteExt;
     use yellowstone_grpc_proto::geyser::geyser_server::GeyserServer;
-    let (mut tx, bank) = pricing_fixture();
+    let (mut tx, mut bank) = pricing_fixture();
     if routed {
         tx = routed_pricing_transaction(&tx);
     } else if new_profile.is_some() {
         tx = if matches!(
+            new_profile.unwrap().0,
+            arb_protocol_adapters::large_trade::RouterProfile::PumpAppLimitSell
+                | arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpExtendedBuy
+                | arb_protocol_adapters::large_trade::RouterProfile::PumpBuyExactQuoteV2
+        ) {
+            use solana_instruction::{AccountMeta, Instruction};
+            let extended = new_profile.unwrap().0
+                == arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpExtendedBuy;
+            let compact = new_profile.unwrap().0
+                == arb_protocol_adapters::large_trade::RouterProfile::PumpBuyExactQuoteV2;
+            let f: serde_json::Value = serde_json::from_str(if extended {
+                include_str!(
+                    "../../../crates/protocol-adapters/fixtures/axiom-extended-original.json"
+                )
+            } else if compact {
+                include_str!(
+                    "../../../crates/protocol-adapters/fixtures/pump-direct-buy-original.json"
+                )
+            } else {
+                include_str!("../../../crates/protocol-adapters/fixtures/pump-limit-original.json")
+            })
+            .unwrap();
+            let controlled: serde_json::Value = serde_json::from_str(if extended {
+                include_str!(
+                    "../../../crates/protocol-adapters/fixtures/axiom-extended-controlled.json"
+                )
+            } else if compact {
+                include_str!(
+                    "../../../crates/protocol-adapters/fixtures/pump-direct-buy-controlled.json"
+                )
+            } else {
+                include_str!(
+                    "../../../crates/protocol-adapters/fixtures/pump-limit-controlled.json"
+                )
+            })
+            .unwrap();
+            bank = controlled["rows"][0]["cohort"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| {
+                    let address: Address = a["address"].as_str().unwrap().parse().unwrap();
+                    let owner: Address = a["owner"].as_str().unwrap().parse().unwrap();
+                    let bytes = a["data"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|n| u8::try_from(n.as_u64().unwrap()).unwrap())
+                        .collect();
+                    (address, (owner, bytes))
+                })
+                .collect();
+            let root = &f["original"]["instructions"][if compact { 6 } else { 1 }];
+            let payer: Pubkey = root["accounts"][usize::from(extended || compact)]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let build = |root: &serde_json::Value| Instruction {
+                program_id: root["program"].as_str().unwrap().parse().unwrap(),
+                data: root["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| u8::try_from(n.as_u64().unwrap()).unwrap())
+                    .collect(),
+                accounts: root["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(root["writable"].as_array().unwrap())
+                    .map(|(a, w)| {
+                        let key: Pubkey = a.as_str().unwrap().parse().unwrap();
+                        if w.as_bool().unwrap() {
+                            AccountMeta::new(key, key == payer)
+                        } else {
+                            AccountMeta::new_readonly(key, key == payer)
+                        }
+                    })
+                    .collect(),
+            };
+            let ixs = if extended {
+                vec![build(&f["original"]["instructions"][0]), build(root)]
+            } else {
+                vec![build(root)]
+            };
+            VersionedTransaction {
+                signatures: vec![Signature::from([93; 64])],
+                message: VersionedMessage::Legacy(Message::new(&ixs, Some(&payer))),
+            }
+        } else if matches!(
             new_profile.unwrap().0,
             arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpSplitBuy
                 | arb_protocol_adapters::large_trade::RouterProfile::StbotPumpSell
@@ -1240,6 +1378,9 @@ async fn history_prediction_profile(
                     | arb_protocol_adapters::large_trade::RouterProfile::PumpSellV2
                     | arb_protocol_adapters::large_trade::RouterProfile::JupiterPumpFeeSell
                     | arb_protocol_adapters::large_trade::RouterProfile::PumpIsolatedBuy
+                    | arb_protocol_adapters::large_trade::RouterProfile::PumpAppLimitSell
+                    | arb_protocol_adapters::large_trade::RouterProfile::AxiomPumpExtendedBuy
+                    | arb_protocol_adapters::large_trade::RouterProfile::PumpBuyExactQuoteV2
             )
         });
     let config = ShredConfig {

@@ -1,5 +1,6 @@
 //! Cursor-based Jupiter forwarding roles. No searching for a plausible pool.
-//! Known Pump V4 and DLMM V2 only; unknown DEXs cannot move the account cursor.
+//! Ordinary binding accepts Pump V4/DLMM V2; the private limit-order entry point
+//! additionally binds its evidenced terminal `ZeroFi` block. No unknown cursor skips.
 use super::{schema::Swap, Error, Plan};
 use crate::{large_trade::wsol, meteora, pump, router, token};
 use arb_contracts::Address;
@@ -64,14 +65,27 @@ impl BoundPlan {
     /// # Errors
     /// Unknown DEX/remaining-account extensions, mismatched roles, truncated
     /// blocks, unexpected tails and contradictory logical token identities reject.
-    #[allow(clippy::too_many_lines)] // Keep cursor movement adjacent to each verified role layout.
     pub fn bind(plan: &Plan, a: &[Address]) -> Result<Self, BindError> {
+        Self::bind_inner(plan, a, None)
+    }
+    // Only the independently evidenced Pump App limit-order envelope may use
+    // its keeper role and terminal ZeroFi forwarding block. Ordinary RouteV2
+    // admission still rejects these differences.
+    pub(crate) fn bind_limit_sell(
+        plan: &Plan,
+        a: &[Address],
+        keeper: Address,
+    ) -> Result<Self, BindError> {
+        Self::bind_inner(plan, a, Some(keeper))
+    }
+    #[allow(clippy::too_many_lines)] // Keep cursor movement adjacent to each verified role layout.
+    fn bind_inner(plan: &Plan, a: &[Address], keeper: Option<Address>) -> Result<Self, BindError> {
         let graph = plan.graph().map_err(BindError::Plan)?;
         if !(10..=256).contains(&a.len())
             || a[3] == a[4]
             || !supported_token(a[5])
             || !supported_token(a[6])
-            || a[7] != router::program_id()
+            || a[7] != keeper.map_or(router::program_id(), |_| a[2])
             || a[8] != event(router::program_id())
             || a[9] != router::program_id()
         {
@@ -96,7 +110,7 @@ impl BoundPlan {
                         || b[12] != address("11111111111111111111111111111111")
                         || b[16] != event(pump::program_id())
                         || b[17] != pump::program_id()
-                        || b[18] != a[0]
+                        || b[18] != keeper.unwrap_or(a[0])
                         || b[19] != router::program_id()
                     {
                         return Err(BindError::Accounts);
@@ -158,6 +172,30 @@ impl BoundPlan {
                         programs: [b[12], b[13]],
                         user_tokens: users,
                         input_side: side,
+                    }
+                }
+                Swap::ZeroFiSwapV3 if keeper.is_some() => {
+                    let b = a.get(cursor..cursor + 16).ok_or(BindError::Accounts)?;
+                    if b[0] != address("ZERor4xhbUycZ6gb9ntrhqscUcZmAbQDjEAtCf4hbZY")
+                        || b[9] != a[0]
+                        || b[10] != token::legacy_program_id()
+                        || b[12] != token::legacy_program_id()
+                        || b[11] != wsol()
+                        || b[13] != a[4]
+                        || b[14] != address("Sysvar1nstructions1111111111111111111111111")
+                        || b[15] != address("4cG31VNF9TzFinNc7BmnjhFvGjxkY3sCETVMtMgbrhPs")
+                    {
+                        return Err(BindError::Accounts);
+                    }
+                    cursor += 16;
+                    BoundStep {
+                        accounts: start..cursor,
+                        pool: b[1],
+                        mints: [b[11], b[13]],
+                        vaults: [b[4], b[5]],
+                        programs: [b[10], b[12]],
+                        user_tokens: [b[7], b[8]],
+                        input_side: 0,
                     }
                 }
                 _ => return Err(BindError::UnsupportedDex),

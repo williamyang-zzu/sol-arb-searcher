@@ -89,3 +89,20 @@ mode, not permission to send; prediction cannot become an executed observation.
   full-message pricing-write guards and final-branch allocation remainder.
   Serial/predecessor/repeated-pool and unknown wrapper inputs remain Unknown
   until separately proven; no signature-wide CPI/account guessing or event RPC.
+
+- ADR-105 adds an independent default-off `pump-app-limit-sell` profile and
+  twelfth fixed diagnostic slot. Keep actual keeper signature, complete outer
+  envelope, read-only shared mints and pricing-write guards; do not read order
+  balances or add RPC to the prediction path. Local component parity is not
+  whole-order success, live predicted Trigger or client acceptance.
+
+- ADR-106 adds independently default-off `axiom-pump-extended-buy` and a
+  thirteenth audit slot, preserving previous indices/budgets. Keep actual wallet
+  signer at outer role1, shared pricing mints read-only and full-message pricing
+  write guards. No new RPC, stream, trader-account hydration or executable ABI.
+
+- ADR-107 adds independently default-off pump-buy-exact-quote-v2 only for one
+  direct17-account/24-byte exact-quote buy. Exact-base buy_v2 is a different
+  instruction and stays unsupported. Preserve actual user signer, readonly
+  shared mints, complete auxiliary pricing isolation and all old dispatch paths.
+  Add audit index13/14slots without changing old indices, queues or wire schema.

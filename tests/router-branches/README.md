@@ -119,3 +119,102 @@ explicitly names that fixed eight-image scope. Omitting `--scope` retains the
 all-profile fence. A failed all-profile fence must remain recorded; using an
 explicit smaller observation scope does not accept unrelated upgraded Programs,
 authorize early activation or permit sending. See the2026-11-15 repair record.
+
+ADR-105's independent `pump-app-limit-sell` controls use the existing capture
+with an explicit fixed scope and two offline Release examples:
+
+```bash
+cargo build --release --locked --offline -p sol-arb-searcher \
+  --example router-branch-capture --example pump-limit-variants \
+  --example pump-limit-oracle --example verify_router_deployments
+# Requires separately authorized native internal configuration loading/network reads.
+# PUBLIC_INPUT names only the exact Burst9 signature/slot in the supported spec.
+target/release/examples/router-branch-capture \
+  /private/targets.json /private/new-banks --scope pump-app-limit-sell
+target/release/examples/pump-limit-variants \
+  /private/new-banks/sample-1.json /private/new-variants.json
+python3 tests/router-branches/run-limit-local-svm.py \
+  /private/existing-solders-0.29.0 /private/new-banks/sample-1.json \
+  /private/new-variants.json /private/new-results.json
+target/release/examples/pump-limit-oracle \
+  /private/new-banks/sample-1.json /private/new-results.json /private/new-fixture.json
+```
+
+The limit driver recreates the closed original order through the exact public
+CreateLimitOrder instruction retained in the hash-pinned fixture. Public payer/
+source funding and creation post-accounts exist only in its local bank; it has
+no network/configuration/wallet access. It never constructs guessed historical
+order bytes. All six complete execution controls revert later in ZeroFi, while
+selected Pump components compare exactly; two insufficient escrow controls
+reject before Pump. Ordinary Jupiter/old Pump App decoding is unchanged.
+The new supported spec pins nine full image hashes; a deployment mismatch must
+fail capture rather than silently renewing a pin. Current-bank controls are not
+historical replay. Regenerate into new private paths, never overwrite evidence
+or pass unsigned controls to a sender. New permission remains default-off;
+Shadow/client acceptance and live authorization are independent gates.
+
+ADR-106 adds `axiom-extended-variants` and `axiom-extended-oracle`. Capture the
+fixed Burst8 public signature/slot with existing `router-branch-capture
+PUBLIC_INPUT NEW_DIR --scope axiom-pump-extended-buy` (native configured read
+authorization required). The eight full image pins must match. No pin renewal
+or public RPC fallback occurs. Existing capture defaults/limit scope stay intact.
+
+```bash
+cargo build --release --locked --offline -p sol-arb-searcher \
+  --example router-branch-capture --example axiom-extended-variants \
+  --example axiom-extended-oracle --example verify_router_deployments
+target/release/examples/axiom-extended-variants \
+  /private/new-banks/sample-1.json /private/new-variants.json
+python3 tests/router-branches/run-local-svm.py \
+  /private/existing-solders-0.29.0 /private/new-banks/sample-1.json \
+  /private/new-variants.json /private/new-results.json
+target/release/examples/axiom-extended-oracle \
+  /private/new-banks/sample-1.json /private/new-variants.json \
+  /private/new-results.json /private/new-fixture.json
+# Diagnostic flag variants are deliberately NOT production-admitted.
+target/release/examples/axiom-extended-variants \
+  /private/new-banks/sample-1.json /private/new-flags.json --flag-controls
+```
+
+The existing local runner executes those flag variants with the same arguments
+as amount variants, into a separate new result file. Original/six amount controls
+are complete successful transactions. Setup254 fails before Pump; tail0/61 may
+execute but remain decoder-unsupported. The native oracle additionally checks
+the actual BuyEvent forwarded budget, not only final quote/output. Public payer
+funding is local memory only; no wallet, RPC, signing or sending. Do not overwrite
+evidence or submit unsigned fixtures to any sender. New profile is default-off
+and not granted by axiom-pump-buy/sell. Real Shadow/client gates remain separate.
+
+### Standalone compact Pump exact-quote buy
+
+ADR-107 adds independent default-off `pump-buy-exact-quote-v2` for one direct
+17-account/24-byte input. New evidence pins the new Pump deployment separately;
+older profiles are not revalidated by this scope. Preserve the original
+`4Lp57RSR…K2ivsC9`/slot469744944 identity in PUBLIC_INPUT_JSON.
+
+```bash
+cargo build --release --locked --offline -p sol-arb-searcher \
+  --example router-branch-capture --example pump-direct-buy-variants \
+  --example pump-direct-buy-oracle --example verify_router_deployments
+# Native read-only collector internally uses operator-selected MONITOR_RPC_URL.
+target/release/examples/router-branch-capture \
+  /private/public-input.json /private/new-bank --scope pump-buy-exact-quote-v2
+target/release/examples/pump-direct-buy-variants \
+  /private/new-bank/sample-1.json /private/new-variants.json
+python3 tests/router-branches/run-local-svm.py \
+  /private/existing-authorized-engine /private/new-bank/sample-1.json \
+  /private/new-variants.json /private/new-results.json
+target/release/examples/pump-direct-buy-oracle \
+  /private/new-bank/sample-1.json /private/new-variants.json \
+  /private/new-results.json /private/new-exact-parity.json
+target/release/examples/verify_router_deployments \
+  --output /private/new-deployment-check.json --scope pump-buy-exact-quote-v2
+```
+
+No wallet, network simulation or send is performed. Engine funding is local only;
+modified messages have no valid authorization for live use. Six complete local
+controls are not historical prestate replay or a live predicted Trigger/client
+pass. All auxiliary mutation/unknown opcode/extra-tail/signature guards remain.
+The new profile is observed by Shadow but requires its own permission in Early;
+old sell/router buy permissions do not enable it. See
+[direct-buy evidence](../../docs/pump-direct-buy-compat-2026-11-16.md).

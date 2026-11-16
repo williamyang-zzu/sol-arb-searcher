@@ -116,8 +116,8 @@ async fn main() {
 async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     ensure!(
-        args.len() == 3,
-        "usage: router-branch-capture PUBLIC_INPUT_JSON NEW_OUTPUT_DIR"
+        matches!(args.len(), 3 | 5),
+        "usage: router-branch-capture PUBLIC_INPUT_JSON NEW_OUTPUT_DIR [--scope pump-app-limit-sell|axiom-pump-extended-buy|pump-buy-exact-quote-v2]"
     );
     ensure!(
         std::fs::metadata(&args[1])?.len() <= 8192,
@@ -131,11 +131,41 @@ async fn run() -> Result<()> {
     let out = Path::new(&args[2]);
     ensure!(out.is_absolute(), "absolute output");
     std::fs::create_dir(out)?;
-    let spec: Value = serde_json::from_str(include_str!("../../../idl/pump_app_supported.json"))?;
+    let scoped = args.len() == 5;
+    let limit_scope = scoped && args[4] == "pump-app-limit-sell";
+    let extended_scope = scoped && args[4] == "axiom-pump-extended-buy";
+    let compact_scope = scoped && args[4] == "pump-buy-exact-quote-v2";
+    if scoped {
+        ensure!(
+            args[3] == "--scope" && (limit_scope || extended_scope || compact_scope),
+            "fixed evidence scope"
+        );
+    }
+    let spec: Value = serde_json::from_str(if limit_scope {
+        include_str!("../../../idl/pump_app_limit_supported.json")
+    } else if extended_scope {
+        include_str!("../../../idl/axiom_extended_buy_supported.json")
+    } else if compact_scope {
+        include_str!("../../../idl/pump_buy_exact_quote_v2_supported.json")
+    } else {
+        include_str!("../../../idl/pump_app_supported.json")
+    })?;
     let pins = spec["controlled_programs"]
         .as_array()
         .context("pinned programs")?;
-    ensure!(pins.len() <= 8, "fixed program count");
+    ensure!(
+        pins.len() <= if limit_scope { 9 } else { 8 },
+        "fixed program count"
+    );
+    if limit_scope {
+        ensure!(inputs.len() == 1 && inputs[0].signature == "2JP7pSnF3PEBm1SDEjeUx6D34G4YE3w1syd2fyrDZHLLrzfyN6P4s13Dnfszo6UjxJQSotvmV14HVkASX79JQA8D" && inputs[0].slot == 469_745_863, "fixed limit original required");
+    }
+    if extended_scope {
+        ensure!(inputs.len()==1 && inputs[0].signature=="3hp7PkZKKVzVwTvagnTpdUJw1uaTLmpw6KgXx3rKkZZQ7C3oga49VswS9NZfqkTVLT2jWQXuwAZTyEkbobThi5kQ" && inputs[0].slot==469_745_005,"fixed extended Axiom original");
+    }
+    if compact_scope {
+        ensure!(inputs.len()==1 && inputs[0].signature=="4Lp57RSRAhXQkaW11Qwqa2G4FDHU4vtTKyx7JXw3nohL7m3PbLBnTizwWUFvGVSqkNnxME4jmPJY7NLdgK2ivsC9" && inputs[0].slot==469_744_944,"fixed direct compact buy original");
+    }
     let programs: Vec<String> = pins
         .iter()
         .map(|p| p["program"].as_str().context("program").map(str::to_owned))

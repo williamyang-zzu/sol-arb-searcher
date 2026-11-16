@@ -1,5 +1,25 @@
 # OKX attributed Pump split-sell compatibility
 
+## Further component-only recheck before ten-profile Smoke
+
+The operator explicitly retained OKX and authorized a new20minute exploratory
+Smoke after adding the independent Jupiter parallel profile. The deployment
+fence still rejected Kipseli469615968->469687506. Code SHA256 is now
+`a42767124e208b36d0272d81e04eb60e87dfb5084bd1e0c5486bf730592ae17c`.
+Three bounded configured MONITOR_RPC_URL reads captured atomic bank469737516.
+OKX canonical IDL and the other8executable images are unchanged. Five local
+SBF old/new-image controls have identical logs/errors/CU and unchanged state;
+existing Rust extractor/estimator/executed-decoder numerical comparisons pass.
+All whole messages fail later and Kipseli is NOT invoked. This is only selected
+Pump-component/isolation evidence, NOT successful Kipseli or whole-route execution.
+No historical prestate, real prediction-to-client acceptance or profit claim.
+
+The old fixtures remain unchanged. New `okx-split-revalidated-469687506.json`
+is separately hash-pinned with the current scope spec/lock; no production parsing,
+math, Program, wallet, fee, amount, SDK or ABI change. Six wire/evidence tests and
+four adapter tests pass. Full bank, local harness, old/new logs and comparisons:
+`/root/mev/arb-runtime/runs/shred-ten-live-20m-20261115T125643Z-a3e60b/okx-recheck`.
+
 ## Later deployment recheck before the nine-profile Smoke
 
 The first prepared run expired at04:52:14UTC before any manual Executor launch;

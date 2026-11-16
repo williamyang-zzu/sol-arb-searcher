@@ -1,0 +1,169 @@
+{
+  "format_version": 1,
+  "official_idl": false,
+  "profile": "axiom-pump-extended-buy",
+  "source_date": "2026-11-15",
+  "evidence_kind": "Fixed-deployment exact-input profile, not official Axiom ABI",
+  "source_signature": "3hp7PkZKKVzVwTvagnTpdUJw1uaTLmpw6KgXx3rKkZZQ7C3oga49VswS9NZfqkTVLT2jWQXuwAZTyEkbobThi5kQ",
+  "source_slot": 469745005,
+  "activation_default": false,
+  "schema": {
+    "setup_bytes": 10,
+    "setup_opcode": 1,
+    "setup_tail": 255,
+    "setup_amount_equals_main_input": true,
+    "main_bytes": 23,
+    "main_tail": [
+      0,
+      2,
+      53,
+      0,
+      50,
+      60
+    ],
+    "main_accounts": 32,
+    "fixed_sol_roles": {
+      "2": "846ah7iBSu9ApuCyEhA5xpnjHHX7d4QJKetWLbwzmJZ8",
+      "27": "3PvqoztjnRxaAiFmLuEfqZkU4GSbjUareks8S2xCZaTa",
+      "28": "JBRzn5wp3dc5VgmXAwGHocX7Bk3FREsnWb8H47TgYYdY",
+      "29": "2m2VmBUJ6obTNF1tmwY4XNc3H3q8wN92PHvqRScXmw3a",
+      "30": "Ea4yBsE2WMb5FrADUvBQm8WBLGsmkbCvhLAxQA3Vor5b"
+    },
+    "projection": "Exact compact Pump CPI roles a[6..15], actual wallet user a[7], canonical volume/fee PDAs",
+    "input": "Declared quote is forwarded unchanged; router SOL distribution is separate from Pump input. Curve quote normalization is reused only for this new profile."
+  },
+  "limits": "Only evidenced setup255/tail60/Token2022 and fixed SOL distribution destinations; whole transaction success must not be inferred from prediction. No trader accounts or extra RPC/stream. Existing buy/sell permission does not authorize this profile.",
+  "controlled_programs": [
+    {
+      "code_sha256": "12bcda536d79d979421c6f53cacc55ddc116af37b455dcd0ae788eafd943e0b6",
+      "deployment_slot": 454846926,
+      "program": "6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB"
+    },
+    {
+      "code_sha256": "e7df9a7192dabe0cab52b023a755c9fae16ef7c35c9d1f6b26cc59e29de8a54b",
+      "deployment_slot": 467825541,
+      "program": "FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9"
+    },
+    {
+      "code_sha256": "aab7dc4985e5bee9afe431b60fa71e411b9624d2898062ef49e5f19cb336b3d6",
+      "deployment_slot": 468023491,
+      "program": "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+    },
+    {
+      "code_sha256": "6a7ad34596d83b4c435b32f458a56e718e9f82eb4ad38e4316616d15d24d8ff7",
+      "deployment_slot": 458921517,
+      "program": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+    },
+    {
+      "code_sha256": "4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e",
+      "deployment_slot": 456132171,
+      "program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+    },
+    {
+      "code_sha256": "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
+      "deployment_slot": 419472000,
+      "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "code_sha256": "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d",
+      "deployment_slot": 460497271,
+      "program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "code_sha256": "6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d",
+      "deployment_slot": null,
+      "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    }
+  ],
+  "distribution_account_evidence": [
+    {
+      "role": 2,
+      "address": "846ah7iBSu9ApuCyEhA5xpnjHHX7d4QJKetWLbwzmJZ8",
+      "value": {
+        "data": [
+          "",
+          "base64"
+        ],
+        "executable": false,
+        "lamports": 1505082627,
+        "owner": "11111111111111111111111111111111",
+        "rentEpoch": 18446744073709551615,
+        "space": 0
+      }
+    },
+    {
+      "role": 27,
+      "address": "3PvqoztjnRxaAiFmLuEfqZkU4GSbjUareks8S2xCZaTa",
+      "value": {
+        "data": [
+          "",
+          "base64"
+        ],
+        "executable": false,
+        "lamports": 77059431,
+        "owner": "FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9",
+        "rentEpoch": 18446744073709551615,
+        "space": 0
+      }
+    },
+    {
+      "role": 28,
+      "address": "JBRzn5wp3dc5VgmXAwGHocX7Bk3FREsnWb8H47TgYYdY",
+      "value": {
+        "data": [
+          "/w==",
+          "base64"
+        ],
+        "executable": false,
+        "lamports": 5442138869,
+        "owner": "VAULTkV5rgY9WqZtvaMHvctrKMwQw8bCfSJF4nga2D4",
+        "rentEpoch": 18446744073709551615,
+        "space": 1
+      }
+    },
+    {
+      "role": 29,
+      "address": "2m2VmBUJ6obTNF1tmwY4XNc3H3q8wN92PHvqRScXmw3a",
+      "value": {
+        "data": [
+          "/Q==",
+          "base64"
+        ],
+        "executable": false,
+        "lamports": 750822400,
+        "owner": "VAULTkV5rgY9WqZtvaMHvctrKMwQw8bCfSJF4nga2D4",
+        "rentEpoch": 18446744073709551615,
+        "space": 1
+      }
+    },
+    {
+      "role": 30,
+      "address": "Ea4yBsE2WMb5FrADUvBQm8WBLGsmkbCvhLAxQA3Vor5b",
+      "value": {
+        "data": [
+          "/w==",
+          "base64"
+        ],
+        "executable": false,
+        "lamports": 3972056415,
+        "owner": "VAULTkV5rgY9WqZtvaMHvctrKMwQw8bCfSJF4nga2D4",
+        "rentEpoch": 18446744073709551615,
+        "space": 1
+      }
+    }
+  ],
+  "fixtures": [
+    {
+      "path": "crates/protocol-adapters/fixtures/axiom-extended-original.json",
+      "sha256": "6359f2cd182f1a7cd3097ec3a09da9af04edcaa2dbdd13bc12d5ed941da43b75"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/axiom-extended-controlled.json",
+      "sha256": "2451ed0663c9dde01f1626622d44cbbf0b8eb690d26acab407dbdee83beaa062"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/axiom-extended-flags.json",
+      "sha256": "114e7f1b0744ace4b2917203dbac328ffc176f817070af86dfa51706ae393a3b"
+    }
+  ]
+}

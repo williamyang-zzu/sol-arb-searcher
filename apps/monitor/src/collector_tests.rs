@@ -1,7 +1,7 @@
 //! Deterministic query-only pressure fixtures; no real endpoints or wallets.
 use super::*;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use tokio::sync::Mutex;
@@ -19,6 +19,7 @@ struct MockRpc {
 struct FaultRpc {
     inner: MockRpc,
     failures: Arc<AtomicUsize>,
+    retry_allowed: Arc<AtomicBool>,
 }
 
 impl CollectionRpc for FaultRpc {
@@ -29,10 +30,11 @@ impl CollectionRpc for FaultRpc {
         self.inner.signature_outcomes(signatures).await
     }
     async fn landed_transaction(&self, signature: &Signature) -> Result<Option<LandedTransaction>> {
-        if signature.to_string() == self.inner.signatures[0]
-            && self.failures.fetch_add(1, Ordering::SeqCst) == 0
-        {
-            return Err(anyhow::anyhow!("RPC rate limited (429)"));
+        if signature.to_string() == self.inner.signatures[0] {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            if !self.retry_allowed.load(Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("RPC rate limited (429)"));
+            }
         }
         self.inner.landed_transaction(signature).await
     }
@@ -63,6 +65,7 @@ async fn rate_limited_metadata_retries_without_blocking_other_details_or_financi
             starts: Arc::default(),
         },
         failures: Arc::default(),
+        retry_allowed: Arc::default(),
     };
     for (i, signature) in signatures.iter().enumerate() {
         let mut payload = MonitorEventPayload::new(MonitorStage::BroadcastSubmitted);
@@ -91,14 +94,25 @@ async fn rate_limited_metadata_retries_without_blocking_other_details_or_financi
         20,
         Duration::from_millis(100),
     ));
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let report = crate::smoke_report::snapshot(&path, &signatures).unwrap();
-    assert_eq!(
-        report["reverted"], 2,
-        "status must be known before metadata retry"
-    );
-    assert_eq!(report["missing_details"], 1);
-    assert!(report["total_fee_lamports"].is_null());
+    // Hold the fault until terminal persistence and the other signature's
+    // details are observed. A fixed sleep races SQLite under workspace load.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let report = crate::smoke_report::snapshot(&path, &signatures).unwrap();
+        if report["reverted"] == 2
+            && report["missing_details"] == 1
+            && rpc.failures.load(Ordering::SeqCst) > 0
+        {
+            assert!(report["total_fee_lamports"].is_null());
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "status and other details must persist while metadata is rate limited"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rpc.retry_allowed.store(true, Ordering::SeqCst);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let report = crate::smoke_report::snapshot(&path, &signatures).unwrap();

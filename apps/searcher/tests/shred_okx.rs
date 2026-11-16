@@ -131,6 +131,33 @@ fn renewed_sibling_deployment_preserves_selected_pump_components() {
     let fixture: Value = serde_json::from_slice(bytes).unwrap();
     let spec: Value =
         serde_json::from_str(include_str!("../../../idl/okx_pump_split_supported.json")).unwrap();
+    // Preserve every historical pin rather than relabeling its old bank.
+    let mut historical = spec["controlled_programs"].clone();
+    let sibling = historical
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["program"] == "3TK9D8aoBFYjYZtKCjciPrVrRStsnvo7KmpcJqDavpaU")
+        .unwrap();
+    sibling["deployment_slot"] = serde_json::json!(469_615_968);
+    sibling["code_sha256"] =
+        serde_json::json!("ec6853d8e7b9661e913c677c738d02d1ca377191a3093b3f450554b3cbf90c6c");
+    assert_eq!(fixture["programs"], historical);
+    for row in fixture["rows"].as_array().unwrap() {
+        assert_eq!(row["kipseli_invoked"], false);
+        assert_eq!(row["state_unchanged"], true);
+    }
+    assert_fixed_bank_components(bytes);
+}
+
+#[test]
+fn revalidated_469687506_sibling_preserves_selected_pump_components() {
+    let bytes = include_bytes!(
+        "../../../crates/protocol-adapters/fixtures/okx-split-revalidated-469687506.json"
+    );
+    let fixture: Value = serde_json::from_slice(bytes).unwrap();
+    let spec: Value =
+        serde_json::from_str(include_str!("../../../idl/okx_pump_split_supported.json")).unwrap();
     assert_eq!(fixture["programs"], spec["controlled_programs"]);
     for row in fixture["rows"].as_array().unwrap() {
         assert_eq!(row["kipseli_invoked"], false);
@@ -313,6 +340,10 @@ fn onchain_schema_and_local_scope_evidence_have_separate_hash_pins() {
             .as_slice(),
         include_bytes!(
             "../../../crates/protocol-adapters/fixtures/okx-split-renewed-controlled.json"
+        )
+        .as_slice(),
+        include_bytes!(
+            "../../../crates/protocol-adapters/fixtures/okx-split-revalidated-469687506.json"
         )
         .as_slice(),
     ]

@@ -175,3 +175,14 @@ executed-slot numerical pre-reserve control reproduces the actual base output.
 production Rust source hashes match the observation. Final Release binaries were
 rebuilt after this evidence/test addition; preserve their hashes separately from
 the binaries used in the completed observation rather than claiming byte identity.
+
+
+## Subsequent exploratory live run
+
+The separately authorized [ten-profile20minute Smoke](shred-ten-live-2026-11-15.md)
+renewed Kipseli only for the isolated OKX Pump-component scope after same-bank
+controls and restored the all-profile header fence. It does not change this
+Shadow's original outcomes. That live run has3prediction-origin Bursts and1
+profitable executed-fallback trade; none is established as a new parallel-profile
+activation. The new parallel major/client gate remains OPEN; early permission
+was explicit exploratory authorization, not completed profile acceptance.

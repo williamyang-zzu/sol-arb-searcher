@@ -82,3 +82,27 @@ pricing isolation controls. Unknown predecessor amounts/DEX bindings/repeated
 pools cannot borrow the outer total or a historical CPI. No whole-plan success
 is inferred from a component estimate. Regenerate only from the hash-pinned IDL;
 production remains Rust with explicit step/byte/vector budgets.
+
+ADR-105 adds only the separately pinned Pump App74-byte ExecuteLimitOrder /
+86-role sell envelope. Ordinary Jupiter binding stays unchanged; only this
+private binding mode accepts its distinct keeper and terminal ZeroFi roles.
+The selected first Pump input is exact; downstream quote/order success is not
+predicted. Keep all unselected roles disjoint from complete pricing dependencies,
+canonical PDA/ATA and transaction-wide shared-mint guards. Fixed-SBF order
+creation and escrow/input controls are local component evidence, never historical
+state or whole-order success. Independent default-off pump-app-limit-sell permission
+does not widen pump-app-sell or any previous Jupiter permission.
+
+ADR-106 adds independent default-off axiom-pump-extended-buy only for its
+setup255/tail60/Token2022/fixed SOL-distribution envelope. Preserve old Axiom
+branches and actual wallet signer, complete pricing isolation and read-only
+mints. The full declared input reaches Pump; router distribution is separate.
+Keep whole-message fixed-SBF amount/flag evidence and exact integer parity;
+do not infer generic affiliate layouts, arbitrary flags or trader state coverage.
+
+ADR-107 adds direct buy_exact_quote_in_v2 only, with an independent default-off
+profile. Preserve the official17-account/24-byte shape and minimum output; reuse
+the existing typed projection and compact buy normalization, not a new formula.
+Keep single-Swap,canonical roles,read-only mints and auxiliary pricing isolation.
+Exact-base buy_v2 and multi_hop_swap are not covered. New-deployment controlled
+evidence is separately scoped; old evidence pins must not be silently renewed.

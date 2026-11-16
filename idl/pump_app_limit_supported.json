@@ -1,0 +1,115 @@
+{
+  "format_version": 1,
+  "official_idl": false,
+  "source_date": "2026-11-15",
+  "evidence_kind": "Fixed deployed Pump App ExecuteLimitOrder, typed embedded RouteV2, exact first Pump component; no official Pump App IDL",
+  "profiles": [
+    "pump-app-limit-sell"
+  ],
+  "whole_route_success": false,
+  "historical_prestate_replay": false,
+  "scope": {
+    "wrapper_bytes": 74,
+    "wrapper_discriminator": [
+      52,
+      33,
+      60,
+      30,
+      47,
+      100,
+      40,
+      22
+    ],
+    "opaque_order_id": "u64 at offset8, validated by deployed Program, never a pricing dependency",
+    "vector_length_offset": 16,
+    "embedded_route_offset": 20,
+    "embedded_route_bytes": 54,
+    "outer_accounts": 86,
+    "jupiter_accounts": "outer[18..86], exact68roles",
+    "steps": [
+      "PumpSwapSellV4:false,7300bps,0->2",
+      "MeteoraDlmmSwapV2:empty-extra,2700bps,0->2",
+      "ZeroFiSwapV3:10000bps,2->3"
+    ],
+    "source_program": "Token2022 supported subset only",
+    "output_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "platform_fee_bps": 49,
+    "positive_slippage_bps": 0,
+    "fee_denomination": "output USDC, not Token input",
+    "pump_amount": "floor(embedded.in_amount*7300/10000); no input fee subtraction",
+    "predicted_component": "first Pump leg only",
+    "shared_pricing_mints": "must be transaction-wide read-only",
+    "default_early_permission": false,
+    "balance_controls": "insufficient escrow rejects before Pump; no input clamping observed in fixed deployed controls",
+    "local_order_creation": "fixed deployed CreateLimitOrder successfully recreates the now-closed original order; only its post-accounts applied in isolated memory",
+    "whole_route_outcome": "six Pump successes revert later in ZeroFi custom5; two insufficient escrow cases reject6024 before Pump"
+  },
+  "fee_account": {
+    "address": "4AixkmhyChKEcu7H469FDDCGRhGyAAxjYXx1PZ6f5qfh",
+    "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "authority": "64fcNUtAAockLpMJZ1DudHCMHJhLRBmgrmGvbrwmQzQw",
+    "state": 1,
+    "captured_context_slot": 469763585,
+    "data_base64": "xvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWFLOtVVlexKDKIjflYLzR+nqQD8ChFkMnvEipuYmPg0yF34HgwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "canonical_ata": false,
+    "canonical_ata_for_captured_authority": "h8rrGmbnASe2V8a6Z7t62BLRMv5Xiq4FwPPDCSRAm16"
+  },
+  "controlled_programs": [
+    {
+      "code_sha256": "12bcda536d79d979421c6f53cacc55ddc116af37b455dcd0ae788eafd943e0b6",
+      "deployment_slot": 454846926,
+      "program": "6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB"
+    },
+    {
+      "code_sha256": "aab7dc4985e5bee9afe431b60fa71e411b9624d2898062ef49e5f19cb336b3d6",
+      "deployment_slot": 468023491,
+      "program": "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+    },
+    {
+      "code_sha256": "6a7ad34596d83b4c435b32f458a56e718e9f82eb4ad38e4316616d15d24d8ff7",
+      "deployment_slot": 458921517,
+      "program": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+    },
+    {
+      "code_sha256": "4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e",
+      "deployment_slot": 456132171,
+      "program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+    },
+    {
+      "code_sha256": "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
+      "deployment_slot": 419472000,
+      "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "code_sha256": "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d",
+      "deployment_slot": 460497271,
+      "program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "code_sha256": "6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d",
+      "deployment_slot": null,
+      "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    },
+    {
+      "code_sha256": "d296c6771cec945601027613ca637c1be6721044c5859009d41c453477844c1f",
+      "deployment_slot": 423977638,
+      "program": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+    },
+    {
+      "code_sha256": "535dbb8ab1d2783298be01ad76f5d2d14f6f80aaf7a6cc8a047e1cf61bd8d4de",
+      "deployment_slot": 464575172,
+      "program": "ZERor4xhbUycZ6gb9ntrhqscUcZmAbQDjEAtCf4hbZY"
+    }
+  ],
+  "fixtures": [
+    {
+      "path": "crates/protocol-adapters/fixtures/pump-limit-original.json",
+      "sha256": "b601bcb8aa9cab04e8f5acdd89dd344b6e7ed9d5ddb25cbfa959250f6f1ee947"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/pump-limit-controlled.json",
+      "sha256": "5c610f340655ecfc7f99d5a35875ba3657bb9174fb637328526faacd8c5a8ef5"
+    }
+  ]
+}

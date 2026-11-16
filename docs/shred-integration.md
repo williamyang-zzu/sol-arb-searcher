@@ -627,3 +627,45 @@ fallback remain unchanged. No new stream, trader-account cache or event RPC.
 Original whole current-bank execution fails before selected Pump; successful
 isolated component controls are not whole-route/historical acceptance.
 Details and remaining gates: [DFlow evidence](dflow-shred-compat-2026-11-15.md).
+
+### Pump App limit-order component (ADR-105, 2026-11-15)
+
+The independently default-off `pump-app-limit-sell` accepts one evidenced
+ExecuteLimitOrder envelope with an embedded typed RouteV2 and isolated first
+Pump sell. It does not broaden old Pump App/Jupiter permissions or add generic
+ZeroFi, order execution or serial-quote support. Complete input, PDA/ATA/keeper,
+read-only shared-mint and pricing-isolation checks precede the existing local
+prior-slot estimator. No event RPC or additional stream is introduced.
+Fixed-SBF component tests pass even though all six complete current-bank
+execution controls revert later in ZeroFi. This is not historical replay or
+whole-order success. Remote/activation gates and exact artifacts are recorded
+in [limit-order evidence](pump-app-limit-compat-2026-11-15.md) and work-status.md.
+
+### Axiom extended buy (ADR-106, 2026-11-15)
+
+Independent default-off `axiom-pump-extended-buy` covers only the evidenced
+setup255/main-tail60/fixed SOL-distribution/Token2022 envelope. The actual Pump
+input remains the declared WSOL amount. Old Axiom buy/sell acceptance is unchanged.
+Read-only shared mints, actual wallet signer and complete pricing-write guards
+remain required. Same-bank full-message success is not historical prestate,
+real prior-slot prediction or a Trigger/client pass. No new stream, event RPC,
+wallet state or contract field. Exact coverage and unresolved real gates:
+[extended-buy evidence](axiom-extended-buy-compat-2026-11-15.md).
+
+The600second2026-11-15Shadow contains no new-profile identity/cohort, so real
+profile/Trigger/client acceptance remains OPEN. A delayed2026-11-16deployment
+check also finds Pump469811067 versus captured458921517. Old fixed-bank tests
+remain valid only for their pinned version; new-deployment compatibility is
+unverified. Keep the permission off and do not silently refresh pins.
+
+### Standalone compact Pump exact-quote buy (ADR-107, 2026-11-16)
+
+Independent default-off pump-buy-exact-quote-v2 adds only direct17-account/
+24-byte buy_exact_quote_in_v2. Legacy direct decoding stays first; sell_v2 and
+router-contained buy permissions do not enable it. Declared input and minimum
+output are preserved; canonical roles, actual signer, read-only shared mints,
+complete pricing isolation and existing strict-prior local state are required.
+No event RPC/new stream, Trigger/Monitor schema, Executor or Program change.
+Exact-base buy_v2/multi_hop_swap stay unsupported. Fixed current-bank numerical
+acceptance does not substitute for live profile/Trigger/client acceptance; see
+[direct compact buy evidence](pump-direct-buy-compat-2026-11-16.md).

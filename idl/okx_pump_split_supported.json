@@ -23,8 +23,8 @@
     },
     {
       "program": "3TK9D8aoBFYjYZtKCjciPrVrRStsnvo7KmpcJqDavpaU",
-      "deployment_slot": 469615968,
-      "code_sha256": "ec6853d8e7b9661e913c677c738d02d1ca377191a3093b3f450554b3cbf90c6c"
+      "deployment_slot": 469687506,
+      "code_sha256": "a42767124e208b36d0272d81e04eb60e87dfb5084bd1e0c5486bf730592ae17c"
     },
     {
       "program": "BiSoNHVpsVZW2F7rx2eQ59yQwKxzU5NvBcmKshCSUypi",
@@ -67,14 +67,18 @@
     {
       "path": "crates/protocol-adapters/fixtures/okx-split-renewed-controlled.json",
       "sha256": "67e3f1993cc57ca27bb97369a8547b69058b5ff6e8a2b1693917b2b5c525640a"
+    },
+    {
+      "path": "crates/protocol-adapters/fixtures/okx-split-revalidated-469687506.json",
+      "sha256": "37461871a990db49ac27645891bbfc0e43d33a3bb7cc0b87493d9027df7d53c0"
     }
   ],
   "controlled_evidence": "Original whole v1 message plus4unsigned amount/weight variants all reach successful Pump CPI and then fail at a later DLMM6036 in the current atomic bank; whole-route success=false. Five selected-component full amount/reserve matches, local payer/token funding, no committed state. No historical pre-Entry or original ALT claim.",
   "deployment_revalidation": {
-    "context_slot": 469645117,
+    "context_slot": 469737516,
     "changed_program": "3TK9D8aoBFYjYZtKCjciPrVrRStsnvo7KmpcJqDavpaU",
-    "previous_deployment_slot": 469507336,
-    "current_deployment_slot": 469615968,
-    "evidence": "Five additional exact same-bank Pump component comparisons. Whole messages all fail later; Kipseli is not invoked. No Kipseli behavior or whole-route acceptance. Earlier fixture preserves its original deployment."
+    "previous_deployment_slot": 469615968,
+    "current_deployment_slot": 469687506,
+    "evidence": "Atomic CURRENT bank 469737516; original plus4unsigned local variants. Pump component only; whole messages fail later, Kipseli NOT invoked. Same-bank old/new Kipseli code controls have identical logs/error/CU. No Kipseli execution, full-route success or historical prestate claim."
   }
 }

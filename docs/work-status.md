@@ -1,5 +1,301 @@
 # Current work status
 
+## Burst7 standalone compact buy repair — complete, live profile gates OPEN 2026-11-16
+
+User authorized minimal direct buy_exact_quote_in_v2 repair. Base main
+eba5da68ad56278fff6dc39f7ac391598bf37cfa; existing uncommitted work preserved.
+ADR-107 adds independently default-off pump-buy-exact-quote-v2 after old direct
+decoder. Exact17accounts/24bytes,input/minimum preserved; canonical roles,
+actual signer,readonly shared mints,complete auxiliary pricing isolation and
+single Pump call. Reuses existing integer predictor/compact-buy normalization.
+No event RPC,new stream,trader hydration,schema,Yellowstone/Executor/Program or
+amount/fee/scheduling change. Audit14slots retain all old indices/budgets;
+allowlist bound256bytes unchanged. Actual .env untouched; new permission off.
+
+Four native authorized MONITOR_RPC_URL reads capture original Legacy and atomic
+current bank470051663/29accounts/5full pinned images,including new Pump469811067.
+Older profile pins remain unchanged; global all-profile fence cannot certify
+different historical deployment pins. Six same-bank complete SBF successes,
+including unchanged original input/minimum,match all predictor/executed numeric
+fields exactly. Simulated fees not paid; no historical prestate/all-mode claim.
+Protocol3/integration6 and Legacy/v1 permission off/on/prior-slot/dedup/disconnect/
+zero-event-RPC worker loopback pass. Full workspace664passed/0failed/3external
+Surfpool cases ignored/not run; strict all-target Clippy/fmt/diff and three
+locked/offline Release apps plus four audit tools pass. Scoped four upgradeable
+deployment headers match after controls; immutable ATA full image included in
+the five-image bank. Older profiles remain unaccepted by this new scope.
+No live proxy/Shadow/client/send/
+ATA operation,install,private config/wallet inspection,commit/push. New live
+profile/Trigger/client gates remain OPEN. [Detailed evidence](pump-direct-buy-compat-2026-11-16.md).
+Evidence:/root/mev/arb-runtime/runs/pump-direct-buy-repair-20261116T075033Z-88758d.
+
+## Burst7 direct compact Pump buy — precise coverage gap confirmed 2026-11-16
+
+User asked why original4Lp57RSR…K2ivsC9/slot469744944 hit extract-unsupported.
+Two native authorized MONITOR_RPC_URL reads capture original Legacy JSON/wire.
+Production official-wire/key decode passes; production extraction reproduces
+unsupported-target at direct buy_exact_quote_in_v2:outer6,17accounts,24bytes,
+declared19166000000lamports. Direct decoder only accepts legacy buy/exact-quote/
+sell; compatibility dispatch adds direct sell_v2 but not direct compact buy.
+Supported router-contained compact buys do not imply standalone support.
+Round trace rejects Entry+649us before cohort/prediction; executed material at
++67374us. This gap predates later Pump deployment469811067, not a new-upgrade
+regression. Root cause is now confirmed rather than the earlier generic Unknown.
+No production repair/configuration/service/send/account action in this diagnosis.
+User-supplied parsed original matches signature/slot/static keys and exact Pump
+account order/data of the queried original; native wire extraction still rejects.
+Evidence under shred-ten-live-20m-20261115T125643Z-a3e60b/
+burst7-direct-buy-v2-audit-20261116; [sample details](shred-ten-live-2026-11-15.md).
+
+## Pump new deployment read-only review — narrow controls passed 2026-11-16
+
+User requested actual changes and impact of retaining current Shred logic.
+New deployment469811067 block time2026-11-15T17:20:20UTC/
+2026-11-16T01:20:20Asia/Shanghai. One additional authorized native
+MONITOR_RPC_URL account read captures full finalized code at context469986506:
+code-capacity SHA256b66918d6b1300c8698acd1b92ad1d76ddc2832c7cd2ca3231f450f7f203ab5f1,
+different from old6a7ad345…d24d8ff7; authority metadata/capacity unchanged.
+Current official AMM IDL is byte-identical to pinned Entry v2; latest public AMM
+IDL path commit2026-10-07. No corresponding November15release changelog found;
+do not attribute older v2/holder/multihop announcements to this deployment.
+
+Offline replace only Pump code/ProgramData with saved account state and messages
+fixed; hybrid banks explicitly NONatomic/counterfactual. Reused local engine:
+legacy48controls retain32success/16expected failures,successful post-accounts and
+events equal; Axiom extended6complete successes/post-accounts/events equal and
+existing Rust predictor exact; limit sell8retain6identical component events/
+2pretarget rejects,whole routes still fail as before. CU rises473..873 across
+these exercised cases. No generic formula/layout change proven by this metric.
+Current production extraction/prediction can remain unchanged for tested subsets;
+not full all-profile/pool-mode acceptance. Old deployment fence still fails;
+pins unchanged,full current-state controls/real profile gates still outstanding.
+No service/send/mainnet simulation/ATA action/software install/private config
+inspection or production source change. [Detailed review](pump-deployment-review-2026-11-16.md).
+Evidence:/root/mev/arb-runtime/runs/pump-deployment-review-20261116T035410Z-a57439.
+
+## Axiom extended buy repair — implementation complete, real gates OPEN 2026-11-16
+
+User authorized Burst8 input repair/no-fund tests. Base main eba5da68ad56278fff6dc39f7ac391598bf37cfa;
+previous uncommitted work preserved. ADR-106 adds independent default-off
+axiom-pump-extended-buy:setup255/buy-tail60/Token2022/fixed SOL destinations.
+Old Axiom buy/sell,Yellowstone,prediction math,admission,Trigger,Executor and Program
+remain unchanged. Actual wallet signer,canonical volume/event/global/fee roles,
+readonly pricing mints and complete pricing-write isolation required;13finite
+profile slots preserve old indices. No event RPC/new stream/trader hydration.
+
+Four native configured MONITOR_RPC_URL reads capture original v1 and atomic bank
+469779675;8full images match. Same-bank fixed SBF:6complete successes with exact
+input/base/curve-quote/reserve comparisons. Separate flag controls:setup254 fails
+before Pump;tail0/61changes SOL distribution,therefore remain decoder-unsupported.
+No generic ABI/fee/seed inference or historical prestate claim. Spec/fixtures/lock
+updated together. Release tools reproduce original-version variants/flag controls
+and compact outputs. Existing local engine reused;no installation/dependency change.
+
+Rust/Cargo1.89.0;new protocol2/wire-evidence4 and prior-slot default-off/on/
+disconnect/zero-event-RPC loopback pass. Three locked/offline Release bins pass.
+Initial workspace failed existing Monitor fixed600ms timing assertion; isolated
+rerun passed. Only its mock test now gates recovery on actual terminal/other-detail
+persistence; no production Monitor change. Final regression results follow below.
+Final workspace653passed/0failed/3external Surfpool cases ignored/not run;
+final mock-fault condition rerun passes. Strict all-target Clippy/fmt/diff pass.
+
+Effective Shadow15:45:54.925–15:55:54.929UTC on2026-11-15
+(23:45:54.925–23:55:54.929Asia/Shanghai),600s after stable readiness; source121/121
+ready,execution READY14–47. **New profile0identities/0cohorts:real parity/major
+Trigger/client gates OPEN/Unknown.** Empty early allowlist; no Executor,attempts0.
+All-profile92positive estimates->90successful counterparts/2known failures/
+0unmatched;71rounded movements/47quotes equal,other differences not all attributed.
+Separate91diagnostic comparisons/3material:receipt leadP50/P9514.624/185.053ms,
+ready13.658/183.306ms. Aggregates do not accept the new profile.
+Nearest native samples30828batches/1003367tx/81286intents/0decode rejects.
+Exact-window58intent queue rejection logs/1prewarm disconnect; no observed
+raw-full/primary-or-Entry disconnect/429/frame warning in that window. Startup
+inclusive4raw-full/128intent rejections:NOTzero-loss proof. Final prewarm healthy.
+Latest cumulative diagnostic contention39214/export drops0 are not window totals.
+Sampled eventRPCfallback0;background907reads/120min-slot failures/0rate-limit.
+Peak RSSSearcher337.90/Monitor9.97/proxy892.03MiB; mean one-core CPU21.77/1.30/16.96%.
+Initial workspace/Monitor pressure regression overlapped part of observation;
+these resource/queue measurements are not an isolated performance benchmark.
+SQLite quick_checkOK,sequence gaps0,runtime hashes unchanged through stop. Owned
+Searcher/Monitor stopped by15:55:55.330UTC; manual proxy retained then; later
+closeout scan finds none of these processes. No restart or window extension.
+
+**New deployment blocker:** pre-observation7upgradeable headers match plus fixed
+immutable ATA image (8full images). Delayed2026-11-16T03:33:59UTC/11:33:59Asia/Shanghai
+read-only check fails:Pump deployment469811067 versus captured458921517. Not an
+immediate end fence/continuous watch; no complete new image/hash collected and
+remaining headers not certified after first mismatch. Old fixed-bank results
+remain version-specific; do not claim new-version compatibility or refresh pins
+without controlled revalidation. New permission remains disabled. Next required:
+new Pump image review and same-bank controls with consistent affected pins, real
+supported counterpart,then separately authorized禁发/禁账户 client acceptance.
+
+No actual private config/wallet/journal/receipt inspection,send/ATA operation,
+Program/SDK/Cargo.lock change,installation,commit/push or sibling edit.
+Details:[extended-buy evidence](axiom-extended-buy-compat-2026-11-15.md).
+Evidence:/root/mev/arb-runtime/runs/axiom-extended-shadow-10m-20261115T154014Z-ea4e61.
+
+## Pump App limit-order component repair — offline passed, Shadow complete 2026-11-15
+
+User authorized minimal Burst9 fix/no-fund acceptance. Base main eba5da68ad56278fff6dc39f7ac391598bf37cfa;
+existing OKX/evidence/Smoke documentation changes preserved. ADR-105 adds default-off
+pump-app-limit-sell for the exact74byte/86role ExecuteLimitOrder envelope with an
+embedded typed RouteV2 and isolated first Pump sell. Old Pump App/Jupiter permissions,
+Yellowstone,prediction math,Trigger,Executor,Program/ABI and policy unchanged.
+No event RPC/new stream/order-balance hydration. Canonical PDA/ATA/keeper,readonly
+shared-mint and complete pricing-isolation guards;12bounded audit slots preserve
+old indices. Nonofficial supported spec/fixtures and protocol lock updated together.
+
+Native read-only collector's internal dotenv load explicitly authorized after initial
+automatic rejection; MONITOR_RPC_URL only, no printed endpoint/credentials/wallet.
+Atomic current bank469763585,9full images,original v1/public creation retained.
+Fixed Program locally recreates the closed order;6exact Pump component comparisons,
+2insufficient escrow pretarget rejections. All6whole routes later fail ZeroFi custom5;
+NOT historical prestate/full-order success. Checked-in local driver and Release
+variant/oracle tools reproduce exact logs/CU/errors/state hashes/compact outputs.
+Additional fee check corrected an ATA assumption: fixed USDC destination is NOT
+canonical ATA; evidence/test now assert exact identity,without relaxing production.
+
+Rust/Cargo1.89.0; full workspace645passed/0failed/3external ignored. Targeted protocol28/
+router-wire23/OKX6/new-limit5 and zero-event-RPC prior-slot default-off/on/disconnect
+loopback pass. New-limit5 and ordinary-Jupiter rejection control rerun after evidence
+refinement. Strict all-target Clippy/fmt/diff and3locked/offline Release bins pass.
+
+Monitor/Searcher-only effective Shadow15:00:55.789–15:10:55.792UTC,600s after stable
+readiness. Source121/121ready,execution READY14–46; no client,attempts0. **New limit
+profile0observed identities/cohorts:real parity/major Trigger/client gates remain OPEN.**
+All-profile80positive estimates->79successful counterparts/1known failure/0unmatched;
+75rounded movements/29quotes equal,other differences not all attributed.78diagnostic
+comparisons,0material,receive leadP50/P95132.089/259.294ms,ready131.591/258.632ms.
+These old-profile aggregate observations do not accept the new limit profile.
+Nearest native samples29814batches/990576tx/98144intents/0decode rejects. Exact-window
+205intent queue rejection logs; no observed raw-full/disconnect/429/frame warning,
+NOTzero-loss proof. Pipeline contention45906/export drops0 are latest cumulative,
+not exact-window totals. EventRPCfallback sampled0;background853reads/41min-slot
+failures/0rate-limit. Peak RSSSearcher342.89/Monitor10.17/proxy887.90MiB; mean one-core
+CPU21.92/1.32/16.07%. Scoped8upgradeable headers match before/after plus captured
+immutable image; no whole-ZeroFi/all-protocol acceptance claim.
+
+SQLite quick_checkOK,producer gaps0,runtime hashes unchanged through stop. Owned
+Searcher/Monitor stopped by15:10:55.994UTC;manual proxy retained. Private configuration
+untouched; no wallet/journal/receipt inspection,send/ATA operation,installation,
+SDK/Cargo.lock/Program change,commit/push or sibling edit. New permission stays off.
+Final post-observation rebuild hashes differ after evidence/comment refinement;
+recorded separately,not a second live pass. Final Release oracle reproduces6exact
+components/2pretarget rejects. No runtime production logic changed during Shadow.
+Next:real supported counterpart and separately authorized禁发/禁账户 client acceptance;
+no new mainnet authorization inferred. Details:[limit-order evidence](pump-app-limit-compat-2026-11-15.md).
+
+Evidence:/root/mev/arb-runtime/runs/pump-limit-shadow-10m-20261115T145551Z-a09f31.
+
+## Ten-profile20-minute exploratory Smoke — completed 2026-11-15
+
+Operator manually launched; actual1200s trading window13:07:52.915–13:27:52.915UTC
+(21:07:52–21:27:52Asia/Shanghai),duration-limit stop. Exact manifest369unique
+broadcasts/all369ACK,1success/368NoProfitableDirection reversions,0QuoteIncomplete/
+expiry/unknown. Terminal/details/financial/block indexes complete. Arbitrage fees
+1883745lamports,actual tip5000,gross8728198,net after all369fees+tip6839453lamports.
+ATA rent/refunds/actual maintenance fees remain Unknown and separate.
+264Material Events,16published/received Triggers,9Bursts/4mints:3predicted Shred,
+6executed Yellowstone.5wallet certificate rejects (3missing,2expired),1same-target
+context refresh and1same-target ignored activation account for7non-Burst Triggers.
+Separate1trigger-expired event;0tick-skip/Sender-capacity/context-wait markers.
+
+Successful trade628AscPA…rXtaa9u is Burst9's15th submission (verified1-based),
+slot469745866/index343,executed fallback origin. Net per successful trade8718093
+lamports;all-run net6839453. Its original2JP7pSn…JQA8D is slot469745863;first
+4Sz7qPG…2iXkwGQ is slot469745865/index152. Full identities saved in the detailed
+[run report](shred-ten-live-2026-11-15.md). Prediction-origin Bursts4/5/6 use prior
+versions and exact rounded movement counterparts;prediction-event->submit2/3/2ms,
+Entry receipt leads172.973/168.418/83.305ms. Burst5first lands in same slot469744766
+as target;original index/exact execution milliseconds unqueried/Unknown.
+Follow-up same-signature audit:all6fallback originals were Entry-seen/decoded.
+Burst1no-supported-target-program;2/3lookup-local-unavailable;7extract-unsupported;
+8/9route-instruction-unsupported. All stop before prediction,not below-impact or
+wallet rejection. Exact ALT subreason/unknown platform/route guard unproven;noRPC.
+Supplied Burst9 original later narrows its rejection to Pump App74byte
+ExecuteLimitOrder wrapper (86roles),not top-level Jupiter. Exact54byte RouteV2
+is embedded at offset20;existing syntax decodes73/27PumpSell/DLMM split followed
+by ZeroFi,49bpsfee. Current26byte app_sell rejects before inner parsing. Offline
+native input check reproduces;wrapper/downstream semantics remain unaccepted,
+no code/config/RPC/send change. See refined original analysis in run report.
+No retrospective attribution to the new parallel profile: its retained evidence
+only has cold-start recognized/not-synced input,0successful cohort. Major/client
+gate for new parallel and real OKX profile activation remain OPEN.
+
+1805positive estimates reconcile to1601successful counterparts/204known failures/
+0unmatched;1538rounded movements equal,remaining quote/movement differences not
+individually all attributed.4qualified predictions/3published;unpublished fourth
+later target-failed,exact prepublication stop Unknown (not assigned unrelated
+empty-window rejection). Receive leadP50/P95125.623/239.722ms,ready124.467/238.497ms.
+Exact-window326intent rejection warnings,1prewarm-stream disconnect/recovery;
+no observed raw-full/primary/Entry disconnect/429/frame warning,NOTzero-loss proof.
+Sampled lane1140.022s:40604batches/1343152tx/137656intents/0decode rejects;
+queue_dropped282distinct from exact log count. Diagnostic contention52179,
+router budget rejections2138/export drops2. Freshness ready240/240,pool READY1–63;
+sampled eventRPCfallback0,background1512reads/216min-slot failures/0rate-limit.
+Wallet38unique periodic samples include8READY0;no continuous-availability claim,
+maintenance causality unproven. Native19creates/20closes incl.startup,0query errors;
+actual maintenance cash totals remain Unknown. Resource/latency details in report.
+
+All14deployment headers match before/after. Client/tee/export/completeness exits0,
+SQLite quick_checkOK,producer sequence gaps0,source/binary hashes unchanged. Owned
+Executor/Searcher/Monitor stopped by13:27:54.383UTC,manual proxy retained;postrun
+analysis completed13:27:57.661UTC. No replay/restart/extension/postrun funds,
+wallet/journal/receipt read,Program/SDK/Cargo.lock change,commit/push or sibling edit.
+Preparation below records new component-only evidence/tests and canceled native
+private-config precheck honestly. Evidence:/root/mev/arb-runtime/runs/shred-ten-live-20m-20261115T125643Z-a3e60b.
+Next scopes are explicit remaining gates/readiness/loss/numerical attribution;
+this completed funded authorization does not authorize another live run.
+
+## Ten-profile Smoke preparation evidence — 2026-11-15
+
+Operator explicitly retained OKX, added jupiter-pump-parallel-buy, updated private
+configuration and authorized a fresh20minute mainnet Smoke. Base main eba5da68ad56278fff6dc39f7ac391598bf37cfa,
+initially clean. Manual Executor only; no client or fund operation started during
+preparation. Bounds retained:1200s/30000broadcasts,Burst1s/50attempts/20ms,
+activation1000ms,best-direction/dynamic0.005–0.25WSOL,CU350000/price300micro-lamports,
+tip5000lamports,official AMS HTTP SWQoS-only;60NEW target ATA attempts,catalog80,
+create+guarded-close/idle300s,rent0.2SOL,rolling24h100creations,cumulative
+maintenance0.2SOL. Existing state reused; no wallet/journal/receipt inspection.
+
+Read-only deployment fence caught the already-known Kipseli change469615968->
+469687506. Three configured MONITOR_RPC_URL reads captured atomic bank469737516;
+canonical OKX IDL and other8images unchanged. Five same-bank local SBF old/new
+code controls have identical full logs/errors/CU and unchanged state. Pump
+component comparisons pass; all whole messages fail later, Kipseli is never
+invoked. This renews ONLY selected Pump-component evidence and isolation scope,
+NOT Kipseli/full-route compatibility. Older fixtures retained; new separately
+hashed revalidated469687506fixture, current scope spec/lock updated together.
+6wire/evidence and4adapter tests pass. New parallel major prediction/client gate
+remains unpassed-exploratory-live; no guard or policy change. Strict workspace/all-target Clippy,fmt/diff,three locked/offline Release binaries
+and the deployment helper pass; all-profile deployment fence passes after this
+component-only evidence renewal. No full-workspace rerun claimed. Four isolated
+Bash-wrapper cases pass, including live tee output, exit preservation and duplicate
+start rejection. Optional native config precheck was NOT RUN after automatic
+approval rejection for its internal dotenv load; replacement checks only explicit
+public launch overrides, without private-config/wallet/RPC access. Actual endpoint
+configuration is left to existing application startup. No claim of endpoint native
+precheck. Monitor/Searcher/observer started13:02:52UTC; no Executor. Readiness accepted
+at13:06:34.878UTC (21:06:34Beijing): Synced/source/Entry/history healthy, execution
+READY19,stable101.8seconds,recent progress and both owned processes alive.
+All-profile deployment headers match14Programs. Startup intent queue rejections
+were observed (17by13:05:58UTC); this is not a zero-loss claim or a trading-window
+statistic. Manual launcher rechecks readiness/hash/public overrides and rejects
+duplicate starts. Run/collection outer deadlines and reverse cleanup remain.
+Operator manually started Executor13:07:29UTC. Native wallet-startup-complete
+marker starts the actual1200s trading window13:07:52.915UTC (21:07:52Beijing),
+planned deadline13:27:52.915UTC; maximum300s result collection afterwards.
+Early logs confirm Send/create/guarded-close and the authorized signer/bounds;
+no automatic restart/extension. At13:08:43UTC all4processes alive,source ready,
+pool READY34,wallet READY58,2diagnostic creations/0closures/0query errors.
+No broadcast yet at that checkpoint; this is interim, not a final outcome.
+An independent bounded local postrun analyzer is running for interruption-safe
+cleanup/reporting; it never sends or reads wallet/config files. Runtime/binary proofs are saved in the run directory.
+
+Run:/root/mev/arb-runtime/runs/shred-ten-live-20m-20261115T125643Z-a3e60b.
+No automatic real Executor start, retry, window extension or commit/push.
+
 ## Unified Jupiter RouteV2 phase — offline/Shadow complete, broader coverage OPEN 2026-11-15
 
 User authorized development/no-fund verification and explicitly selected Shadow

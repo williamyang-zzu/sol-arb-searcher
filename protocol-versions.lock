@@ -119,7 +119,7 @@ idl_sha256 = "2984309d31f11ed1ce0c3cb563c824ab196c9e68cb3a3ab540fd12b1bd94ec13"
 [okx_pump_split_entry_profile]
 source = "fixed-deployment-supported-profile-not-official-idl"
 idl_path = "idl/okx_pump_split_supported.json"
-idl_sha256 = "97d1f108ae44a033f4925cc6f163577ae8f5d6061c67cea2508e2d55f006fb98"
+idl_sha256 = "e81f71ac7c052515a5a4b1e69ae59c503c31e7966741dedbd05f4a13002aea68"
 
 # DFlow schema and fail-closed amount evidence; no new early profile.
 [dflow_router]
@@ -141,3 +141,21 @@ source = "local-fixed-deployment-evidence-not-official-idl"
 captured_date = "2026-11-15"
 idl_path = "idl/jupiter_route_v2_supported.json"
 idl_sha256 = "525919590c569fee1911aa94df30e74382882ce7c0ca2f4b6cbc02089edf8d00"
+
+# Independent, default-off Pump App limit-order component evidence.
+[pump_app_limit_entry_profile]
+source = "fixed-deployment-supported-profile-not-official-idl"
+captured_date = "2026-11-15"
+idl_path = "idl/pump_app_limit_supported.json"
+idl_sha256 = "6b1c04319de58c535f6468ea4098e21bc5c9e492af61749e93008c821a70f7a8"
+
+# Independent fixed Axiom setup255/buy-tail60 profile; old permissions unchanged.
+[axiom_extended_buy_entry_profile]
+source = "fixed-deployment-supported-profile-not-official-idl"
+idl_path = "idl/axiom_extended_buy_supported.json"
+idl_sha256 = "d5dc03cf24607eefe656abc65c307cddcb7fcc20f2c3c5658be5c55eb5c1a670"
+
+[pump_buy_exact_quote_v2_entry_profile]
+source = "official-compact-schema-and-controlled-direct-input-evidence"
+idl_path = "idl/pump_buy_exact_quote_v2_supported.json"
+idl_sha256 = "cd2ae12911257132e0710b20bb10b39068ea1cbe8b6b6218592edd419ee8648d"

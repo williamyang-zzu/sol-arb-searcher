@@ -3085,3 +3085,92 @@ The five latest Smoke originals are input-only regression evidence. Four contain
 RouteV2 (serial3, serial3, parallel2, parallel3); one calls a different wrapper
 with no Jupiter account. No claim that a generic RouteV2 parser can predict all
 five, reconstruct historical prestate or prove whole-transaction success.
+
+## ADR-105 — Isolated Pump App limit-order first-leg attribution
+
+Date: 2026-11-15. Status: accepted narrow implementation; live activation/client
+gates are separate. Extends ADR-098/104 only for the evidenced ExecuteLimitOrder
+envelope; does not replace Yellowstone, prediction math, policy, Trigger,
+Executor, on-chain ABI or final execution authority.
+
+The supplied Burst9 is a Pump App wrapper, not top-level Jupiter. Decode its
+bounded embedded RouteV2 with the existing typed parser. Accept only its exact
+74-byte/86-role Token2022 sell structure: first parallel Pump and DLMM branches,
+then the evidenced ZeroFi terminal block. Fixed deployment scope, exact role
+cursor, canonical config/authority PDAs and ATAs, keeper signature, read-only
+shared mints and full-message pricing-write isolation are required. Ordinary
+Jupiter binding and all older profile permissions retain their previous behavior.
+
+Same-bank fixed deployed Program controls recreate the closed order via its
+actual public CreateLimitOrder instruction. They prove first-Pump input rounding
+and reject insufficient escrow before Pump; no observed balance clamping is
+accepted. The order ID/balance is not a new pricing dependency. No event RPC,
+new subscription, trader-account hydration or whole-route emulation is added.
+Only the Pump component is estimated with the unchanged predictor. Downstream
+failure remains possible and is not suppressed or relabelled successful.
+
+Use independent default-off `pump-app-limit-sell`; old pump-app-sell/Jupiter
+permissions cannot enable it. Keep finite diagnostic budgets with a twelfth
+profile slot, preserving old indices; no Trigger/Monitor schema change. The
+supported-profile spec is explicitly nonofficial and hash-pinned with original
+wire, public creation and controlled output evidence. No official Pump App IDL
+was found at the canonical address. Broader weights/fees/sides/layouts require
+separate evidence, not permissive fallback. See
+[limit-order evidence](pump-app-limit-compat-2026-11-15.md).
+
+## ADR-106 — Independent Axiom extended buy input profile
+
+Date: 2026-11-15. Status: accepted narrow implementation; real acceptance gates
+are separate. Extends ADR-099 with an independently default-off profile; old
+Yellowstone, Axiom branches, prediction math, admission, Trigger, Executor and
+on-chain execution ABI remain unchanged.
+
+Burst8 uses the same router but a different exact setup/main/account envelope.
+Add only the evidenced setup255, buy-tail60, Token2022 layout with fixed SOL
+distribution destinations. Require matching setup/main input, exact aliases,
+actual wallet signer, canonical Pump volume/global/fee/event identities,
+read-only pricing mints and complete pricing dependency isolation. Do not make
+unknown flags, optional accounts or arbitrary fee destinations permissive.
+
+Fixed deployed SBF with one atomic current bank executes the unchanged original
+and five unsigned amount/reference controls completely. Declared input equals
+the actual Pump budget; separate router SOL distribution does not reduce it.
+Reuse only the existing buy quote-observation normalization for this new profile.
+Original/controlled state and executed event outputs are independent evidence,
+not production decoding inputs or historical prestate. Setup254 fails before
+Pump; tail0/61 changes destination allocations, so these values cannot simply
+be ignored. Their broader ABI is not inferred from these controls.
+
+`axiom-pump-extended-buy` is not implied by old buy/sell permissions. Preserve
+all old audit indices and add index12 under the same finite per-profile budgets;
+no contract/wire version change. No event RPC, extra stream, trader-account cache,
+new dependencies or Program upgrade. See
+[extended-buy evidence](axiom-extended-buy-compat-2026-11-15.md).
+
+## ADR-107 — Standalone compact Pump exact-quote buy
+
+Date:2026-11-16. Status:accepted bounded implementation; live profile gates are
+separate. Burst7 directly invokes official buy_exact_quote_in_v2 with17accounts/
+24bytes. Existing legacy direct buy and router-contained compact buy do not
+cover that standalone instruction, so add only this exact-input branch after
+the old decoder. Exact-base buy_v2 and multi_hop_swap remain unsupported.
+
+Reuse the existing typed Pump projection and integer predictor, including the
+already established compact-buy curve-quote observation normalization. Preserve
+declared input and minimum output, actual user signer, canonical global/fee/
+volume/event roles, read-only shared mints and full auxiliary pricing isolation.
+Keep exactly one Pump call and existing extension/cohort/freshness guards. No
+trader-state hydration, event RPC, new stream or speculative state writes.
+
+Independent default-off pump-buy-exact-quote-v2 permission is not implied by old
+direct/sell/router-buy permissions. Add only index13 to14fixed audit slots with
+all previous indices and budgets retained. The256byte allowlist bound remains;
+not every supported name necessarily fits together. No Trigger/Monitor schema,
+Executor,Yellowstone policy or on-chain ABI change.
+
+Capture and verify only this profile's five dependencies against the newly
+observed Pump deployment; do not silently refresh older profiles' evidence pins.
+An all-profile fence cannot certify mutually different historical deployment
+pins. Original Legacy input and six complete current-bank SBF comparisons are
+separate from historical replay, live early admission and client acceptance.
+See [direct compact buy evidence](pump-direct-buy-compat-2026-11-16.md).
