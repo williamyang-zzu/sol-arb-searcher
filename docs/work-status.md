@@ -1,5 +1,22 @@
 # Current work status
 
+## Latest profitable Smoke sample retained in Executor milestones — complete 2026-11-16
+
+User requested the latest successful sample, not the latest zero-success run.
+November15 transaction `628AscPAfwxP7G9wGDDweYoxXgtCpCE3i3BBGdvSyBzTiEick3igwbMjgoCGJx6twf3g12pDoecZwVrnMrXtaa9u`
+is slot469745866/index343,236407CU,gross8728198/fee5105/paidtip5000/net8718093
+lamports. One native MONITOR_RPC_URL getTransaction read confirms Program success,
+public amount-selection event,250000000input,WSOL balances and unchanged target
+balance; index is cross-checked against the saved Monitor block-index evidence.
+Yellowstone executed fallback origin is retained, not a Shred-prediction success.
+Only sibling docs/mainnet-milestones.md and existing JSON success fixture changed;
+12samples and8dynamic-event arithmetic checks pass with original11unchanged.
+Existing npm offline suite NOT RUN:project Node22/npm/dependencies unavailable;
+no software install,Program/source/config change,send,account operation,commit/push.
+Public evidence remains under the November15 run's executor-milestone-20261116
+directory. Historical full prestate remains unavailable; maintenance cash costs
+remain Unknown. See [Executor milestone](../../sol-arb-executor/docs/mainnet-milestones.md).
+
 ## OKX outer plan / predecessor extension — partial implementation, upstream gate OPEN 2026-11-16
 
 User confirmed outer-plan parsing -> explicit amount dependencies -> supported
