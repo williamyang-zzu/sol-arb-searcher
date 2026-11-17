@@ -1,5 +1,61 @@
 # Current work status
 
+## Thirty-minute exploratory Smoke — complete 2026-11-17
+
+User-authorized1800second/newATAattempt100 run,operator-launched Executor.
+Base main a3733872be3dccbb6b82f9653704b5727199974f. Native effective window
+17:20:24.917628–17:50:24.917628Asia/Shanghai,duration-limit,startup excluded,
+no restart/extension. Same13profiles,strict local prewarm,executed fallback,
+AMSHTTP SWQoS-only,Burst1s/50attempts/20ms,all other prior guards unchanged.
+Only production change:Smoke ATA ceiling60→100,default unchanged. Executor
+149tests,strict workspace/all-target Clippy,fmt,and three locked/offline Release
+builds pass under project Rust/Cargo1.89.0. Full workspace not rerun;Zsh wrapper
+not run(zsh absent),actual Bash/Python scripts checked. No installation/Program/
+ABI/dependency/private config change,commit/push.
+
+305Material Events,8Triggers/8Bursts/6Tokens:3real Shred activations(Bursts1,3,8),
+5executed fallbacks.268broadcasts/allACK/allrollback:135QuoteIncomplete,
+133NoProfitableDirection,0success/expired/unknown. Terminal/details/fees/index
+complete. Arbitragefee1368140lamports,actualpaidtip0,gross0,net−1368140;
+accountmaintenance fees/rent Unknown and excluded. Native lifecycle27creates/
+28closes,clientwalletrejections0;7zeroREADYsamples/58samples,not continuous
+zero-proof. Source360/360ready,eventRPCfallback0,background2198baseline reads/
+516minslot failures/0rate-limit.80context-refresh tick skips,0capacity/blockhash
+skip markers.317intent drops,no observed429/frame/reconnect;best-effort trace
+loss prevents claiming zero raw loss.4098estimates→4086successful targets/
+12known failed;4major predictions,3activate,1rejects empty Meteora quote window.
+3995rounded movement matches/91differences;individual residual causes remain
+unattributed. Receipt lead broader P50/P9511.357/31.223ms,not universal latency.
+Shred1/3/8prediction→firstsubmit2/3/2ms,allfirsts targetslot+1. This proves
+those predicted activations/send,not profitability or all-profile acceptance.
+
+Exact-manifest ReleaseMonitor finalcollection complete;Executor/tee/export/
+completeness all0,SQLiteOK,sequencegaps0,hashes unchanged. Reviewed15deployment
+headers unchanged postrun470489666,no continuous upgrade watch. Owned apps
+stopped17:50:29.825Shanghai,operator proxy retained. No chain backfill pending;
+maintenance cashcosts,residuals,unsupported branches,wallet certificate continuity
+remain follow-up. No further live authority inferred.
+Run:/root/mev/arb-runtime/runs/shred-thirteen-live-30m-20261117T090942Z-a76d8a.
+[Full envelope,all eight signature/slot/index pairs,timing,evidence and limitations](shred-thirteen-live-30m-2026-11-17.md).
+
+## Previous20minute Smoke evidence restored — complete 2026-11-17
+
+Previous uncommitted report absent from current clean checkout;runtime evidence
+is retained and independently checked. Restored concise record from native
+final reports,not conversation assumptions. Effective16:29:34.268975–
+16:49:34.268975Asia/Shanghai,1200seconds.228Material Events/4Triggers/1Burst/
+1Burst Token (3Trigger Tokens).1predicted+1executed Trigger fail wallet
+certificates,1executed starts Burst,1same-target context refresh,no restart.
+40broadcasts/allACK/allNoProfitableDirection rollback,0success/unknown;
+terminal/details/financial/index complete. Arbitrage fee204200lamports,
+paidtip0,gross0,net−204200;native wallet lifecycle22creates/25closes,
+exact maintenance fees/rent Unknown. Four major predictions,only1Trigger,
+no predicted-source real Burst. Owned apps stopped,manual proxy retained.
+569intent drops,0observed429/frame/reconnect,eventRPCfallback0. No new funded
+authority follows from that completed trial. Full source signatures,timing,
+deployment controls and limitations in [restored report](shred-thirteen-live-2026-11-17.md).
+Evidence:/root/mev/arb-runtime/runs/shred-thirteen-live-20m-20261117T081149Z-5c2992.
+
 ## Latest profitable Smoke sample retained in Executor milestones — complete 2026-11-16
 
 User requested the latest successful sample, not the latest zero-success run.

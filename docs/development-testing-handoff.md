@@ -216,6 +216,10 @@ admission, burst scheduling, route selection, or the Trigger/Candidate Feed.
 ### bounded smoke mode — explicit live-send gate
 
 - Applies explicit runtime, broadcast-count, and new-target-ATA limits.
+- The per-Smoke new-target ATA attempt ceiling is100; configuration remains
+  explicit, with no default in Smoke mode. Zero permits reuse without new target
+  attempts. This does not enlarge directory capacity, reset durable history, or
+  override rolling24h creation/rent/maintenance budgets or account permissions.
 - Requires the existing live-send acknowledgement and separate user authority.
 - A deployment, read-only observation, or simulation request never authorizes
   smoke mode.
