@@ -1,5 +1,43 @@
 # Current work status
 
+## Yellowstone twenty-minute Smoke — complete 2026-11-17
+
+Operator manually launched user-authorized mainnet1200seconds. Base main
+6903815f3e83a28ea3c938bbb425267796c42a0f,initially clean. Explicit Yellowstone/
+material-event,strict local pool/wallet prewarm,AMSHTTP SWQoS-only. User confirmed
+Burst5s/250attempts/20ms;activation1000ms,total30000,newATAattempt100 and all
+prior fund/fee/direction guards retained. Dynamic0.005–0.25WSOL,CU350000,
+price300micro-lamports,tip5000;catalog80,idle300s,create/guarded-close,rent0.2SOL,
+rolling24h100,cumulative maintenance0.2SOL. Native effective18:35:41.252460–
+18:55:41.252460Asia/Shanghai,duration-limit,startup~27s excluded,no extension.
+
+246Material Events,7Triggers,4Bursts,3Tokens;all4normal executed Yellowstone,
+not Shred fallback.3otherTriggers rejectwallet-prewarm-not-ready.285broadcasts/
+allACK/allrollback:59QuoteIncomplete,226NoProfitableDirection;0success/expired/
+unknown. Terminal/details/financial/index complete. Arbitragefee1454925lamports,
+paidtip0,gross0,net−1454925;maintenance fees/rent Unknown and excluded.
+677context-refresh tick skips,capacity/blockhash markers0. Native lastperiodic
+wallet29creates/22closes;38READYsamples0–65,8zero samples;onewalletmissprecedes
+firstzero,so no sole-cause/continuous-zero claim.239/240source-readysamples,
+1primary disconnect thenSynced/source-ready~1.042s later;noobserved429/frame/panic.
+PoolREADY19–61,eventRPCfallback0,periodicbackground912reads/114minslot/0ratelimit.
+
+Actual projectRust/Cargo1.89.0;three locked/offline Release builds,13Executor
+binary tests,fmt pass. Fullworkspace/strictClippy notrerun(runtime-only changes).
+No production source/dependency/Program/privateconfig change,installation,
+systemd/firewall change,commit/push. Exactmanifest ReleaseMonitorcomplete;
+all4exitcodes0,SQLiteOK,sequencegaps0,hashesunchanged. Fiveprotocol/token headers
+matchpostcheck470507922;notfullimage/ABIorcontinuouswatch. Ownedappsstopped
+18:55:44.402Shanghai,hostPIDsverifieddead,noproxyrequired/started. Oldobserver
+proxycompatibilityfieldisnotprocessproof;separateprocess-final-checkretained.
+Noarbitragerecordbackfillpending. Walletcertificatecontinuity,contextwaitticks,
+andmaintenancecashaccountingremainfollow-up;nonewfundedauthorityimplied.
+Run:/root/mev/arb-runtime/runs/ys-wallet-live-20m-20261117T102856Z-2cf2e6.
+[Full configuration,four public signature/slot/index pairs,timings and evidence](yellowstone-live-20m-2026-11-17.md).
+Operator-requested four-pair analysis retained in that report:allYellowstone,
+full target/first signatures,confirmed zero-based indexes and slot deltas1/2/1/1.
+Allfirsts reverted;slot differences do not establish exact elapsed milliseconds.
+
 ## Thirty-minute exploratory Smoke — complete 2026-11-17
 
 User-authorized1800second/newATAattempt100 run,operator-launched Executor.
