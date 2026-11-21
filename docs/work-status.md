@@ -1,5 +1,65 @@
 # Current work status
 
+## Yellowstone twenty-minute Smoke — complete 2026-11-21
+
+Operator manually launched the authorized1200second Yellowstone run. Base main
+b365f356484b0f9d69775688576cd3a96bc58560,initially clean. Prior envelope retained:
+strict local pool/wallet prewarm,AMSHTTP SWQoS-only,best-direction/dynamic
+0.005–0.25WSOL,CU350000/price300micro-lamports/tip5000,Burst5s/250attempts/20ms,
+activation1000ms,total30000,newATAattempt100,catalog80,idle300s,create/guarded-close,
+rent0.2SOL/rolling24h100/cumulative maintenance0.2SOL. Effective18:02:35.952007–
+18:22:35.952007Asia/Shanghai,exact1200seconds,duration-limit,startup excluded,
+no extension/restart. Trigger strategy fingerprint equals prior run.
+
+257Material Events,10Triggers,3Bursts,3Tokens;all normal Yellowstone executed,
+noEntry/Shred acceptance.5Triggers rejectwallet-prewarm-not-ready;2same-target
+Triggers refresh firstActive context without restart/extension.470broadcasts/
+unique signatures/allACK:1success,469rollback(443NoProfitableDirection,
+26QuoteIncomplete),0expired/unknown. Terminal/details/financial/index complete.
+Gross2411939/fee2399350/paidtip5000/net7589lamports=0.000007589SOL.
+ATA maintenance actual cashfees/rent remainUnknown and excluded,so not overall
+funded-run profitability proof. SuccessfulBurst1attempt62:5pqaVzMk…XX3JDkD,
+slot472099275/index263,CU332567,individual net2401834lamports.
+217context-refresh tick skips(allBurst3),capacity/blockhash0;configured50TPS
+is not achieved-throughput proof. Three detect→firstsubmit436/105/114ms,
+firstsubmit→ACK1/1/1ms,slotdelta2/2/1;not exact chain millisecond latency.
+
+Wallet37diagnostic samples READY0–74,15zero in2sampled intervals;lastperiodic
+29creates/31closes,not a complete cash ledger. PoolREADY51–63,eventRPCfallback0;
+background sampled486reads/117minslot/0rate-limit. Source239/240ready samples,
+1primary disconnect and0.958883second logged recovery;noobserved429/frame/panic.
+WalletREADYcontinuity/contextwaits/maintenance cash receipts/Burst1publication
+substage attribution remain follow-up,no in-run strategy/guard modifications.
+
+Preflight detects Pump471854493+Fee471854409 newdeployments. Full public images
+captured natively; BOTH images substituted into saved-state offline controls:
+62cases,38complete buys/24expected whole-message failures,6sell component events;
+exercised outcomes/events/success postaccounts equal previous controls. Hybrid
+counterfactuals,not atomic current-bank/historical/all-mode proof. Original pins
+unchanged. Current Executor code prefix matches locked artifact plus zero suffix.
+Sixheaders matchpre/manual/post;no continuous upgrade watch/full postimage claim.
+Rust/Cargo1.89.0,three locked/offline Release builds,13Executor binary tests,fmt
+pass;fullworkspace/strictClippy notrerun(unchangedproduction code),Surfpoolnotrun.
+
+ReleaseMonitor exact-manifest complete,all4wrapper exitcodes0,SQLiteOK,
+sequencegaps0,source/Release hashesunchanged. Ownedapps stopped18:22:39.278881
+Shanghai,hostPIDs verifieddead;no proxy required/started. Allruntime files kept;
+no arbitragebackfill pending. Only projectresultdocs changed,no source/config/
+lock/Program/install/systemd/commit/push. SiblingExecutor milestones untouched.
+Run:/root/mev/arb-runtime/runs/ys-wallet-live-20m-20261121T094829Z-135c76.
+[Configuration,three signature/slot/index pairs,timing,success and evidence](yellowstone-live-20m-2026-11-21.md).
+User-requested local impact attribution adds4readonly nativeRPCreads:3finalized
+transactions+full281transaction block472099275. d1zGPJ2…index260 then5nQaEu9…261,
+profit263;Pump vault post/pre continuity exact,262 touches neither pair/vaults.
+Fixed actual0.25SOL Meteora leg plus production Rust Pump sell arithmetic:
+afterd1z returns249472675lamports(still−527325 before networkfee/tip),after5nQa
+252411939(exact actual,+2411939 gross). Both cumulative;5nQa final observed push
+crosses profitability for that actual leg. Uniform observed sellfees/virtual
+reserves,not full historical-bank/dynamic-amount counterfactual proof;smaller
+amount profitability immediately afterd1z remains Unknown. Full signatures,fee qualification,price changes and public evidence in report and
+run/success-impact-attribution/. No source/config/wallet/send/account action.
+
+
 ## Yellowstone twenty-minute Smoke — complete 2026-11-17
 
 Operator manually launched user-authorized mainnet1200seconds. Base main
