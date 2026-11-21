@@ -1,5 +1,25 @@
 # Current work status
 
+## November21 profitable sample retained in Executor milestones — complete 2026-11-21
+
+User explicitly requested recording current5pqaVzMk…XX3JDkD in sibling Executor.
+Executor base02f3c038c514c5ca00fb57faf9b9662c55f36bf7,initially clean. Only
+its docs/mainnet-milestones.md and existing mainnet-execution-milestones.json
+changed:13success samples now,old12/rollback unchanged. Saved finalized original
+and full block reused,0newRPC. Program/event/public balances/tip/index checked:
+slot472099275/index263,332567CU,250000000input,2411939gross/5105fee/5000tip/
+2401834net;targetToken0→0,WSOL266246747→268658686,nativepayerdebit10105.
+DynamicAmountSelected7visitedBins/5boundaryCandidates/0interior/earlyStopfalse;
+no full historical prestate,not deterministic bank replay or whole-run profit.
+Execution-only milestone omits trigger signatures/private strategy;detailed
+source/impact attribution stays in Searcher report. Auxiliary offline13sample
+arithmetic+9event checks and diff check pass. Existing npm TypeScript suite NOT
+RUN:Node22/npm10/node_modules unavailable;no installation or false pass claim.
+No Program/ABI/dependency/config/wallet/send/account action,commit/push.
+Evidence:run/ys-wallet-live-20m-20261121T094829Z-135c76/
+executor-milestone-20261121/{provenance,offline-validation}.json.
+[Executor milestone](../../sol-arb-executor/docs/mainnet-milestones.md).
+
 ## Yellowstone twenty-minute Smoke — complete 2026-11-21
 
 Operator manually launched the authorized1200second Yellowstone run. Base main

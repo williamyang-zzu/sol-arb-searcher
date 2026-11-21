@@ -75,7 +75,7 @@ Signer：`DNoB3hqJKTqL9axA1bZyD1yp9ngceJxnPsnoVocyboi2`。持久 checkpoint 与�
 - 签名：`5pqaVzMkauCK7PMpJtqL7KcBGPESb2tGq7VcPdPFS51gTwx3PBN7JFCMbmzZgfqh1o6bpJFFUR4414v9UXX3JDkD`。
 - slot/index：**472099275/263**，index从0开始；CU332567。
 - 毛2411939、手续费5105、实际tip5000、单笔净2401834lamports=0.002401834SOL；其余回滚交易手续费仍需从整轮收益扣除。
-- 此处仅保存在Searcher报告，未修改同级Executor仓库里程碑或推送提交。
+- 按用户后续明确要求，成功执行事实已补入[同级Executor里程碑](../../sol-arb-executor/docs/mainnet-milestones.md)及其既有JSON回归样本；触发/价差归因细节保留本报告。13样本算术、9动态事件辅助离线检查通过；Node/npm及依赖缺失，原TypeScript套件未运行。未提交或推送。
 
 ## 成功交易的直接价差来源复核
 
