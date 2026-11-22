@@ -1,5 +1,28 @@
 # Current work status
 
+## November22 profitable sample retained in Executor milestones — complete 2026-11-22
+
+User explicitly requested recording the current successful arbitrage in sibling
+Executor. Base54e6ec2f5d4e020dd8bd8c08127a06f9b8659cb5, initially clean. Only its
+docs/mainnet-milestones.md and existing mainnet-execution-milestones.json changed:
+14success samples now; original13/rollback/top-level metadata preserved. Two
+native read-only MONITOR_RPC_URL queries (finalized transaction and block
+signatures) confirm3HwUUZj6…Ko2iyquD, slot472484050/index198,241346CU,actual
+input33432734,expected output33464451,gross31717/fee5105/paidtip5000/net21612.
+DynamicAmountSelected: Meteora→Pump,visitedBins2/boundaryCandidates1/interior0/
+earlyStopfalse, non-upper-bound selection. Trader targetToken0→0; native payer
+debit10105 equals fee+tip. No full historical prestate; not bank replay.
+
+Auxiliary offline14sample arithmetic+10dynamic-event layout checks and diff check
+pass. Original npm TypeScript suite NOT RUN: Node22/npm10/node_modules absent;
+no installation. Milestone distinguishes this individual net21612 from the
+whole-run arbitrage net−4690303 and excludes unknown ATA maintenance cashflows.
+Only public execution facts; no trigger/impact/private strategy copied. No
+Program/ABI/dependency/config/wallet/sign/send/account action or commit/push.
+Evidence: run/ys-wallet-live-20m-20261122T083838Z-93cd5a/
+executor-milestone-20261122/{provenance,offline-validation}.json.
+[Executor milestone](../../sol-arb-executor/docs/mainnet-milestones.md).
+
 ## Yellowstone twenty-minute Smoke — complete 2026-11-22
 
 Operator manually launched the authorized1200second Yellowstone run. Base main
