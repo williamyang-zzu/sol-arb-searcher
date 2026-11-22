@@ -1,5 +1,110 @@
 # Current work status
 
+## Yellowstone twenty-minute Smoke — complete 2026-11-22
+
+Operator manually launched the authorized1200second Yellowstone run. Base main
+e96d0c2bd9d71cb6e736b04e65c4d2c297e25af9; only the known earlier no-trade
+preparation record modified initially, retained. Production source unchanged.
+Actual Rust/Cargo1.89.0, three locked/offline Release rebuilds,13Executor binary
+tests,fmt and runtime-script syntax pass; full workspace/strict Clippy/Surfpool
+NOT RERUN. Same policy fingerprint/envelope as November21: strict local pool/
+wallet prewarm,AMS HTTP SWQoS-only,best-direction/dynamic0.005–0.25WSOL,
+CU350000/price300micro-lamports/tip5000,Burst5s/250attempts/20ms,activation1000ms,
+total30000,NEW ATAattempt100,catalog80,idle300s,create/guarded-close,rent0.2SOL,
+rolling24h100/cumulative maintenance0.2SOL. Existing state/fund history retained.
+
+Monitor/Searcher started16:39:26Asia/Shanghai. First manual preflight16:43:38
+rejected after a primary disconnect16:43:09.940735, recovery16:43:10.791073
+reset stability to12.4seconds; no Executor or spending on that failed attempt.
+Recovered stability73.5seconds verified16:44:39. Operator launched16:45:52;
+wallet startup24102ms excluded. Native effective16:46:16.268419–17:06:16.268419,
+exact1200seconds,duration-limit,no extension/retry. No Shred dependency/acceptance.
+
+414Material Events,33Triggers,5Bursts,3Tokens; all normal Yellowstone executed.
+23Triggers rejectwallet-prewarm-not-ready,5same-target Active handling (native
+3context-refresh/2ignore logs, no restart/extension; two same-ms logs not uniquely
+mapped).924broadcasts/unique signatures/allACK:1success,923rollback
+(889NoProfitableDirection/34QuoteIncomplete),0expired/unknown. All terminal,
+details,financial,index complete. Gross31717/fee4717020/paidtip5000/net
+-4690303lamports = -0.004690303SOL. ATA maintenance actual cashfees/rent Unknown
+and excluded. Success: Burst5broadcast189,3HwUUZj6…Ko2iyquD,
+slot472484050/index198,CU241346,individual net21612lamports. Not whole-run profit.
+
+202context-wait tick skips,allBurst3;capacity/blockhash0. Detect→firstsubmit
+288/285/219/367/66ms,submit→ACK0/0/0/1/1ms,slotdelta2/2/1/2/1. Local event
+milliseconds are not exact execution times or physical zero latency.
+Wallet40samples READY55–57,nozero;40sampled control_pending=true,confirmed
+create/close0/0,maintenance lifecycle NOT positively accepted. Global nonzero
+READY does not cover each target. PoolREADY40–60;sampled eventRPCfallback0,
+background838baseline reads/180minslot/0rate-limit. Source240/240ready samples,
+no effective-window disconnect/HTTP429/frame/panic observed; pre-run disconnect
+recorded separately. Counters are sampled,not exact whole-window RPC totals.
+
+Six reviewed deployment headers matchpre/manual/post (postcontext472484432),
+including Pump471854493/Fee471854409. Fresh current Executor code-prefix hash
+matches locked artifact plus zero suffix. Prior62Pump/Fee controls NOT RERUN;
+headers are not whole-ABI or continuous-upgrade proof. ReleaseMonitor exact
+manifest complete,4wrapper exitcodes0,SQLiteOK,producer sequence gaps0,
+source/Release hashes unchanged. Owned apps reverse-stopped17:06:17.112142,
+hostPIDs confirmed dead17:06:59;no proxy/systemd/Program/source/config/lock change,
+install,commit/push or siblingExecutor edit. Logs/DB/manifests all retained.
+No pending arbitrage result backfill. Follow-up: wallet maintenance pending and
+23missing target proofs,quote-failure context waits,maintenance cash receipts,
+detection→publication substages. No guard or policy changed to force coverage.
+Run:/root/mev/arb-runtime/runs/ys-wallet-live-20m-20261122T083838Z-93cd5a.
+[Parameters,five signature/slot/index pairs,timing,success,costs and evidence](yellowstone-live-20m-2026-11-22.md).
+
+## Yellowstone twenty-minute Smoke — preparation expired, no trading 2026-11-22
+
+User requested the same envelope as November21. Base main
+e96d0c2bd9d71cb6e736b04e65c4d2c297e25af9, initially clean; production sources
+unchanged from the prior run. New isolated run:
+`/root/mev/arb-runtime/runs/ys-wallet-live-20m-20261122T042137Z-ebe306`.
+Native Rust/Cargo1.89.0 verified; all three Release binaries rebuilt using
+`--locked --offline`. Executor binary13tests and formatting pass. Full workspace,
+strict Clippy and external Surfpool NOT RERUN; no production code changed.
+
+Explicit Yellowstone/material-event, strict local pool/wallet prewarm, official
+AMS HTTP SWQoS-only, best-direction/dynamic0.005–0.25WSOL, CU350000/price300
+micro-lamports/tip5000. Effective trading1200seconds; Burst5s/250attempts/20ms,
+activation1000ms, total30000, NEW target ATA attempts100. Catalog80/idle300s,
+create/guarded-close authorized only in operator-launched Executor; rent0.2SOL,
+rolling24h100 creations/cumulative maintenance0.2SOL. Existing state and fund
+history retained; configuration policy fingerprint equals November21.
+
+No conflicting apps/50171 listener at startup; systemd units inactive and clock
+synchronized. Only configuration file existence/type/permissions checked by the
+agent; native helpers internally parse configuration without printing secrets.
+Six current deployment headers match November21 reviewed versions, including
+Pump471854493/Fee471854409. Fresh Executor code prefix matches the locked
+artifact with zero remainder. These are bounded read-only probes, not continuous
+upgrade monitoring, a fresh Pump execution comparison or full ABI proof.
+
+Monitor socket/database ready, then Searcher started12:24:53Asia/Shanghai.
+At12:27:54.580775Asia/Shanghai: Synced/source ready, pool READY27/healthy,
+stable61.2seconds with recent progress. Real Executor NOT STARTED; no transaction
+or account operation performed during preparation. Manual launcher uses current
+Release binaries, live tee logs, repeated fail-closed checks, one-use marker,
+exact native broadcast manifest, Release Monitor export with300second deadline,
+and owned-process reverse shutdown. No LocalShred dependency in this run.
+
+Evidence: `build-proof.json`, `offline-checks.json`, `native-preflight.json`,
+`policy-comparison.json`, `deployment-before.json`,
+`executor-artifact-verification.json`, `apps-started.json`, `readiness.json` in
+the run directory. Trading results remain NOT RUN until operator launch.
+Prior wallet READY continuity, context-refresh tick skips and unknown maintenance
+cash ledger remain follow-up items; no guards or strategy changed to pass them.
+Operator did not launch Executor before the observer's900second startup wait
+expired. At12:39:53.470046Asia/Shanghai the observer ended with
+`startup-readiness-timeout`; this is the manual-launch wait limit, not a source
+readiness failure (last sample Synced/source ready/pool READY59). Monitor and
+Searcher stopped by12:39:53.871333. At16:36:36Asia/Shanghai a host PID check
+confirmed both apps and observer dead, no Executor PID or launch marker.
+Trading window never started; no send/create/close occurred. Evidence:
+`observation-ended.json` and `stopped.json`. Retain this run; its old readiness
+is no longer valid. Next requires fresh preparation/readiness before a manual
+Executor launch. No automatic extension/retry, commit/push or systemd use.
+
 ## November21 profitable sample retained in Executor milestones — complete 2026-11-21
 
 User explicitly requested recording current5pqaVzMk…XX3JDkD in sibling Executor.
