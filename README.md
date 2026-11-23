@@ -207,6 +207,8 @@ read-only acceptance test rather than being replaced by a local mock.
 
 ## Documentation
 
+- [Atomic arbitrage research backlog](docs/atomic-arbitrage-research-backlog.md):
+  three deferred extensions, atomic-settlement boundaries and future acceptance gates.
 - [Build environment](docs/build-environment.md): pinned native Rust toolchain,
   optional test tools, host prerequisites and safe build-only commands.
 - [Context handoff](docs/context-handoff.md): stable system context and staged

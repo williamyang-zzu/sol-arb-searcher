@@ -1,5 +1,18 @@
 # Current work status
 
+## Atomic arbitrage research backlog recorded — complete 2026-11-23
+
+User requested an English reference for three possible future directions:
+cross-quote triangular arbitrage, LST protocol conversion versus DEX arbitrage,
+and order-book taker versus AMM arbitrage. Recorded concepts, illustrative loops,
+integration boundaries, unresolved questions and staged acceptance requirements
+in [the research backlog](atomic-arbitrage-research-backlog.md), linked from
+README. These are deferred research ideas, not accepted architecture changes,
+verified profitable strategies or implementation/deployment authorization.
+Current pinned two-leg execution cannot enable them through configuration.
+Documentation only; no runtime/code/config/ABI/dependency change, service start,
+RPC query, wallet access, transaction, account operation or commit/push.
+
 ## November22 profitable sample retained in Executor milestones — complete 2026-11-22
 
 User explicitly requested recording the current successful arbitrage in sibling
